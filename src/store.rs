@@ -1,0 +1,472 @@
+//! Modello delle connessioni, persistenza JSON e password nel Windows Credential Manager.
+//!
+//! Il file connections.json non contiene mai password: queste stanno nel Credential
+//! Manager (protette da DPAPI con le credenziali dell'utente Windows), con target
+//! `Omnix:<id>`.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use windows::core::PWSTR;
+use windows::Win32::Security::Credentials::*;
+
+use crate::util::w;
+
+/// Nome precedente del programma (cartella dati e prefisso delle password).
+const LEGACY_NAME: &str = "ai-rc";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    #[default]
+    Rdp,
+    Ssh,
+}
+
+impl Protocol {
+    pub fn default_port(self) -> u16 {
+        match self {
+            Protocol::Rdp => 3389,
+            Protocol::Ssh => 22,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Protocol::Rdp => "RDP",
+            Protocol::Ssh => "SSH",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Connection {
+    pub id: u64,
+    pub name: String,
+    /// Cartella nell'albero; sottocartelle separate da '/'.
+    pub group: String,
+    pub protocol: Protocol,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// Solo RDP.
+    pub domain: String,
+    /// Solo RDP: host del Remote Desktop Gateway (vuoto = nessuno).
+    pub gateway: String,
+    /// Solo RDP: sessione console/admin.
+    pub admin: bool,
+    /// Solo RDP: redireziona i dischi locali.
+    pub redirect_drives: bool,
+    /// Solo RDP: redireziona gli appunti (default sì).
+    pub redirect_clipboard: bool,
+    /// Solo SSH: file della chiave privata (-i).
+    pub identity_file: String,
+    /// Solo SSH: argomenti aggiuntivi per ssh.exe.
+    pub extra_args: String,
+    /// Solo SSH: programma che apre la sessione nel terminale integrato.
+    #[serde(skip_serializing_if = "Launcher::is_default")]
+    pub launcher: Launcher,
+    /// herdr: nome della sessione (facoltativo); personalizzato: modello del comando.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub launch: String,
+    /// Solo SSH: comandi digitati nel terminale dopo il collegamento, uno per riga.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub post_commands: String,
+    pub notes: String,
+    /// Profilo credenziali (0 = utente/password propri della connessione).
+    pub credential: u64,
+    /// Credenziale scelta a mano (profilo o utente/password propri): le regole non la
+    /// toccano. false = "Automatica": decide la prima regola che corrisponde, altrimenti
+    /// `credential`.
+    pub credential_manual: bool,
+    /// Origine della connessione, es. "vc:<id sorgente>:<instance uuid>" (vuoto = manuale).
+    pub source: String,
+    /// Dati della VM se importata da vCenter.
+    pub vm: Option<crate::vcenter::VmInfo>,
+    /// Ultimo utilizzo (secondi Unix), per i "recenti" della ricerca rapida.
+    pub last_used: u64,
+    /// Colore personalizzato (chiave di `look::COLORS`; vuoto = quello della cartella).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    /// Icona personalizzata (chiave di `look::ICONS`; vuoto = icona del protocollo).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// Nei Preferiti (sezione in cima al pannello). Solo un segno: la connessione resta dov'è.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+    /// Aspetto del terminale specifico della connessione (vuoto = impostazioni globali).
+    #[serde(skip_serializing_if = "crate::termstyle::TermOverride::is_empty")]
+    pub term: crate::termstyle::TermOverride,
+}
+
+/// Con che cosa si apre una connessione SSH nel terminale integrato.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Launcher {
+    /// ssh.exe di Windows (OpenSSH).
+    #[default]
+    Ssh,
+    /// `herdr --remote ssh://utente@host`: interfaccia herdr locale, server herdr remoto.
+    Herdr,
+    /// Comando a piacere con segnaposto ({target}, {host}, {user}, {port}, {ssh}, {sshargs}…).
+    Custom,
+}
+
+impl Launcher {
+    pub const ALL: [Launcher; 3] = [Launcher::Ssh, Launcher::Herdr, Launcher::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            Launcher::Ssh => "OpenSSH (ssh.exe)",
+            Launcher::Herdr => t!("herdr remoto (herdr --remote)", "Remote herdr (herdr --remote)"),
+            Launcher::Custom => t!("Comando personalizzato", "Custom command"),
+        }
+    }
+    /// Nome breve del programma, per i messaggi.
+    pub fn program(self) -> &'static str {
+        match self {
+            Launcher::Ssh => "ssh",
+            Launcher::Herdr => "herdr",
+            Launcher::Custom => t!("il comando", "the command"),
+        }
+    }
+    fn is_default(&self) -> bool {
+        *self == Launcher::Ssh
+    }
+}
+
+impl Connection {
+    pub fn new(protocol: Protocol) -> Self {
+        Connection {
+            protocol,
+            port: protocol.default_port(),
+            redirect_clipboard: true,
+            ..Default::default()
+        }
+    }
+
+    pub fn effective_port(&self) -> u16 {
+        if self.port == 0 {
+            self.protocol.default_port()
+        } else {
+            self.port
+        }
+    }
+
+    /// Importata da vCenter: nome, cartella, protocollo e host li decide la sincronizzazione.
+    pub fn is_synced(&self) -> bool {
+        self.source.starts_with("vc:")
+    }
+
+    pub fn display_name(&self) -> String {
+        if self.name.trim().is_empty() {
+            self.host.clone()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    fn cred_target(&self) -> String {
+        format!("omnix:{}", self.id)
+    }
+
+    pub fn password(&self) -> Option<String> {
+        cred_read(&self.cred_target())
+    }
+
+    pub fn set_password(&self, pw: Option<&str>) {
+        match pw {
+            Some(p) if !p.is_empty() => cred_write(&self.cred_target(), &self.username, p),
+            _ => cred_delete(&self.cred_target()),
+        }
+    }
+
+    pub fn cred_target_name(&self) -> String {
+        self.cred_target()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Store {
+    pub next_id: u64,
+    pub connections: Vec<Connection>,
+    pub credentials: Vec<crate::creds::Credential>,
+    pub vcenters: Vec<crate::vcenter::VcenterSource>,
+    pub ui: UiState,
+    /// Aspetto predefinito dei terminali.
+    pub terminal: crate::termstyle::TermStyle,
+    /// Colore e icona delle cartelle (chiave: percorso "a/b").
+    pub folders: std::collections::BTreeMap<String, crate::look::FolderStyle>,
+    /// Regole automatiche (credenziale, colore, icona), in ordine di priorità.
+    pub rules: Vec<crate::rules::Rule>,
+    /// Versione dei dati, per le migrazioni una tantum.
+    pub data_version: u32,
+}
+
+/// 1 = regole automatiche (prima: credenziali per dominio nelle sorgenti vCenter).
+const DATA_VERSION: u32 = 1;
+
+/// Stato della finestra salvato tra un avvio e l'altro.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct UiState {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+    /// Larghezza del pannello connessioni a 96 DPI.
+    pub sidebar: i32,
+    /// Cartelle chiuse nell'albero.
+    pub collapsed: Vec<String>,
+    /// "system", "dark" o "light".
+    pub theme: String,
+    /// Pannello connessioni nascosto dall'utente.
+    pub sidebar_hidden: bool,
+    /// Con sessioni aperte il pannello si nasconde e compare dal bordo sinistro, sopra la sessione.
+    pub nav_autohide: bool,
+    /// Niente notifiche di fine comando / campanella.
+    pub notify_off: bool,
+    /// Lingua dell'interfaccia: "it", "en" oppure "" (come Windows).
+    pub lang: String,
+}
+
+impl Store {
+    pub fn path() -> PathBuf {
+        // File di connessione accanto all'exe se presente (modalità portable),
+        // altrimenti in %APPDATA%\Omnix.
+        if let Ok(exe) = std::env::current_exe() {
+            let p = exe.with_file_name("connections.json");
+            if p.exists() {
+                return p;
+            }
+        }
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        base.join("Omnix").join("connections.json")
+    }
+
+    /// Configurazione della versione precedente (quando il programma si chiamava "ai-rc").
+    fn legacy_path() -> Option<PathBuf> {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
+        let p = base.join(LEGACY_NAME).join("connections.json");
+        p.exists().then_some(p)
+    }
+
+    pub fn load() -> Store {
+        let p = Self::path();
+        let migrate = !p.exists() && Self::legacy_path().is_some();
+        let src = if migrate { Self::legacy_path().unwrap() } else { p.clone() };
+        let mut s: Store = std::fs::read(&src)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let max = s
+            .connections
+            .iter()
+            .map(|c| c.id)
+            .chain(s.credentials.iter().map(|c| c.id))
+            .chain(s.vcenters.iter().map(|v| v.id))
+            .chain(s.rules.iter().map(|r| r.id))
+            .max()
+            .unwrap_or(0);
+        if s.next_id <= max {
+            s.next_id = max + 1;
+        }
+        if migrate {
+            s.migrate_legacy_secrets();
+        }
+        let upgraded = s.upgrade();
+        if migrate || upgraded {
+            // Con la migrazione da ai-rc: copia nella nuova cartella (la vecchia resta).
+            let _ = s.save();
+        }
+        s
+    }
+
+    /// Migrazioni dei dati salvati da versioni precedenti. Restituisce true se ha cambiato qualcosa.
+    pub fn upgrade(&mut self) -> bool {
+        if self.data_version >= DATA_VERSION {
+            return false;
+        }
+        if self.data_version < 1 {
+            self.migrate_domain_rules();
+        }
+        self.data_version = DATA_VERSION;
+        true
+    }
+
+    /// Le "credenziali automatiche per dominio" delle sorgenti vCenter diventano regole.
+    /// Le connessioni importate tornano ad "Automatica" (decidono le regole); quelle create a
+    /// mano diventano "scelte a mano", così si comportano esattamente come prima.
+    fn migrate_domain_rules(&mut self) {
+        use crate::rules::{Cond, Op, Rule};
+        let many = self.vcenters.len() > 1;
+        let mut new_rules = Vec::new();
+        for v in &self.vcenters {
+            let origin = |conds: &mut Vec<Cond>| {
+                if many {
+                    conds.push(Cond::new("origin", Op::Is, &v.name));
+                }
+            };
+            let cred_name = |id: u64| self.credential(id).map(|c| c.name.clone()).unwrap_or_else(|| "profilo".into());
+            for r in v.rules.iter().filter(|r| r.credential != 0) {
+                let suffix = r.suffix.trim().trim_start_matches('.').to_string();
+                if suffix.is_empty() {
+                    continue;
+                }
+                let mut conds = Vec::new();
+                origin(&mut conds);
+                conds.push(Cond::new("domain", Op::Is, &suffix));
+                new_rules.push(Rule { name: format!("{suffix} → {}", cred_name(r.credential)), conds, credential: r.credential, ..Default::default() });
+            }
+            for (id, proto, what) in [(v.windows_default, "RDP", "Altri Windows"), (v.linux_default, "SSH", "Linux e altri")] {
+                if id == 0 {
+                    continue;
+                }
+                let mut conds = Vec::new();
+                origin(&mut conds);
+                conds.push(Cond::new("protocol", Op::Is, proto));
+                let suffix = if many { format!(" ({})", v.name) } else { String::new() };
+                new_rules.push(Rule { name: format!("{what}{suffix} → {}", cred_name(id)), conds, credential: id, ..Default::default() });
+            }
+        }
+        for mut r in new_rules {
+            r.id = self.alloc_id();
+            self.rules.push(r);
+        }
+        for v in self.vcenters.iter_mut() {
+            v.rules.clear();
+            v.windows_default = 0;
+            v.linux_default = 0;
+        }
+        for c in self.connections.iter_mut().filter(|c| !c.credential_manual) {
+            if c.source.is_empty() {
+                c.credential_manual = true;
+            } else {
+                c.credential = 0;
+            }
+        }
+    }
+
+    /// Credenziale effettiva della connessione e regola che la fornisce.
+    pub fn effective_credential(&self, c: &Connection) -> (u64, Option<&crate::rules::Rule>) {
+        crate::rules::credential(&self.rules, c)
+    }
+
+    /// Copia le password dal vecchio prefisso "ai-rc:" del Credential Manager al nuovo
+    /// "omnix:". Le voci vecchie restano, così la versione precedente continua a funzionare.
+    fn migrate_legacy_secrets(&self) {
+        let pairs = self
+            .connections
+            .iter()
+            .map(|c| (format!("{LEGACY_NAME}:{}", c.id), c.cred_target(), c.username.clone()))
+            .chain(self.credentials.iter().map(|c| (format!("{LEGACY_NAME}:cred:{}", c.id), c.target(), c.username.clone())));
+        for (old, new, user) in pairs {
+            if cred_read(&new).is_none() {
+                if let Some(pw) = cred_read(&old) {
+                    cred_write(&new, &user, &pw);
+                }
+            }
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let p = Self::path();
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = p.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, &p)
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id.max(1);
+        self.next_id = id + 1;
+        id
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Connection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    pub fn upsert(&mut self, c: Connection) {
+        if let Some(e) = self.connections.iter_mut().find(|e| e.id == c.id) {
+            *e = c;
+        } else {
+            self.connections.push(c);
+        }
+    }
+
+    pub fn credential(&self, id: u64) -> Option<&crate::creds::Credential> {
+        if id == 0 {
+            return None;
+        }
+        self.credentials.iter().find(|c| c.id == id)
+    }
+
+    pub fn remove_credential(&mut self, id: u64) {
+        if let Some(c) = self.credential(id) {
+            c.set_local_password(None);
+        }
+        self.credentials.retain(|c| c.id != id);
+        for c in self.connections.iter_mut().filter(|c| c.credential == id) {
+            c.credential = 0;
+        }
+        for v in self.vcenters.iter_mut().filter(|v| v.credential == id) {
+            v.credential = 0;
+        }
+        for r in self.rules.iter_mut().filter(|r| r.credential == id) {
+            r.credential = 0;
+        }
+    }
+
+    pub fn remove(&mut self, id: u64) {
+        if let Some(c) = self.get(id) {
+            c.set_password(None);
+        }
+        self.connections.retain(|c| c.id != id);
+    }
+}
+
+// ---------------------------------------------------------------- Credential Manager
+
+pub fn cred_read(target: &str) -> Option<String> {
+    let t = w(target);
+    unsafe {
+        let mut pcred: *mut CREDENTIALW = std::ptr::null_mut();
+        CredReadW(t.pcwstr(), CRED_TYPE_GENERIC, None, &mut pcred).ok()?;
+        let cred = &*pcred;
+        let blob = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
+        let u16s: Vec<u16> = blob.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let s = String::from_utf16_lossy(&u16s);
+        CredFree(pcred as *const _);
+        Some(s)
+    }
+}
+
+pub fn cred_write(target: &str, user: &str, secret: &str) {
+    let mut t = w(target);
+    let mut u = w(user);
+    let mut blob: Vec<u8> = secret.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    let cred = CREDENTIALW {
+        Type: CRED_TYPE_GENERIC,
+        TargetName: t.pwstr(),
+        CredentialBlobSize: blob.len() as u32,
+        CredentialBlob: blob.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        UserName: if user.is_empty() { PWSTR::null() } else { u.pwstr() },
+        ..Default::default()
+    };
+    unsafe {
+        let _ = CredWriteW(&cred, 0);
+    }
+    blob.iter_mut().for_each(|b| *b = 0);
+}
+
+pub fn cred_delete(target: &str) {
+    let t = w(target);
+    unsafe {
+        let _ = CredDeleteW(t.pcwstr(), CRED_TYPE_GENERIC, None);
+    }
+}

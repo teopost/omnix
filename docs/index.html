@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Omnix — RDP & SSH per Windows</title>
+<meta name="description" content="Omnix: gestore di connessioni remote RDP e SSH per Windows. Nativo, veloce, un solo eseguibile da 2 MB.">
+<meta property="og:title" content="Omnix — RDP & SSH per Windows">
+<meta property="og:description" content="Tutte le tue connessioni RDP e SSH in un'unica finestra. Nativo, veloce, leggero.">
+<meta property="og:image" content="img/og.png">
+<link rel="icon" type="image/png" href="img/logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  --bg:#0b0b12; --bg2:#11111b; --card:#161622; --border:#26263a; --text:#ececf4; --dim:#a3a3b8; --faint:#6e6e86;
+  --a1:#2f86ff; --a2:#7a3cff; --accent:#5b6cff; --ok:#3ccf8e;
+  --grad:linear-gradient(135deg,var(--a1),var(--a2));
+  --radius:18px; --maxw:1180px;
+}
+@media (prefers-color-scheme: light){
+  :root:not([data-theme="dark"]){
+    --bg:#f6f6fb; --bg2:#ffffff; --card:#ffffff; --border:#e3e3ef; --text:#15151f; --dim:#4f4f66; --faint:#8a8aa3;
+  }
+}
+:root[data-theme="light"]{ --bg:#f6f6fb; --bg2:#ffffff; --card:#ffffff; --border:#e3e3ef; --text:#15151f; --dim:#4f4f66; --faint:#8a8aa3; }
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.6 Inter,system-ui,-apple-system,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+a{color:inherit}
+img{max-width:100%;display:block}
+.wrap{max-width:var(--maxw);margin:0 auto;padding:0 24px}
+@media (max-width:600px){.wrap{padding:0 16px}}
+
+/* Barra superiore */
+header.top{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(14px);background:color-mix(in srgb,var(--bg) 78%,transparent);border-bottom:1px solid color-mix(in srgb,var(--border) 70%,transparent)}
+.top .wrap{display:flex;align-items:center;gap:16px;height:64px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:800;font-size:19px;text-decoration:none;letter-spacing:-.01em}
+.brand img{width:30px;height:30px}
+.top nav{margin-left:auto;display:flex;align-items:center;gap:22px}
+.top nav a{text-decoration:none;color:var(--dim);font-weight:500;font-size:15px}
+.top nav a:hover{color:var(--text)}
+.lang{display:flex;border:1px solid var(--border);border-radius:999px;padding:3px;gap:2px}
+.lang button{border:0;background:transparent;color:var(--dim);font:600 13px Inter,sans-serif;padding:5px 11px;border-radius:999px;cursor:pointer}
+.lang button.on{background:var(--grad);color:#fff}
+@media (max-width:760px){.top nav a.hide-m{display:none}}
+
+/* Hero */
+.hero{position:relative;padding:84px 0 40px;text-align:center}
+.glow{position:absolute;inset:-200px 0 auto;height:720px;background:radial-gradient(600px 320px at 30% 30%,rgba(47,134,255,.30),transparent 70%),radial-gradient(560px 300px at 72% 22%,rgba(122,60,255,.32),transparent 70%);pointer-events:none;filter:blur(10px)}
+.hero .wrap{position:relative}
+.pill{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border:1px solid var(--border);border-radius:999px;background:color-mix(in srgb,var(--card) 70%,transparent);color:var(--dim);font-size:14px;font-weight:500}
+.pill b{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+h1{font-size:clamp(40px,7vw,76px);line-height:1.04;letter-spacing:-.035em;margin:22px auto 18px;max-width:900px;font-weight:800}
+h1 .g{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{font-size:clamp(17px,2.1vw,20px);color:var(--dim);max-width:720px;margin:0 auto}
+.cta{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin:34px 0 14px}
+.btn{display:inline-flex;align-items:center;gap:10px;padding:14px 24px;border-radius:12px;font-weight:600;text-decoration:none;font-size:16px;border:1px solid var(--border);background:var(--card);transition:transform .15s,box-shadow .15s}
+.btn:hover{transform:translateY(-1px)}
+.btn.primary{background:var(--grad);border:0;color:#fff;box-shadow:0 10px 30px -10px rgba(91,108,255,.75)}
+.btn svg{width:18px;height:18px}
+.note{color:var(--faint);font-size:14px}
+.shot-hero{margin:54px auto 0;max-width:1100px;border-radius:16px;overflow:hidden;border:1px solid var(--border);box-shadow:0 40px 120px -30px rgba(70,60,200,.55),0 0 0 1px rgba(255,255,255,.03)}
+
+/* Numeri */
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:60px auto 0}
+.stat{border:1px solid var(--border);background:var(--card);border-radius:14px;padding:18px;text-align:center}
+.stat b{display:block;font-size:28px;letter-spacing:-.02em;background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.stat span{color:var(--dim);font-size:14px}
+@media (max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}}
+
+/* Sezioni */
+section{padding:90px 0}
+.kicker{color:var(--accent);font-weight:700;text-transform:uppercase;letter-spacing:.12em;font-size:13px}
+h2{font-size:clamp(30px,4.4vw,46px);letter-spacing:-.03em;line-height:1.1;margin:10px 0 14px;font-weight:800}
+.sub{color:var(--dim);max-width:680px;font-size:18px;margin:0}
+.center{text-align:center}.center .sub{margin:0 auto}
+
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-top:44px}
+@media (max-width:960px){.grid{grid-template-columns:repeat(2,1fr)}}
+@media (max-width:620px){.grid{grid-template-columns:1fr}}
+.card{border:1px solid var(--border);background:var(--card);border-radius:var(--radius);padding:24px;transition:border-color .2s,transform .2s}
+.card:hover{border-color:color-mix(in srgb,var(--accent) 55%,var(--border));transform:translateY(-2px)}
+.ico{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;background:color-mix(in srgb,var(--accent) 16%,transparent);margin-bottom:14px}
+.ico svg{width:22px;height:22px;stroke:var(--accent);fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.card h3{margin:0 0 6px;font-size:18px;letter-spacing:-.01em}
+.card p{margin:0;color:var(--dim);font-size:15px}
+
+/* Vetrina con screenshot */
+.feature{display:grid;grid-template-columns:1fr 1.35fr;gap:48px;align-items:center;margin-top:70px}
+.feature.rev{grid-template-columns:1.35fr 1fr}
+.feature.rev .txt{order:2}
+@media (max-width:900px){.feature,.feature.rev{grid-template-columns:1fr}.feature.rev .txt{order:0}}
+.feature h3{font-size:clamp(24px,3vw,32px);letter-spacing:-.02em;margin:8px 0 12px;line-height:1.15}
+.feature p{color:var(--dim);margin:0 0 14px}
+.feature ul{margin:0;padding:0;list-style:none;color:var(--dim)}
+.feature li{padding-left:26px;position:relative;margin:8px 0}
+.feature li::before{content:"";position:absolute;left:0;top:9px;width:14px;height:8px;border-left:2px solid var(--ok);border-bottom:2px solid var(--ok);transform:rotate(-45deg)}
+.frame{border-radius:14px;overflow:hidden;border:1px solid var(--border);box-shadow:0 30px 80px -30px rgba(40,30,120,.6)}
+kbd{font:600 13px "JetBrains Mono",monospace;padding:2px 7px;border-radius:6px;border:1px solid var(--border);border-bottom-width:2px;background:var(--bg2);color:var(--text)}
+
+/* Terminale animato */
+.term{background:#0d0d14;border:1px solid var(--border);border-radius:14px;overflow:hidden;font:14px/1.7 "JetBrains Mono",monospace;color:#d6d6e4;text-align:left}
+.term .bar{display:flex;gap:7px;padding:12px 14px;border-bottom:1px solid #1e1e2c;background:#12121c}
+.term .bar i{width:11px;height:11px;border-radius:50%;background:#2c2c3e;display:block}
+.term pre{margin:0;padding:18px 20px;white-space:pre-wrap}
+.c-g{color:#3ccf8e}.c-b{color:#5ea2ff}.c-d{color:#7d7d96}.c-y{color:#ffd166}
+.cursor{display:inline-block;width:9px;height:17px;background:#d6d6e4;vertical-align:-3px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+
+/* Download */
+.dl{border:1px solid var(--border);border-radius:24px;padding:56px 32px;background:radial-gradient(500px 220px at 20% 0%,rgba(47,134,255,.22),transparent 70%),radial-gradient(500px 240px at 85% 100%,rgba(122,60,255,.24),transparent 70%),var(--card);text-align:center}
+.req{display:flex;gap:10px 26px;justify-content:center;flex-wrap:wrap;color:var(--faint);font-size:14px;margin-top:18px}
+
+footer{border-top:1px solid var(--border);padding:34px 0;color:var(--faint);font-size:14px}
+footer .wrap{display:flex;gap:16px;justify-content:space-between;flex-wrap:wrap;align-items:center}
+footer a{color:var(--dim)}
+
+/* Testi bilingue: si mostra solo la lingua attiva */
+[data-lang="it"] .en, [data-lang="en"] .it{display:none !important}
+.reveal{opacity:0;transform:translateY(18px);transition:opacity .7s ease,transform .7s ease}
+.reveal.in{opacity:1;transform:none}
+@media (prefers-reduced-motion: reduce){.reveal{opacity:1;transform:none;transition:none}.cursor{animation:none}}
+</style>
+</head>
+<body data-lang="it">
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="#"><img src="img/logo.png" alt="">Omnix</a>
+    <nav>
+      <a class="hide-m" href="#features"><span class="it">Funzioni</span><span class="en">Features</span></a>
+      <a class="hide-m" href="#tour"><span class="it">Tour</span><span class="en">Tour</span></a>
+      <a class="hide-m" href="#download"><span class="it">Scarica</span><span class="en">Download</span></a>
+      <div class="lang" role="group" aria-label="Lingua / Language">
+        <button data-set="it">IT</button><button data-set="en">EN</button>
+      </div>
+    </nav>
+  </div>
+</header>
+
+<main>
+<section class="hero">
+  <div class="glow"></div>
+  <div class="wrap">
+    <span class="pill"><b>RDP + SSH</b> · <span class="it">nativo per Windows, scritto in Rust</span><span class="en">native for Windows, written in Rust</span></span>
+    <h1>
+      <span class="it">Tutti i tuoi server.<br><span class="g">Un'unica finestra.</span></span>
+      <span class="en">All your servers.<br><span class="g">One window.</span></span>
+    </h1>
+    <p class="lead">
+      <span class="it">Omnix riunisce desktop remoti e terminali SSH in schede, sincronizza le VM dal vCenter e assegna le credenziali giuste da solo. Veloce come un'app di sistema, leggero come un'utility.</span>
+      <span class="en">Omnix brings remote desktops and SSH terminals together in tabs, syncs your VMs from vCenter and picks the right credentials on its own. As fast as a system app, as light as a utility.</span>
+    </p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/teopost/omnix/releases"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg><span class="it">Scarica per Windows</span><span class="en">Download for Windows</span></a>
+      <a class="btn" href="https://github.com/teopost/omnix"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>GitHub</a>
+    </div>
+    <div class="note"><span class="it">Windows 10 / 11 · un solo file da 2 MB · nessuna installazione richiesta</span><span class="en">Windows 10 / 11 · a single 2 MB file · no install required</span></div>
+
+    <div class="shot-hero reveal">
+      <img class="it" src="img/it/hero.png" alt="Omnix con una sessione SSH e il pannello delle connessioni">
+      <img class="en" src="img/en/hero.png" alt="Omnix with an SSH session and the connections panel">
+    </div>
+
+    <div class="stats reveal">
+      <div class="stat"><b>2 MB</b><span class="it">un solo eseguibile</span><span class="en">single executable</span></div>
+      <div class="stat"><b>&lt; 1 s</b><span class="it">all'avvio</span><span class="en">to start</span></div>
+      <div class="stat"><b>RDP + SSH</b><span class="it">nella stessa finestra</span><span class="en">in the same window</span></div>
+      <div class="stat"><b>0</b><span class="it">password su disco</span><span class="en">passwords on disk</span></div>
+    </div>
+  </div>
+</section>
+
+<section id="features">
+  <div class="wrap">
+    <div class="center reveal">
+      <div class="kicker"><span class="it">Funzioni</span><span class="en">Features</span></div>
+      <h2><span class="it">Pensato per chi gestisce centinaia di server</span><span class="en">Built for people who manage hundreds of servers</span></h2>
+      <p class="sub"><span class="it">Tutto quello che ti aspetti da un gestore di connessioni professionale, senza il peso.</span><span class="en">Everything you expect from a professional connection manager, without the bloat.</span></p>
+    </div>
+    <div class="grid">
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
+        <h3><span class="it">RDP integrato</span><span class="en">Built-in RDP</span></h3>
+        <p><span class="it">Il motore di Desktop remoto di Microsoft dentro le schede: NLA, RD Gateway, appunti, dischi, risoluzione che si adatta alla finestra.</span><span class="en">Microsoft's Remote Desktop engine inside tabs: NLA, RD Gateway, clipboard, drives and a resolution that follows the window.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg></div>
+        <h3><span class="it">Terminale SSH vero</span><span class="en">A real SSH terminal</span></h3>
+        <p><span class="it">OpenSSH di Windows in un terminale GPU-friendly: 256 colori, mouse, vim e htop, 13 temi, font a scelta, drag & drop per caricare file.</span><span class="en">Windows OpenSSH in a fast terminal: 256 colors, mouse, vim and htop, 13 themes, any font, drag & drop to upload files.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="M4 7a8 3 0 0 0 16 0 8 3 0 0 0-16 0v10a8 3 0 0 0 16 0V7"/><path d="M4 12a8 3 0 0 0 16 0"/></svg></div>
+        <h3><span class="it">Sincronizzazione vCenter</span><span class="en">vCenter sync</span></h3>
+        <p><span class="it">Importa le VM e le tiene aggiornate: raggruppa per cartella, datacenter o custom attribute; RDP per Windows, SSH per Linux.</span><span class="en">Imports your VMs and keeps them up to date: group by folder, datacenter or custom attribute; RDP for Windows, SSH for Linux.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="M4 6h16M7 12h10M10 18h4"/></svg></div>
+        <h3><span class="it">Regole per le credenziali</span><span class="en">Credential rules</span></h3>
+        <p><span class="it">«Se il dominio è contoso.local usa Contoso admin»: condizioni su host, cartella, sistema operativo o attributi vCenter, con anteprima dal vivo.</span><span class="en">"If the domain is contoso.local use Contoso admin": conditions on host, folder, OS or vCenter attributes, with a live preview.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg></div>
+        <h3><span class="it">Password al sicuro</span><span class="en">Passwords kept safe</span></h3>
+        <p><span class="it">Windows Credential Manager o 1Password con Windows Hello. Copia negli appunti esclusa dalla cronologia e cancellata dopo 30 s.</span><span class="en">Windows Credential Manager or 1Password with Windows Hello. Clipboard copies stay out of history and are wiped after 30 s.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg></div>
+        <h3><span class="it">Ricerca rapida</span><span class="en">Quick search</span></h3>
+        <p><span class="it"><kbd>Alt</kbd>+<kbd>Spazio</kbd> da qualunque app: scrivi, premi Invio e sei connesso. Se è già aperta ti porta alla sessione esistente.</span><span class="en"><kbd>Alt</kbd>+<kbd>Space</kbd> from any app: type, hit Enter, you're in. If it's already open it takes you to that session.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="11" height="9" rx="1.5"/><rect x="10" y="10" width="11" height="9" rx="1.5"/></svg></div>
+        <h3><span class="it">Schede staccabili</span><span class="en">Detachable tabs</span></h3>
+        <p><span class="it">Trascina una scheda fuori dalla barra e diventa una finestra: perfetto con più monitor. Colori per scheda, cartella o connessione.</span><span class="en">Drag a tab out of the bar and it becomes a window: perfect for multiple monitors. Colors per tab, folder or connection.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9M10 21a2 2 0 0 0 4 0"/></svg></div>
+        <h3><span class="it">Notifiche di fine comando</span><span class="en">Command-done notifications</span></h3>
+        <p><span class="it">Lanci un aggiornamento lungo e riduci la finestra: Omnix ti avvisa quando torna il prompt e ti riporta alla sessione con un clic.</span><span class="en">Start a long upgrade and minimize: Omnix tells you when the prompt comes back and takes you to the session in one click.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="M14 3h7v7M21 3l-9 9M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg></div>
+        <h3><span class="it">Avvio su misura</span><span class="en">Custom launch</span></h3>
+        <p><span class="it">Comandi automatici dopo la connessione (<code>sudo su -</code>, <code>cd /opt/app</code>), herdr remoto o qualsiasi comando: tmux, mosh, kubectl.</span><span class="en">Automatic commands after connecting (<code>sudo su -</code>, <code>cd /opt/app</code>), remote herdr or any command: tmux, mosh, kubectl.</span></p></div>
+    </div>
+  </div>
+</section>
+
+<section id="tour">
+  <div class="wrap">
+    <div class="center reveal">
+      <div class="kicker">Tour</div>
+      <h2><span class="it">Uno sguardo da vicino</span><span class="en">A closer look</span></h2>
+    </div>
+
+    <div class="feature reveal">
+      <div class="txt">
+        <div class="kicker">Overview</div>
+        <h3><span class="it">Tutte le sessioni a colpo d'occhio</span><span class="en">Every session at a glance</span></h3>
+        <p><span class="it">La Dashboard mostra le miniature dal vivo di terminali e desktop remoti. Un clic e ci sei.</span><span class="en">The dashboard shows live thumbnails of terminals and remote desktops. One click and you're there.</span></p>
+        <ul>
+          <li><span class="it">Miniature aggiornate in tempo reale</span><span class="en">Thumbnails refreshed in real time</span></li>
+          <li><span class="it">Zoom con Ctrl + rotellina</span><span class="en">Zoom with Ctrl + mouse wheel</span></li>
+          <li><span class="it">Stato della connessione su ogni scheda</span><span class="en">Connection status on every tab</span></li>
+        </ul>
+      </div>
+      <div class="frame"><img class="it" src="img/it/overview.png" alt="Overview delle sessioni"><img class="en" src="img/en/overview.png" alt="Sessions overview"></div>
+    </div>
+
+    <div class="feature rev reveal">
+      <div class="txt">
+        <div class="kicker"><span class="it">Regole</span><span class="en">Rules</span></div>
+        <h3><span class="it">Le credenziali giuste, sempre</span><span class="en">The right credentials, every time</span></h3>
+        <p><span class="it">Definisci una regola una volta: vale per le connessioni di oggi e per le VM che arriveranno domani dal vCenter.</span><span class="en">Define a rule once: it applies to today's connections and to the VMs vCenter brings tomorrow.</span></p>
+        <ul>
+          <li><span class="it">Condizioni su qualunque custom attribute</span><span class="en">Conditions on any custom attribute</span></li>
+          <li><span class="it">Anteprima di cosa cambia, prima di salvare</span><span class="en">Preview what changes before saving</span></li>
+          <li><span class="it">Credenziale, colore e icona in un colpo</span><span class="en">Credential, color and icon in one go</span></li>
+        </ul>
+      </div>
+      <div class="frame"><img class="it" src="img/it/rules.png" alt="Editor delle regole"><img class="en" src="img/en/rules.png" alt="Rule editor"></div>
+    </div>
+
+    <div class="feature reveal">
+      <div class="txt">
+        <div class="kicker"><span class="it">Ricerca rapida</span><span class="en">Quick search</span></div>
+        <h3><span class="it">Alt+Spazio. Scrivi. Invio.</span><span class="en">Alt+Space. Type. Enter.</span></h3>
+        <p><span class="it">Cerca per nome, host, IP, cartella o attributo vCenter da qualunque applicazione. Le connessioni già aperte sono evidenziate.</span><span class="en">Search by name, host, IP, folder or vCenter attribute from any application. Connections that are already open are highlighted.</span></p>
+        <ul>
+          <li><span class="it">Invio: vai alla sessione già aperta</span><span class="en">Enter: jump to the open session</span></li>
+          <li><span class="it">Ctrl+Invio: aprine un'altra</span><span class="en">Ctrl+Enter: open another one</span></li>
+          <li><span class="it">Usate di recente in cima</span><span class="en">Recently used first</span></li>
+        </ul>
+      </div>
+      <div class="frame"><img class="it" src="img/it/spotlight.png" alt="Ricerca rapida"><img class="en" src="img/en/spotlight.png" alt="Quick search"></div>
+    </div>
+
+    <div class="feature rev reveal">
+      <div class="txt">
+        <div class="kicker"><span class="it">Organizzazione</span><span class="en">Organization</span></div>
+        <h3><span class="it">Cartelle, colori, preferiti</span><span class="en">Folders, colors, favorites</span></h3>
+        <p><span class="it">Una tabella ordinabile per ogni cartella, con utente, credenziale e ultimo utilizzo. Le VM spente sono attenuate.</span><span class="en">A sortable table for every folder, with user, credential and last use. Powered-off VMs are dimmed.</span></p>
+        <ul>
+          <li><span class="it">Trascina per riorganizzare</span><span class="en">Drag to reorganize</span></li>
+          <li><span class="it">Sezione Preferiti in cima</span><span class="en">Favorites section on top</span></li>
+          <li><span class="it">Pannello che si nasconde da solo</span><span class="en">Auto-hiding side panel</span></li>
+        </ul>
+      </div>
+      <div class="frame"><img class="it" src="img/it/folder.png" alt="Tabella della cartella"><img class="en" src="img/en/folder.png" alt="Folder table"></div>
+    </div>
+
+    <div class="feature reveal">
+      <div class="txt">
+        <div class="kicker"><span class="it">Automazione</span><span class="en">Automation</span></div>
+        <h3><span class="it">Pronto quando entri</span><span class="en">Ready the moment you log in</span></h3>
+        <p><span class="it">Omnix digita per te i comandi di ogni connessione e aspetta se serve una password. E quando un comando lungo finisce, ti avvisa.</span><span class="en">Omnix types each connection's commands for you and waits whenever a password is needed. And when a long command finishes, it lets you know.</span></p>
+      </div>
+      <div class="term">
+        <div class="bar"><i></i><i></i><i></i></div>
+<pre><span class="c-g">admin@web-01</span>:<span class="c-b">~</span>$ sudo su - root
+<span class="c-d">[sudo] password for admin:</span>
+<span class="c-g">root@web-01</span>:<span class="c-b">~</span># cd /opt/app
+<span class="c-g">root@web-01</span>:<span class="c-b">/opt/app</span># ./deploy.sh --prod
+<span class="c-y">▸</span> building… done · migrating… done · restarting… done
+<span class="c-g">root@web-01</span>:<span class="c-b">/opt/app</span># <span class="cursor"></span>
+<span class="c-d"><span class="it">🔔 Omnix: «./deploy.sh --prod» terminato dopo 3 min 12 s</span><span class="en">🔔 Omnix: "./deploy.sh --prod" finished after 3 min 12 s</span></span></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap">
+    <div class="dl reveal">
+      <img src="img/logo.png" alt="" style="width:76px;height:76px;margin:0 auto 18px">
+      <h2><span class="it">Prova Omnix</span><span class="en">Try Omnix</span></h2>
+      <p class="sub" style="margin:0 auto"><span class="it">Scarica l'eseguibile, avvialo, aggiungi il tuo vCenter. Le connessioni di Remote Desktop Manager si importano da CSV.</span><span class="en">Download the executable, run it, add your vCenter. Remote Desktop Manager connections import from CSV.</span></p>
+      <div class="cta"><a class="btn primary" href="https://github.com/teopost/omnix/releases"><span class="it">Scarica per Windows</span><span class="en">Download for Windows</span></a><a class="btn" href="https://github.com/teopost/omnix#readme"><span class="it">Documentazione</span><span class="en">Documentation</span></a></div>
+      <div class="req"><span>Windows 10 / 11 x64</span><span>OpenSSH (<span class="it">incluso in Windows</span><span class="en">built into Windows</span>)</span><span class="it">Italiano e inglese</span><span class="en">English and Italian</span></div>
+    </div>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <div><b>Omnix</b> · Stefano Teodorani · <span class="it">sviluppato con Claude (Anthropic)</span><span class="en">built with Claude (Anthropic)</span></div>
+    <div><a href="https://github.com/teopost/omnix">GitHub</a></div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  var saved = null;
+  try { saved = localStorage.getItem('omnix-lang'); } catch(e) {}
+  var q = (location.search.match(/[?&]lang=(it|en)/) || [])[1];
+  var lang = q || saved || ((navigator.language || 'it').toLowerCase().indexOf('it') === 0 ? 'it' : 'en');
+  function apply(l){
+    document.body.setAttribute('data-lang', l);
+    document.documentElement.lang = l;
+    document.title = l === 'it' ? 'Omnix — RDP & SSH per Windows' : 'Omnix — RDP & SSH for Windows';
+    document.querySelectorAll('.lang button').forEach(function(b){ b.classList.toggle('on', b.dataset.set === l); });
+  }
+  document.querySelectorAll('.lang button').forEach(function(b){
+    b.addEventListener('click', function(){ apply(b.dataset.set); try { localStorage.setItem('omnix-lang', b.dataset.set); } catch(e) {} });
+  });
+  apply(lang);
+  var io = 'IntersectionObserver' in window ? new IntersectionObserver(function(es){
+    es.forEach(function(e){ if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } });
+  }, {threshold: .12}) : null;
+  document.querySelectorAll('.reveal').forEach(function(el){ io ? io.observe(el) : el.classList.add('in'); });
+})();
+</script>
+</body>
+</html>

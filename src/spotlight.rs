@@ -1,0 +1,473 @@
+//! Ricerca rapida globale (Alt+Spazio) in stile Spotlight: finestra flottante con campo di
+//! ricerca e risultati. Invio apre la connessione nella finestra principale o, se è già
+//! aperta, porta in primo piano quella sessione; Ctrl+Invio apre comunque una nuova sessione.
+
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::gfx::{glyph, Align, Canvas, Font, R};
+use crate::store::Protocol;
+use crate::theme::{self, cref, pal};
+use crate::util::*;
+
+/// Inviato alla finestra principale quando si sceglie una connessione: wParam = id,
+/// lParam = 1 per aprire una nuova sessione anche se ce n'è già una.
+pub const WM_SPOTLIGHT_PICK: u32 = WM_APP + 310;
+
+#[derive(Clone)]
+pub struct Entry {
+    pub id: u64,
+    pub name: String,
+    pub host: String,
+    pub group: String,
+    pub protocol: Protocol,
+    /// Testo aggiuntivo su cui cercare (IP, referente, servizi…).
+    pub extra: String,
+    pub last_used: u64,
+    pub dim: bool,
+    /// Sessioni già aperte per questa connessione e se almeno una è connessa.
+    pub open: usize,
+    pub connected: bool,
+}
+
+const W: f32 = 640.0;
+const SEARCH_H: f32 = 60.0;
+const ROW_H: f32 = 52.0;
+const MAX_ROWS: usize = 8;
+const ID_EDIT: i32 = 10;
+
+struct State {
+    main: HWND,
+    hwnd: Cell<HWND>,
+    edit: Cell<HWND>,
+    font: HFONT,
+    brush: HBRUSH,
+    dpi: u32,
+    canvas: RefCell<Canvas>,
+    all: Vec<Entry>,
+    results: RefCell<Vec<usize>>,
+    sel: Cell<usize>,
+    hover: Cell<Option<usize>>,
+}
+
+thread_local! {
+    static CURRENT: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+const CLASS: PCWSTR = windows::core::w!("OmnixSpotlight");
+
+pub fn register_class() {
+    unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wndproc),
+            hInstance: GetModuleHandleW(None).unwrap().into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+            lpszClassName: CLASS,
+            style: CS_DROPSHADOW,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+    }
+}
+
+/// Punteggio di corrispondenza (0 = esclusa). Tutte le parole cercate devono comparire.
+fn score(e: &Entry, q: &str) -> u32 {
+    if q.is_empty() {
+        return 1;
+    }
+    let name = e.name.to_lowercase();
+    let host = e.host.to_lowercase();
+    let group = e.group.to_lowercase();
+    let extra = e.extra.to_lowercase();
+    let mut total = 0;
+    for word in q.split_whitespace() {
+        let s = if name.starts_with(word) {
+            100
+        } else if name.split(|c: char| !c.is_alphanumeric()).any(|p| p.starts_with(word)) {
+            70
+        } else if name.contains(word) {
+            50
+        } else if host.starts_with(word) {
+            40
+        } else if host.contains(word) {
+            30
+        } else if group.contains(word) {
+            15
+        } else if extra.contains(word) {
+            10
+        } else {
+            return 0;
+        };
+        total += s;
+    }
+    total
+}
+
+impl State {
+    fn filter(&self) {
+        let q = get_text(self.edit.get()).trim().to_lowercase();
+        let mut scored: Vec<(u32, u64, usize)> = self
+            .all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                let s = score(e, &q);
+                if s == 0 || (q.is_empty() && e.last_used == 0) {
+                    None
+                } else {
+                    Some((s, e.last_used, i))
+                }
+            })
+            .collect();
+        // A parità di punteggio vincono le connessioni usate più di recente.
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(self.all[a.2].name.to_lowercase().cmp(&self.all[b.2].name.to_lowercase())));
+        *self.results.borrow_mut() = scored.into_iter().take(MAX_ROWS).map(|t| t.2).collect();
+        self.sel.set(0);
+        self.relayout();
+    }
+
+    fn px(&self, v: f32) -> i32 {
+        (v * self.dpi as f32 / 96.0).round() as i32
+    }
+
+    fn height(&self) -> f32 {
+        let n = self.results.borrow().len();
+        let q = get_text(self.edit.get());
+        let body = if n > 0 { n as f32 * ROW_H + 16.0 } else { 44.0 };
+        SEARCH_H + body + if q.trim().is_empty() && n > 0 { 26.0 } else { 0.0 }
+    }
+
+    fn relayout(&self) {
+        let hwnd = self.hwnd.get();
+        unsafe {
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            let _ = SetWindowPos(hwnd, None, rc.left, rc.top, self.px(W), self.px(self.height()), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+
+    /// `new_session`: apre un'altra sessione anche se la connessione è già aperta.
+    fn pick(&self, new_session: bool) {
+        let res = self.results.borrow();
+        if let Some(&i) = res.get(self.sel.get()) {
+            let id = self.all[i].id;
+            unsafe {
+                let _ = PostMessageW(Some(self.main), WM_SPOTLIGHT_PICK, WPARAM(id as usize), LPARAM(new_session as isize));
+            }
+        }
+        drop(res);
+        self.close();
+    }
+
+    fn close(&self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd.get());
+        }
+    }
+
+    fn rows_top(&self) -> f32 {
+        let q = get_text(self.edit.get());
+        SEARCH_H + 8.0 + if q.trim().is_empty() && !self.results.borrow().is_empty() { 26.0 } else { 0.0 }
+    }
+
+    fn paint(&self) {
+        let hwnd = self.hwnd.get();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        let c = pal();
+        let q = get_text(self.edit.get());
+        self.canvas.borrow_mut().draw(rc.right as u32, rc.bottom as u32, self.dpi, |p| {
+            p.clear(c.card);
+            p.icon(glyph::SEARCH, R::new(18.0, 0.0, 28.0, SEARCH_H), Font::Icon, c.text_dim);
+            p.hline(0.0, W, SEARCH_H - 1.0, c.border);
+            let res = self.results.borrow();
+            let mut y = self.rows_top();
+            if q.trim().is_empty() && !res.is_empty() {
+                p.text(t!("USATE DI RECENTE", "RECENTLY USED"), R::new(22.0, SEARCH_H + 6.0, 300.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+            }
+            if res.is_empty() {
+                let msg = if q.trim().is_empty() { t!("Scrivi per cercare tra le connessioni", "Type to search your connections") } else { t!("Nessuna connessione trovata", "No connections found") };
+                p.text(msg, R::new(22.0, SEARCH_H, W - 44.0, 44.0), Font::Body, c.text_faint, Align::Left);
+            }
+            for (n, &i) in res.iter().enumerate() {
+                let e = &self.all[i];
+                let r = R::new(8.0, y, W - 16.0, ROW_H - 4.0);
+                if n == self.sel.get() {
+                    p.round(r, 8.0, c.selected);
+                    p.round(R::new(r.x + 2.0, r.y + 12.0, 3.0, r.h - 24.0), 1.5, c.accent);
+                } else if self.hover.get() == Some(n) {
+                    p.round(r, 8.0, c.hover);
+                }
+                let col = if e.dim {
+                    c.text_faint
+                } else if e.protocol == Protocol::Rdp {
+                    c.rdp
+                } else {
+                    c.ssh
+                };
+                let b = R::new(r.x + 12.0, r.y + 8.0, 32.0, 32.0);
+                p.round_a(b, 9.0, col, 0.16);
+                p.icon(if e.protocol == Protocol::Rdp { glyph::MONITOR } else { glyph::TERMINAL }, b, Font::Icon, col);
+                p.text(&e.name, R::new(r.x + 56.0, r.y + 5.0, r.w - 200.0, 22.0), Font::BodyBold, if e.dim { c.text_dim } else { c.text }, Align::Left);
+                let sub = if e.group.is_empty() { e.host.clone() } else { format!("{}  ·  {}", e.host, e.group.replace('/', " › ")) };
+                p.text(&sub, R::new(r.x + 56.0, r.y + 25.0, r.w - 120.0, 18.0), Font::Small, c.text_dim, Align::Left);
+                let tag = if e.protocol == Protocol::Rdp { "RDP" } else { "SSH" };
+                p.text(tag, R::new(r.right() - 60.0, r.y, 48.0, r.h), Font::SmallBold, c.text_faint, Align::Right);
+                if e.open > 0 {
+                    // Già aperta: pastiglia con pallino di stato accanto al nome.
+                    let label = if e.open == 1 { t!("aperta", "open").to_string() } else { tf!("{} aperte", "{} open", e.open) };
+                    let nw = crate::gfx::measure(&e.name, Font::BodyBold).min(r.w - 330.0);
+                    let lw = crate::gfx::measure(&label, Font::SmallBold) + 26.0;
+                    let pill = R::new(r.x + 56.0 + nw + 10.0, r.y + 7.0, lw, 20.0);
+                    let dot = if e.connected { c.ok } else { c.warn };
+                    p.round_a(pill, 10.0, dot, 0.16);
+                    p.circle(pill.x + 10.0, pill.y + pill.h / 2.0, 3.5, dot);
+                    p.text(&label, R::new(pill.x + 18.0, pill.y, lw - 22.0, pill.h), Font::SmallBold, dot, Align::Left);
+                }
+                if n == self.sel.get() {
+                    if e.open > 0 {
+                        p.text(t!("Invio vai  ·  Ctrl+Invio nuova", "Enter go  ·  Ctrl+Enter new"), R::new(r.right() - 290.0, r.y, 220.0, r.h), Font::Small, c.text_faint, Align::Right);
+                    } else {
+                        p.text(t!("Invio ↵", "Enter ↵"), R::new(r.right() - 140.0, r.y, 70.0, r.h), Font::Small, c.text_faint, Align::Right);
+                    }
+                }
+                y += ROW_H;
+            }
+        });
+    }
+
+    fn row_at(&self, y: f32) -> Option<usize> {
+        let top = self.rows_top();
+        if y < top {
+            return None;
+        }
+        let n = ((y - top) / ROW_H) as usize;
+        if n < self.results.borrow().len() {
+            Some(n)
+        } else {
+            None
+        }
+    }
+}
+
+/// Mostra la ricerca rapida (o la chiude se è già aperta).
+pub fn toggle(main: HWND, entries: Vec<Entry>) {
+    let existing = CURRENT.with(|c| c.get());
+    if !existing.is_invalid() && unsafe { IsWindow(Some(existing)) }.as_bool() {
+        unsafe {
+            let _ = DestroyWindow(existing);
+        }
+        return;
+    }
+    unsafe {
+        // Monitor con il cursore: lì compare la finestra.
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut mi);
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = windows::Win32::UI::HiDpi::GetDpiForMonitor(mon, windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let dpi = dpi_x.max(96);
+        let wa = mi.rcWork;
+
+        let face = w("Segoe UI Variable Display");
+        let font = CreateFontW(-(20 * dpi as i32 / 96), 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face.pcwstr());
+        let st = Box::new(State {
+            main,
+            hwnd: Cell::new(HWND::default()),
+            edit: Cell::new(HWND::default()),
+            font,
+            brush: CreateSolidBrush(cref(pal().card)),
+            dpi,
+            canvas: RefCell::new(Canvas::new(HWND::default())),
+            all: entries,
+            results: RefCell::new(Vec::new()),
+            sel: Cell::new(0),
+            hover: Cell::new(None),
+        });
+        let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+        let x = wa.left + ((wa.right - wa.left) - px(W)) / 2;
+        let y = wa.top + (wa.bottom - wa.top) / 5;
+        let ptr = Box::into_raw(st);
+        let title = w(t!("Omnix — Ricerca rapida", "Omnix — Quick search"));
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            CLASS,
+            title.pcwstr(),
+            WS_POPUP,
+            x,
+            y,
+            px(W),
+            px(SEARCH_H + 44.0),
+            None,
+            None,
+            Some(GetModuleHandleW(None).unwrap().into()),
+            Some(ptr as *const c_void),
+        ) else {
+            drop(Box::from_raw(ptr));
+            return;
+        };
+        let st = &*ptr;
+        st.hwnd.set(hwnd);
+        *st.canvas.borrow_mut() = Canvas::new(hwnd);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner as *const _ as *const _, 4);
+        let border = cref(pal().border);
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, 4);
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            windows::core::w!("EDIT"),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            px(56.0),
+            px((SEARCH_H - 28.0) / 2.0),
+            px(W - 76.0),
+            px(28.0),
+            Some(hwnd),
+            Some(HMENU(ID_EDIT as isize as *mut c_void)),
+            Some(GetModuleHandleW(None).unwrap().into()),
+            None,
+        )
+        .unwrap_or_default();
+        send(edit, WM_SETFONT, font.0 as usize, 1);
+        let cue = w(t!("Cerca connessioni… (nome, host, IP, cartella)", "Search connections… (name, host, IP, folder)"));
+        send(edit, EM_SETCUEBANNER, 1, cue.0.as_ptr() as isize);
+        theme::style_control(edit, theme::ControlKind::Edit);
+        let _ = SetWindowSubclass(edit, Some(edit_subclass), 1, ptr as usize);
+        st.edit.set(edit);
+        st.filter();
+        CURRENT.with(|c| c.set(hwnd));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(edit));
+    }
+}
+
+unsafe extern "system" fn edit_subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
+    unsafe {
+        let st = &*(data as *const State);
+        match msg {
+            WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+                VK_DOWN => {
+                    let n = st.results.borrow().len();
+                    if n > 0 {
+                        st.sel.set((st.sel.get() + 1) % n);
+                        let _ = InvalidateRect(Some(st.hwnd.get()), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                VK_UP => {
+                    let n = st.results.borrow().len();
+                    if n > 0 {
+                        st.sel.set((st.sel.get() + n - 1) % n);
+                        let _ = InvalidateRect(Some(st.hwnd.get()), None, false);
+                    }
+                    return LRESULT(0);
+                }
+                VK_RETURN => {
+                    st.pick(GetKeyState(VK_CONTROL.0 as i32) < 0);
+                    return LRESULT(0);
+                }
+                VK_ESCAPE => {
+                    st.close();
+                    return LRESULT(0);
+                }
+                _ => {}
+            },
+            // Invio, Esc e Ctrl+Invio (che arriva come LF): niente "ding" né caratteri.
+            WM_CHAR if wp.0 == 0x0D || wp.0 == 0x0A || wp.0 == 0x1B => return LRESULT(0),
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wp, lp)
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_NCCREATE {
+            let cs = &*(lp.0 as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const State;
+        if p.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        let st = &*p;
+        let k = 96.0 / st.dpi as f32;
+        match msg {
+            WM_ERASEBKGND => LRESULT(1),
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _ = BeginPaint(hwnd, &mut ps);
+                st.paint();
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wp.0 as *mut c_void);
+                SetTextColor(hdc, cref(pal().text));
+                SetBkColor(hdc, cref(pal().card));
+                LRESULT(st.brush.0 as isize)
+            }
+            WM_COMMAND => {
+                if loword(wp.0) as i32 == ID_EDIT && hiword(wp.0) as u32 == EN_CHANGE {
+                    st.filter();
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let h = st.row_at(get_y_lparam(lp) as f32 * k);
+                if h != st.hover.get() {
+                    st.hover.set(h);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                if let Some(n) = st.row_at(get_y_lparam(lp) as f32 * k) {
+                    st.sel.set(n);
+                    st.pick(wp.0 & 0x0008 != 0); // MK_CONTROL: Ctrl+clic = nuova sessione
+                } else {
+                    let _ = SetFocus(Some(st.edit.get()));
+                }
+                LRESULT(0)
+            }
+            WM_ACTIVATE if loword(wp.0) as u32 == WA_INACTIVE => {
+                // Clic altrove: si chiude, come Spotlight.
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                let _ = DestroyWindow(hwnd);
+                LRESULT(0)
+            }
+            WM_NCDESTROY => {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                CURRENT.with(|c| c.set(HWND::default()));
+                let st = Box::from_raw(p as *mut State);
+                let _ = DeleteObject(st.font.into());
+                let _ = DeleteObject(st.brush.into());
+                drop(st);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
