@@ -19,6 +19,7 @@ mod rules;
 mod rulesdlg;
 mod session;
 mod setdlg;
+mod single;
 mod spotlight;
 mod store;
 mod term;
@@ -40,6 +41,16 @@ fn main() {
         std::process::exit(term::askpass_main());
     }
 
+    // Omnix.exe --tray (avvio con Windows: solo nell'area di notifica)
+    // Omnix.exe --connect "Nome connessione"  |  Omnix.exe utente@host  |  Omnix.exe host
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let tray = args.iter().any(|a| a == "--tray");
+    // Una sola copia per cartella dati: le richieste passano a quella già aperta.
+    if !single::acquire() {
+        single::forward(&args, tray);
+        return;
+    }
+
     unsafe {
         // STA + OLE: necessari per ospitare il controllo ActiveX RDP.
         let _ = OleInitialize(None);
@@ -56,17 +67,9 @@ fn main() {
     rdp::register_class();
     term::register_class();
     mainwin::register_class();
-    // Omnix.exe --tray (avvio con Windows: solo nell'area di notifica)
-    // Omnix.exe --connect "Nome connessione"  |  Omnix.exe utente@host  |  Omnix.exe host
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let tray = args.iter().any(|a| a == "--tray");
     let main = mainwin::create(tray);
-    let target = match args.first().map(|s| s.as_str()) {
-        Some("--connect") | Some("-c") => args.get(1).cloned(),
-        Some(a) if !a.starts_with('-') => Some(a.to_string()),
-        _ => None,
-    };
-    if let Some(t) = target {
+    single::mark(main);
+    if let Some(t) = single::target(&args) {
         mainwin::connect_by_name(main, &t);
     }
 

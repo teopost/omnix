@@ -100,6 +100,8 @@ const WM_SYNC_DONE: u32 = WM_APP + 202;
 const WM_STARTUP: u32 = WM_APP + 203;
 /// Copia di utente/password da 1Password terminata: lParam = Box<CopyJob>.
 const WM_COPY_DONE: u32 = WM_APP + 204;
+/// Connessione chiesta da un'altra copia di Omnix: lParam = Box<String>.
+const WM_CONNECT_ARG: u32 = WM_APP + 205;
 /// Svuota gli appunti dopo aver copiato una password.
 const TIMER_CLIP: usize = 3;
 /// Pannello nascosto automaticamente: controlla il mouse sul bordo sinistro.
@@ -4336,6 +4338,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         match msg {
             WM_CREATE => {
                 app.on_create(hwnd);
+                LRESULT(0)
+            }
+            WM_COPYDATA => {
+                // Un'altra copia di Omnix è stata avviata: si mostra questa (ed eventualmente si
+                // apre la connessione richiesta).
+                let cds = &*(lp.0 as *const windows::Win32::System::DataExchange::COPYDATASTRUCT);
+                let Some(args) = crate::single::decode(cds) else { return DefWindowProcW(hwnd, msg, wp, lp) };
+                app.restore();
+                if let Some(t) = crate::single::target(&args) {
+                    let _ = PostMessageW(Some(hwnd), WM_CONNECT_ARG, WPARAM(0), LPARAM(Box::into_raw(Box::new(t)) as isize));
+                }
+                LRESULT(1)
+            }
+            WM_CONNECT_ARG => {
+                // Dopo WM_COPYDATA (che non deve aprire finestre mentre l'altra copia aspetta).
+                let t = Box::from_raw(lp.0 as *mut String);
+                connect_by_name(hwnd, &t);
                 LRESULT(0)
             }
             WM_SIZE => {
