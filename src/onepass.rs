@@ -111,7 +111,7 @@ pub struct OpIndex {
 
 impl OpIndex {
     fn path() -> std::path::PathBuf {
-        crate::store::Store::path().with_file_name("op-index.json")
+        crate::store::Store::local_dir().join("op-index.json")
     }
     pub fn load() -> OpIndex {
         std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()

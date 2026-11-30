@@ -50,7 +50,13 @@ pub fn import_csv(path: &str) -> Result<Vec<Connection>, String> {
         }
         let proto_s = get(i_proto).to_lowercase();
         let port: u16 = get(i_port).parse().unwrap_or(0);
-        let proto = if proto_s.contains("ssh") || proto_s.contains("terminal") || port == 22 { Protocol::Ssh } else { Protocol::Rdp };
+        let proto = if proto_s.contains("vnc") || port == 5900 {
+            Protocol::Vnc
+        } else if proto_s.contains("ssh") || proto_s.contains("terminal") || port == 22 {
+            Protocol::Ssh
+        } else {
+            Protocol::Rdp
+        };
         let mut c = Connection::new(proto);
         c.name = get(i_name);
         c.group = get(i_group).replace('\\', "/");
@@ -185,6 +191,7 @@ pub fn import_rdm(path: &str, root: &str) -> Result<RdmImport, String> {
         let proto = match kind.as_str() {
             "RDPConfigured" | "RDPFilename" => Protocol::Rdp,
             "SSHShell" | "SSH" | "Putty" => Protocol::Ssh,
+            "VNC" => Protocol::Vnc,
             "Credential" => {
                 let (dom, user) = split_domain(&text_of(e, "Credentials/UserName"));
                 let domain = Some(text_of(e, "Credentials/Domain")).filter(|d| !d.is_empty()).unwrap_or(dom);
@@ -218,6 +225,12 @@ pub fn import_rdm(path: &str, root: &str) -> Result<RdmImport, String> {
                 c.port = get("HostPort").parse::<u16>().ok().filter(|&p| p != 22).unwrap_or(0);
                 c.identity_file = get("PrivateKeyFileName");
                 (get("Username"), t.is_some_and(|t| child(t, "SafePassword").is_some()))
+            }
+            Protocol::Vnc => {
+                let (h, p) = split_port(&Some(text_of(e, "VNC/Host")).filter(|h| !h.is_empty()).unwrap_or_else(|| text_of(e, "Url")));
+                c.host = h;
+                c.port = text_of(e, "VNC/Port").parse::<u16>().ok().or(Some(p)).filter(|&p| p != 0 && p != 5900).unwrap_or(0);
+                (text_of(e, "VNC/MsUser"), has(e, "VNC/SafePassword") || has(e, "VNC/MsSafePassword"))
             }
         };
         if c.host.is_empty() {
@@ -320,11 +333,14 @@ pub fn apply_rdm_csv(imp: &mut RdmImport, path: &str) -> Result<CsvMatch, String
     enum Cat {
         Rdp,
         Ssh,
+        Vnc,
         Other,
     }
     let cat = |t: &str| {
         let t = t.to_lowercase();
-        if t.contains("rdp") || t.contains("remote desktop") {
+        if t.contains("vnc") {
+            Cat::Vnc
+        } else if t.contains("rdp") || t.contains("remote desktop") {
             Cat::Rdp
         } else if t.contains("ssh") && !t.contains("tunnel") && !t.contains("key") && !t.contains("chiave") {
             Cat::Ssh
@@ -340,7 +356,11 @@ pub fn apply_rdm_csv(imp: &mut RdmImport, path: &str) -> Result<CsvMatch, String
     let get = |r: &Vec<String>, i: usize| r.get(i).cloned().unwrap_or_default();
     let mut m = CsvMatch::default();
     for c in &mut imp.connections {
-        let want = if c.conn.protocol == Protocol::Rdp { Cat::Rdp } else { Cat::Ssh };
+        let want = match c.conn.protocol {
+            Protocol::Rdp => Cat::Rdp,
+            Protocol::Ssh => Cat::Ssh,
+            Protocol::Vnc => Cat::Vnc,
+        };
         let Some(cands) = rows_by_key.get(&c.key) else { continue };
         let row = cands
             .iter()

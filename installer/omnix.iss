@@ -67,9 +67,17 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\omnix.exe"; Description: "{cm:LaunchProgram,Omnix}"; Flags: nowait postinstall skipifsilent
+; Aggiornamento avviato da Omnix (setup silenzioso con /relaunch=1): Omnix si riapre da solo.
+Filename: "{app}\omnix.exe"; Flags: nowait runasoriginaluser; Check: RelaunchAfterUpdate
 
 [UninstallRun]
 ; Disinstallazione: l'eventuale avvio automatico impostato dal programma va tolto.
 Filename: "{sys}\reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v Omnix /f"; Flags: runhidden; RunOnceId: "DelAutostart"
 
 ; I dati (connessioni, impostazioni, backup in %APPDATA%\Omnix) restano dopo la disinstallazione.
+
+[Code]
+function RelaunchAfterUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;

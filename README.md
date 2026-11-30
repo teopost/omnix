@@ -96,6 +96,34 @@ Utente e password si leggono al momento della connessione dai campi dell'element
 utente»/«username» e «password»). Nelle regole c'è la condizione «Elemento 1Password» (es. «è
 vuoto» per trovare le VM ancora senza credenziali).
 
+## VNC
+
+Le connessioni **VNC** si aprono in una scheda, come RDP e SSH (client integrato, nessun
+programma da installare): «+» › **Nuova connessione VNC…**, oppure nella ricerca
+`vnc host[:porta]` (porta predefinita 5900).
+
+- Funziona con TightVNC, UltraVNC, TigerVNC, RealVNC (con l'autenticazione VNC), x11vnc, la
+  Condivisione schermo di macOS e la console VNC di QEMU/KVM: autenticazione "nessuna",
+  **password VNC** (massimo 8 caratteri) o **utente e password del Mac** (Apple ARD: la
+  Condivisione schermo di macOS funziona anche senza password VNC); codifiche ZRLE, Hextile, CopyRect e Raw; cambio di
+  risoluzione del server.
+- Se il server chiede la password (o, per il Mac, utente e password) e non ce n'è una
+  (propria, profilo, regola o 1Password) Omnix la chiede, con l'opzione di salvarla nel
+  Gestione credenziali.
+- Disegno con la scheda grafica (Direct2D): lo schermo remoto resta in memoria video, si carica
+  solo la parte cambiata e si ridimensiona con un filtro di qualità, senza sfarfallio. Opzione
+  della connessione **Colori ridotti (più veloce)**: 16 bit invece di 32, circa metà dei dati.
+  Il registro `%APPDATA%\Omnix\vnc.log` riporta metodi di accesso, errori e ogni 10 secondi
+  aggiornamenti al secondo, dati ricevuti e tempi (mai password).
+- Schermo adattato alla finestra (ridotto se più grande, altrimenti 1:1 al centro); mouse con
+  rotella, tastiera (anche AltGr, Ctrl+lettera, tasti funzione) e **appunti** nei due sensi
+  (opzione "Condividi gli appunti" della connessione). Ctrl+Alt+Canc: tasto destro sulla
+  scheda › **Invia Ctrl+Alt+Canc**.
+- Non supportati: autenticazioni RealVNC "RA2", VeNCrypt/TLS e MS-Logon di
+  UltraVNC (Omnix indica quali tipi offre il server); per queste resta **Client esterno**, che
+  apre `vnc://host:porta` con il visualizzatore installato.
+- Importazione da Remote Desktop Manager: anche le voci VNC (con la password dal CSV).
+
 ## Riconnessione automatica RDP
 
 Se una sessione RDP cade senza che tu l'abbia chiusa (es. riavvio della VM), Omnix riprova da
@@ -247,6 +275,28 @@ omnix.exe host                    connessione rapida RDP
 Nel terminale: selezione = copia, clic destro = incolla, Ctrl+Shift+C/V, Shift+PgSu/PgGiù per lo
 scrollback.
 
+## Aggiornamenti
+
+All'avvio e poi ogni 12 ore Omnix controlla su GitHub l'ultima release pubblicata (tag `vX.Y.Z`).
+Se è più recente della versione in uso chiede se aggiornare, mostrando le novità. Con **Sì**:
+
+1. scarica `Omnix-Setup-X.Y.Z.exe` e ne verifica lo SHA-256 pubblicato da GitHub (se non
+   corrisponde l'aggiornamento viene annullato);
+2. avvia il setup in modalità silenziosa, per l'utente corrente o per tutti gli utenti come
+   l'installazione in uso (in questo caso Windows chiede la conferma dell'amministratore);
+3. si chiude (con le sessioni aperte, già indicate nella domanda); il setup aggiorna e riapre
+   Omnix. Connessioni e impostazioni restano.
+
+Con **No** quella versione non viene più proposta in automatico. Da Impostazioni:
+**Controlla aggiornamenti…** (subito, mostra sempre l'esito) e **Controlla gli aggiornamenti da
+solo** (attiva/disattiva il controllo automatico). Il controllo legge solo l'API pubblica delle
+release di GitHub: non invia dati su di te o sulle tue connessioni.
+
+Per pubblicare una nuova versione: alzare `version` in `Cargo.toml`, creare il setup
+(`installer\build.ps1`) e una release GitHub con tag `vX.Y.Z` e il setup allegato. Nelle note,
+ogni voce `- testo italiano` seguita dalla riga rientrata con l'inglese: Omnix mostra la lingua
+dell'interfaccia.
+
 ## Avvio con Windows
 
 Impostazioni › **Avvia con Windows**: Omnix parte all'accesso, solo nell'area di notifica
@@ -261,6 +311,19 @@ salvataggio, Omnix ne copia la versione precedente in `backup\connections-AAAA-M
 (ultimi 10 giorni): per ripristinarne una, chiudi Omnix e copiala al posto di `connections.json`.
 Può essere aperta una sola copia di Omnix per cartella dati. Se accanto
 all'eseguibile esiste un `connections.json`, viene usato quello (modalità portable).
+
+**Cartella dati nel cloud** (backup su Dropbox, Google Drive, OneDrive…): Impostazioni ›
+**Cartella dati…** sposta `connections.json` e i backup nella cartella scelta e riavvia Omnix; se
+lì c'è già un file (es. da un altro PC) chiede se usarlo o sostituirlo (quello sostituito finisce
+in `backup`). **Riporta i dati nella cartella predefinita** torna a `%APPDATA%\Omnix`.
+
+- Le **password non vanno nel cloud**: restano nel Gestione credenziali di Windows di ogni PC.
+- Se il file viene aggiornato da fuori (sincronizzazione da un altro PC) Omnix lo ricarica da solo.
+- Se all'avvio la cartella non è raggiungibile (es. Drive non ancora avviato) Omnix chiede se
+  riprovare, usare per quella volta i dati locali o uscire; un file illeggibile (sincronizzazione
+  in corso) non viene mai sovrascritto con un elenco vuoto.
+- Restano sempre sul PC, in `%APPDATA%\Omnix`: la scelta della cartella (`location.json`),
+  l'indice 1Password e il registro VNC.
 
 ## Build
 

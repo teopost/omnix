@@ -175,16 +175,66 @@ fn color(c: u32, a: f32) -> D2D1_COLOR_F {
     }
 }
 
+/// Bitmap in memoria video riusata tra i fotogrammi (vedi `Painter::frame`).
+#[derive(Default)]
+pub struct FrameCache {
+    bmp: Option<ID2D1Bitmap>,
+    w: u32,
+    h: u32,
+    /// Render target a cui appartiene la bitmap (se cambia, va ricreata).
+    rt: usize,
+}
+
 /// Superficie di disegno legata a una finestra.
 pub struct Canvas {
     hwnd: HWND,
+    /// Presentazione senza attendere la sincronizzazione verticale (schermo VNC).
+    immediate: bool,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
 }
 
 impl Canvas {
     pub fn new(hwnd: HWND) -> Canvas {
-        Canvas { hwnd, rt: None, brush: None }
+        Canvas { hwnd, immediate: false, rt: None, brush: None }
+    }
+
+    /// Come `new`, ma `EndDraw` non aspetta la sincronizzazione verticale (DWM compone comunque
+    /// la finestra senza strappi): per contenuti che cambiano di continuo.
+    pub fn new_immediate(hwnd: HWND) -> Canvas {
+        Canvas { hwnd, immediate: true, rt: None, brush: None }
+    }
+
+    /// Carica in memoria video l'immagine `px` (BGRX, w x h): intera se la bitmap è da
+    /// (ri)creare, altrimenti solo la zona `dirty`. Va chiamata prima di `draw`, così chi
+    /// possiede `px` lo può liberare subito; poi si disegna con `Painter::frame`.
+    pub fn upload_frame(&mut self, cache: &mut FrameCache, size: (u32, u32), dpi: u32, px: &[u8], w: u32, h: u32, dirty: Option<(u32, u32, u32, u32)>) {
+        if w == 0 || h == 0 || px.len() < (w * h * 4) as usize {
+            return;
+        }
+        self.ensure(size.0.max(1), size.1.max(1), dpi);
+        let Some(rt) = &self.rt else { return };
+        let rt_id = rt.as_raw() as usize;
+        unsafe {
+            if cache.bmp.is_none() || cache.w != w || cache.h != h || cache.rt != rt_id {
+                let props = D2D1_BITMAP_PROPERTIES {
+                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                };
+                cache.bmp = rt.CreateBitmap(D2D_SIZE_U { width: w, height: h }, Some(px.as_ptr() as *const _), w * 4, &props).ok();
+                cache.w = w;
+                cache.h = h;
+                cache.rt = rt_id;
+            } else if let (Some(b), Some((x0, y0, x1, y1))) = (&cache.bmp, dirty) {
+                let (x1, y1) = (x1.min(w), y1.min(h));
+                if x0 < x1 && y0 < y1 {
+                    let r = D2D_RECT_U { left: x0, top: y0, right: x1, bottom: y1 };
+                    let start = ((y0 * w + x0) * 4) as usize;
+                    let _ = b.CopyFromMemory(Some(&r), px[start..].as_ptr() as *const _, w * 4);
+                }
+            }
+        }
     }
 
     fn ensure(&mut self, w: u32, h: u32, dpi: u32) {
@@ -201,7 +251,7 @@ impl Canvas {
                 let hp = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                     hwnd: self.hwnd,
                     pixelSize: D2D_SIZE_U { width: w, height: h },
-                    presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                    presentOptions: if self.immediate { D2D1_PRESENT_OPTIONS_IMMEDIATELY } else { D2D1_PRESENT_OPTIONS_NONE },
                 };
                 if let Ok(rt) = s.d2d.CreateHwndRenderTarget(&props, &hp) {
                     let _ = rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
@@ -349,6 +399,22 @@ impl Painter {
         })
     }
 
+    /// Disegna in `dest` l'immagine caricata con `Canvas::upload_frame` (filtro cubico di qualità
+    /// se disponibile): l'immagine intera ogni volta, quindi niente bordi tra zone aggiornate
+    /// separatamente e niente sfarfallio.
+    pub fn frame(&self, cache: &FrameCache, dest: R) {
+        let Some(b) = &cache.bmp else { return };
+        if cache.rt != self.rt.as_raw() as usize {
+            return;
+        }
+        unsafe {
+            match self.rt.cast::<ID2D1DeviceContext>() {
+                Ok(dc) => dc.DrawBitmap(b, Some(&dest.d2d()), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None),
+                Err(_) => self.rt.DrawBitmap(b, Some(&dest.d2d()), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None),
+            }
+        }
+    }
+
     /// Immagine BGRA (miniature delle sessioni) scalata nel rettangolo.
     pub fn bitmap(&self, t: &crate::thumb::Thumb, dest: R) {
         let props = D2D1_BITMAP_PROPERTIES {
@@ -440,6 +506,8 @@ pub mod glyph {
     /// Simbolo VMware, disegnato a mano da `Painter::icon` (carattere privato, fuori dai font).
     pub const VMWARE: char = '\u{F0E01}';
     pub const MONITOR: char = '\u{E7F4}';
+    /// VNC (schermo remoto condiviso).
+    pub const VNC: char = '\u{E8AF}';
     pub const TERMINAL: char = '\u{E756}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const FOLDER_OPEN: char = '\u{E838}';

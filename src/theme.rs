@@ -29,6 +29,7 @@ pub struct Palette {
     pub input: u32,
     pub rdp: u32,
     pub ssh: u32,
+    pub vnc: u32,
     pub folder: u32,
     pub ok: u32,
     pub warn: u32,
@@ -53,6 +54,7 @@ pub const DARK: Palette = Palette {
     input: 0x25252C,
     rdp: 0x4C8DFF,
     ssh: 0x36C47C,
+    vnc: 0xB07CF0,
     folder: 0xE9B44C,
     ok: 0x36C47C,
     warn: 0xF2A73B,
@@ -77,6 +79,7 @@ pub const LIGHT: Palette = Palette {
     input: 0xFFFFFF,
     rdp: 0x2463EB,
     ssh: 0x169C49,
+    vnc: 0x8E4EC6,
     folder: 0xD6981C,
     ok: 0x169C49,
     warn: 0xD98A0B,
@@ -193,4 +196,9 @@ pub fn style_control(hwnd: HWND, kind: ControlKind) {
 #[derive(Clone, Copy)]
 pub enum ControlKind {
     Edit,
+}
+
+/// Colore delle connessioni VNC.
+pub fn vnc_color() -> u32 {
+    pal().vnc
 }

@@ -214,18 +214,25 @@ impl State {
                 }
                 let col = if e.dim {
                     c.text_faint
-                } else if e.protocol == Protocol::Rdp {
-                    c.rdp
                 } else {
-                    c.ssh
+                    match e.protocol {
+                        Protocol::Rdp => c.rdp,
+                        Protocol::Ssh => c.ssh,
+                        Protocol::Vnc => c.vnc,
+                    }
                 };
                 let b = R::new(r.x + 12.0, r.y + 8.0, 32.0, 32.0);
                 p.round_a(b, 9.0, col, 0.16);
-                p.icon(if e.protocol == Protocol::Rdp { glyph::MONITOR } else { glyph::TERMINAL }, b, Font::Icon, col);
+                let g = match e.protocol {
+                    Protocol::Rdp => glyph::MONITOR,
+                    Protocol::Ssh => glyph::TERMINAL,
+                    Protocol::Vnc => glyph::VNC,
+                };
+                p.icon(g, b, Font::Icon, col);
                 p.text(&e.name, R::new(r.x + 56.0, r.y + 5.0, r.w - 200.0, 22.0), Font::BodyBold, if e.dim { c.text_dim } else { c.text }, Align::Left);
                 let sub = if e.group.is_empty() { e.host.clone() } else { format!("{}  ·  {}", e.host, e.group.replace('/', " › ")) };
                 p.text(&sub, R::new(r.x + 56.0, r.y + 25.0, r.w - 120.0, 18.0), Font::Small, c.text_dim, Align::Left);
-                let tag = if e.protocol == Protocol::Rdp { "RDP" } else { "SSH" };
+                let tag = e.protocol.label();
                 p.text(tag, R::new(r.right() - 60.0, r.y, 48.0, r.h), Font::SmallBold, c.text_faint, Align::Right);
                 if e.open > 0 {
                     // Già aperta: pastiglia con pallino di stato accanto al nome.

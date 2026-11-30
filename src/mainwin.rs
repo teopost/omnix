@@ -41,10 +41,13 @@ const STATUS_H: f32 = 28.0;
 // Comandi (menu e scorciatoie)
 const M_NEW_RDP: u16 = 1001;
 const M_NEW_SSH: u16 = 1002;
+const M_NEW_VNC: u16 = 1004;
 const M_NEW_MENU: u16 = 1003;
 const M_IMPORT: u16 = 1010;
 const M_OPEN_DATA: u16 = 1011;
 const M_IMPORT_RDM: u16 = 1012;
+const M_DATA_DIR: u16 = 1013;
+const M_DATA_DEFAULT: u16 = 1014;
 const M_CONNECT: u16 = 1101;
 const M_EDIT: u16 = 1102;
 const M_DUPLICATE: u16 = 1103;
@@ -60,6 +63,8 @@ const M_TAB_COPY: u16 = 1121;
 const M_RECONNECT: u16 = 1201;
 const M_FULLSCREEN: u16 = 1202;
 const M_CLOSE_TAB: u16 = 1203;
+/// Ctrl+Alt+Canc alla sessione VNC (la combinazione vera la tiene Windows).
+const M_VNC_CAD: u16 = 1250;
 const M_NEXT_TAB: u16 = 1204;
 const M_PREV_TAB: u16 = 1205;
 const M_SEARCH: u16 = 1206;
@@ -84,6 +89,8 @@ const M_OVERVIEW: u16 = 1517;
 const M_ONEPASS: u16 = 1518;
 const M_OP_LINK: u16 = 1519;
 const M_RDP_RETRY: u16 = 1520;
+const M_UPDATE_CHECK: u16 = 1521;
+const M_UPDATE_AUTO: u16 = 1522;
 const M_LANG_IT: u16 = 1515;
 const M_LANG_EN: u16 = 1516;
 /// Clic sul fumetto della notifica (lParam di WM_TRAY).
@@ -112,6 +119,10 @@ const WM_COPY_DONE: u32 = WM_APP + 204;
 const WM_CONNECT_ARG: u32 = WM_APP + 205;
 /// Indice 1Password pronto (thread): lParam = Box<(bool interattivo, Result<OpIndex, String>)>.
 const WM_OP_INDEX: u32 = WM_APP + 206;
+/// Esito del controllo aggiornamenti (lParam = Box<(manuale, risultato)>).
+const WM_UPDATE_CHECKED: u32 = WM_APP + 207;
+/// Setup della nuova versione scaricato (lParam = Box<Result<percorso, errore>>).
+const WM_UPDATE_READY: u32 = WM_APP + 208;
 /// Svuota gli appunti dopo aver copiato una password.
 const TIMER_CLIP: usize = 3;
 /// Pannello nascosto automaticamente: controlla il mouse sul bordo sinistro.
@@ -129,6 +140,11 @@ const TIMER_STATUS: usize = 1;
 const TIMER_THUMBS: usize = 2;
 /// Anteprima sopra l'icona di notifica: chiusura quando il mouse se ne va e aggiornamento.
 const TIMER_PEEK: usize = 6;
+/// Controllo periodico degli aggiornamenti.
+const TIMER_UPDATE: usize = 7;
+/// Controllo del file dati cambiato da fuori (sincronizzazione da un altro PC).
+const TIMER_DISK: usize = 8;
+const UPDATE_EVERY_MS: u32 = 12 * 60 * 60 * 1000;
 const ZOOM_MIN: f32 = 180.0;
 const ZOOM_MAX: f32 = 620.0;
 const TABLE_ROW_H: f32 = 34.0;
@@ -310,6 +326,14 @@ pub struct App {
     search_collapsed: HashSet<String>,
     /// Testo cercato all'ultima ricostruzione dell'elenco.
     last_filter: String,
+    /// Controllo o download di un aggiornamento in corso.
+    update_busy: bool,
+    /// Versione già proposta in questa sessione (il controllo periodico non la ripropone).
+    update_asked: String,
+    /// Uscita per installare l'aggiornamento: niente domanda sulle sessioni aperte.
+    quitting_update: bool,
+    /// Uscita per riavviarsi con un'altra cartella dati: i dati in memoria non vanno salvati.
+    skip_save: bool,
     rows: Vec<Row>,
     sel: Option<Key>,
     nav_scroll: f32,
@@ -442,6 +466,10 @@ pub fn create(tray: bool) -> HWND {
         collapsed: ui.collapsed.iter().cloned().collect(),
         search_collapsed: HashSet::new(),
         last_filter: String::new(),
+        update_busy: false,
+        update_asked: String::new(),
+        quitting_update: false,
+        skip_save: false,
         store,
         sessions: Vec::new(),
         next_session: 1,
@@ -600,6 +628,8 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_ICON => glyph::PICTURE,
         M_NEW_RDP => glyph::MONITOR,
         M_NEW_SSH => glyph::TERMINAL,
+        M_NEW_VNC => glyph::VNC,
+        M_VNC_CAD => glyph::KEY,
         M_ADD_VC => glyph::CLOUD,
         M_IMPORT | M_IMPORT_RDM => glyph::IMPORT,
         M_RECONNECT => glyph::REFRESH,
@@ -614,9 +644,11 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_VCENTER => glyph::CLOUD,
         M_SYNC => glyph::SYNC,
         M_OPEN_DATA => glyph::FOLDER_OPEN,
+        M_DATA_DIR => glyph::CLOUD,
         M_ABOUT => glyph::INFO,
         M_ONEPASS | M_OP_LINK => glyph::KEY,
         M_RDP_RETRY => glyph::REFRESH,
+        M_UPDATE_CHECK => glyph::SYNC,
         M_AUTOSTART => glyph::PLAY,
         M_NOTIFY => glyph::INFO,
         _ => return None,
@@ -627,6 +659,7 @@ fn proto_color(p: Protocol) -> u32 {
     match p {
         Protocol::Rdp => pal().rdp,
         Protocol::Ssh => pal().ssh,
+        Protocol::Vnc => pal().vnc,
     }
 }
 
@@ -634,6 +667,7 @@ fn proto_glyph(p: Protocol) -> char {
     match p {
         Protocol::Rdp => glyph::MONITOR,
         Protocol::Ssh => glyph::TERMINAL,
+        Protocol::Vnc => glyph::VNC,
     }
 }
 
@@ -2258,6 +2292,9 @@ impl App {
                 rows.push((glyph::KEY, t!("Chiave privata", "Private key").into(), if conn.identity_file.is_empty() { t!("Predefinita / ssh-agent", "Default / ssh-agent").into() } else { conn.identity_file.clone() }));
                 rows.push((glyph::TERMINAL, t!("Comando", "Command").into(), ssh_command_line(conn)));
             }
+            Protocol::Vnc => {
+                rows.push((glyph::VNC, t!("Schermo", "Screen").into(), t!("adattato alla finestra · tastiera, mouse e appunti", "fitted to the window · keyboard, mouse and clipboard").into()));
+            }
         }
 
         let vm_rows: Vec<(char, String, String)> = conn
@@ -3021,6 +3058,7 @@ impl App {
         self.popup(&[
             (M_NEW_RDP, t!("Nuova connessione RDP…", "New RDP connection…"), true, false),
             (M_NEW_SSH, t!("Nuova connessione SSH…", "New SSH connection…"), true, false),
+            (M_NEW_VNC, t!("Nuova connessione VNC…", "New VNC connection…"), true, false),
             (0, "", true, false),
             (M_ADD_VC, t!("Aggiungi vCenter…", "Add vCenter…"), true, false),
             (M_IMPORT_RDM, t!("Importa da Remote Desktop Manager…", "Import from Remote Desktop Manager…"), true, false),
@@ -3061,6 +3099,8 @@ impl App {
             (0, "", true, false),
             (M_IMPORT_RDM, t!("Importa da Remote Desktop Manager…", "Import from Remote Desktop Manager…"), true, false),
             (M_IMPORT, t!("Importa da CSV…", "Import from CSV…"), true, false),
+            (M_DATA_DIR, t!("Cartella dati (es. Dropbox, Google Drive)…", "Data folder (e.g. Dropbox, Google Drive)…"), Store::portable_path().is_none(), false),
+            (M_DATA_DEFAULT, t!("Riporta i dati nella cartella predefinita", "Move data back to the default folder"), Store::custom_dir().is_some() && Store::portable_path().is_none(), false),
             (M_OPEN_DATA, t!("Apri cartella dati", "Open data folder"), true, false),
         ])
     }
@@ -3076,7 +3116,12 @@ impl App {
         let mut items = self.settings_items();
         items.push(crate::menu::Item::submenu(t!("Lingua · Language", "Language · Lingua"), true, langs).with_glyph(glyph::GLOBE));
         items.push(crate::menu::Item::separator());
-        items.extend(Self::menu_items(&[(M_ABOUT, t!("Informazioni su Omnix", "About Omnix"), true, false)]));
+        items.extend(Self::menu_items(&[
+            (M_UPDATE_CHECK, t!("Controlla aggiornamenti…", "Check for updates…"), !self.update_busy, false),
+            (M_UPDATE_AUTO, t!("Controlla gli aggiornamenti da solo", "Check for updates automatically"), true, !self.store.ui.update_off),
+            (0, "", true, false),
+            (M_ABOUT, t!("Informazioni su Omnix", "About Omnix"), true, false),
+        ]));
         self.popup_items(items);
     }
 
@@ -3231,6 +3276,7 @@ impl App {
             (0, "", true, false),
             (M_NEW_RDP, t!("Nuova connessione RDP…", "New RDP connection…"), true, false),
             (M_NEW_SSH, t!("Nuova connessione SSH…", "New SSH connection…"), true, false),
+            (M_NEW_VNC, t!("Nuova connessione VNC…", "New VNC connection…"), true, false),
         ]));
         self.popup_items(items);
     }
@@ -3249,6 +3295,7 @@ impl App {
         use crate::look::COLORS;
         use crate::menu::Item;
         let is_rdp = self.active > 0 && matches!(self.sessions[self.active - 1], Session::Rdp(_));
+        let is_vnc = self.active > 0 && matches!(self.sessions[self.active - 1], Session::Vnc(_));
         let sid = if self.active > 0 { self.sessions[self.active - 1].id() } else { 0 };
         let cur = self.tab_colors.get(&sid).cloned().unwrap_or_default();
         // Colore della connessione (o della cartella), mostrato accanto a "Come la connessione".
@@ -3268,6 +3315,7 @@ impl App {
             (M_RECONNECT, t!("Riconnetti", "Reconnect"), true, false),
             (M_FULLSCREEN, t!("Schermo intero\tCtrl+Shift+Invio", "Full screen\tCtrl+Shift+Enter"), is_rdp, false),
             (M_DETACH, t!("Apri in una finestra separata", "Open in a separate window"), true, false),
+            (M_VNC_CAD, t!("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del"), is_vnc, false),
             (0, "", true, false),
         ]);
         items.push(Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), self.active > 0, Self::copy_items(M_TAB_COPY)).with_glyph(glyph::COPY));
@@ -3390,6 +3438,8 @@ impl App {
             (Protocol::Ssh, r.trim())
         } else if let Some(r) = t.strip_prefix("rdp ") {
             (Protocol::Rdp, r.trim())
+        } else if let Some(r) = t.strip_prefix("vnc ").or_else(|| t.strip_prefix("vnc://")) {
+            (Protocol::Vnc, r.trim())
         } else if t.contains('@') {
             (Protocol::Ssh, t)
         } else {
@@ -3429,7 +3479,7 @@ impl App {
             Some(cred) if cred.source == CredSource::OnePassword => {
                 self.set_status(&tf!("Recupero credenziali \"{}\" da 1Password…", "Retrieving credentials \"{}\" from 1Password…", cred.name), pal().warn);
                 let hwnd = self.hwnd.0 as isize;
-                let need_pw = c.protocol == Protocol::Rdp;
+                let need_pw = c.protocol != Protocol::Ssh;
                 std::thread::spawn(move || {
                     let result = cred.resolve(need_pw);
                     let job = Box::new(CredJob { conn: c, cred, result });
@@ -3439,7 +3489,7 @@ impl App {
                 });
             }
             Some(cred) => {
-                let r = cred.resolve(c.protocol == Protocol::Rdp);
+                let r = cred.resolve(c.protocol != Protocol::Ssh);
                 self.open_with(c, Some(cred), r);
             }
             None => self.open_with(c, None, Ok(Resolved::default())),
@@ -3532,6 +3582,15 @@ impl App {
                 };
                 let style = self.store.terminal.with(&c.term);
                 Session::Ssh(TermSession::new(self.hwnd, sid, c, askpass, style))
+            }
+            Protocol::Vnc => {
+                // La password si chiede solo se il server la vuole (molti VNC non ne hanno).
+                let pw = match &cred {
+                    Some(_) => r.password.clone().filter(|p| !p.is_empty()),
+                    None if c.id != 0 => c.password(),
+                    None => None,
+                };
+                Session::Vnc(crate::vnc::VncSession::new(self.hwnd, sid, c, pw))
             }
         };
         self.sessions.push(session);
@@ -3887,6 +3946,225 @@ impl App {
                 } else {
                     shell_open("cmd.exe", &format!("/k {cmd}"));
                 }
+            }
+            // Il visualizzatore VNC installato che gestisce gli indirizzi vnc:// (TightVNC,
+            // RealVNC, TigerVNC…).
+            Protocol::Vnc => shell_open(&format!("vnc://{}:{}", c.host, c.effective_port()), ""),
+        }
+    }
+
+    // ---------------------------------------------------------------- cartella dati
+
+    /// Sposta i dati in `dir` (None = cartella predefinita) e riavvia Omnix. Se lì c'è già un
+    /// connections.json (es. sincronizzato da un altro PC) si chiede se usarlo o sostituirlo.
+    fn move_data(&mut self, dir: Option<std::path::PathBuf>) {
+        let new_path = dir.as_ref().map(|d| d.join("connections.json")).unwrap_or_else(Store::default_path);
+        let cur = Store::path();
+        let same = |a: &std::path::Path, b: &std::path::Path| a.display().to_string().eq_ignore_ascii_case(&b.display().to_string());
+        if same(&new_path, &cur) {
+            message_box(self.hwnd, &tf!("Le connessioni sono già in:\n{}", "Connections are already in:\n{}", cur.display()), "Omnix", MB_ICONINFORMATION);
+            return;
+        }
+        let where_ = new_path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let mut use_existing = false;
+        if new_path.exists() {
+            let q = tf!(
+                "Nella cartella\n{where_}\nc'è già un file di connessioni (es. salvato da un altro PC).\n\nSì = usa quelle connessioni\nNo = sostituiscile con le connessioni attuali (quelle presenti vengono salvate in \"backup\")\nAnnulla = lascia tutto com'è",
+                "The folder\n{where_}\nalready contains a connections file (e.g. saved by another PC).\n\nYes = use those connections\nNo = replace them with the current connections (the existing ones are saved in \"backup\")\nCancel = leave everything as it is"
+            );
+            match message_box(self.hwnd, &q, "Omnix", MB_YESNOCANCEL | MB_ICONQUESTION) {
+                IDYES => {
+                    let ok = std::fs::read(&new_path).ok().map(|b| serde_json::from_slice::<Store>(&b).is_ok()).unwrap_or(false);
+                    if !ok {
+                        message_box(self.hwnd, &tf!("Il file in {where_} non è leggibile: non lo uso.", "The file in {where_} cannot be read: not using it."), "Omnix", MB_ICONERROR);
+                        return;
+                    }
+                    use_existing = true;
+                }
+                IDNO => {
+                    let bdir = new_path.with_file_name("backup");
+                    let stamp = now_secs();
+                    let _ = std::fs::create_dir_all(&bdir);
+                    if let Err(e) = std::fs::copy(&new_path, bdir.join(format!("connections-sostituito-{stamp}.json"))) {
+                        message_box(self.hwnd, &tf!("Impossibile salvare una copia del file esistente:\n{e}", "Unable to back up the existing file:\n{e}"), "Omnix", MB_ICONERROR);
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        }
+        let open = self.sessions.len() + self.external.len();
+        let mut q = if use_existing {
+            tf!("Omnix userà le connessioni in\n{where_}\ne si riavvia.", "Omnix will use the connections in\n{where_}\nand restart.")
+        } else {
+            tf!("Le connessioni verranno salvate in\n{where_}\ne Omnix si riavvia.", "Connections will be saved in\n{where_}\nand Omnix restarts.")
+        };
+        q += t!(
+            "\n\nLe password non vengono spostate: restano nel Gestione credenziali di Windows di questo PC.",
+            "\n\nPasswords are not moved: they stay in this PC's Windows Credential Manager."
+        );
+        if open > 0 {
+            q += &tf!(" Le {open} sessioni aperte verranno chiuse.", " The {open} open sessions will be closed.");
+        }
+        q += t!("\n\nContinuare?", "\n\nContinue?");
+        if message_box(self.hwnd, &q, "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES {
+            return;
+        }
+        if let Some(d) = &dir {
+            if let Err(e) = std::fs::create_dir_all(d) {
+                message_box(self.hwnd, &tf!("Impossibile usare la cartella:\n{e}", "Unable to use the folder:\n{e}"), "Omnix", MB_ICONERROR);
+                return;
+            }
+        }
+        let old_dir = cur.parent().map(|p| p.to_path_buf());
+        if let Err(e) = Store::set_custom_dir(dir.as_deref()) {
+            message_box(self.hwnd, &tf!("Impossibile salvare la scelta:\n{e}", "Unable to save the choice:\n{e}"), "Omnix", MB_ICONERROR);
+            return;
+        }
+        if !use_existing {
+            // Si scrivono le connessioni attuali nella nuova cartella, con i backup giornalieri.
+            if let Err(e) = self.store.save() {
+                let _ = Store::set_custom_dir(old_dir.as_deref().filter(|_| !same(&cur, &Store::default_path())));
+                message_box(self.hwnd, &tf!("Impossibile salvare nella nuova cartella:\n{e}", "Unable to save in the new folder:\n{e}"), "Omnix", MB_ICONERROR);
+                return;
+            }
+            if let (Some(from), Some(to)) = (old_dir.as_ref().map(|d| d.join("backup")), new_path.parent().map(|p| p.join("backup"))) {
+                if let Ok(rd) = std::fs::read_dir(&from) {
+                    let _ = std::fs::create_dir_all(&to);
+                    for e in rd.flatten() {
+                        let dest = to.join(e.file_name());
+                        if !dest.exists() {
+                            let _ = std::fs::copy(e.path(), dest);
+                        }
+                    }
+                }
+            }
+        }
+        // Riavvio: la nuova copia legge i dati dalla nuova cartella; questa esce senza salvare.
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe).spawn();
+        }
+        self.skip_save = true;
+        self.quitting_update = true;
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Il file dati è stato aggiornato da fuori (es. Dropbox/Drive con le modifiche fatte su un
+    /// altro PC): si ricaricano le connessioni, tenendo lo stato della finestra di questo PC.
+    fn reload_if_changed(&mut self) {
+        if !Store::changed_on_disk() {
+            return;
+        }
+        // File a metà (sincronizzazione in corso): si riprova al prossimo controllo.
+        let Ok(mut fresh) = Store::load_checked() else { return };
+        fresh.ui = std::mem::take(&mut self.store.ui);
+        self.store = fresh;
+        crate::onepass::configure(&self.store.onepassword);
+        self.pw_cache.borrow_mut().clear();
+        self.rebuild_rows();
+        self.invalidate();
+        self.set_status(
+            t!("Connessioni aggiornate: il file è stato modificato da fuori (es. sincronizzazione da un altro PC).", "Connections reloaded: the file was changed outside Omnix (e.g. synced from another PC)."),
+            pal().ok,
+        );
+    }
+
+    // ---------------------------------------------------------------- aggiornamenti
+
+    /// Controlla in background se su GitHub c'è una versione più recente. `manual`: chiesto
+    /// dall'utente (si mostra sempre l'esito, anche "nessun aggiornamento" o un errore).
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        if manual {
+            self.set_status(t!("Controllo degli aggiornamenti…", "Checking for updates…"), pal().warn);
+        }
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let r = Box::new((manual, crate::update::check()));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_UPDATE_CHECKED, WPARAM(0), LPARAM(Box::into_raw(r) as isize));
+            }
+        });
+    }
+
+    fn update_checked(&mut self, manual: bool, r: Result<Option<crate::update::Release>, String>) {
+        self.update_busy = false;
+        let cur = crate::update::current();
+        let rel = match r {
+            Err(e) => {
+                if manual {
+                    message_box(self.hwnd, &tf!("Controllo degli aggiornamenti non riuscito:\n{e}", "Update check failed:\n{e}"), "Omnix", MB_ICONWARNING);
+                }
+                return;
+            }
+            Ok(None) => {
+                if manual {
+                    self.set_status(&tf!("Omnix è aggiornata (versione {cur}).", "Omnix is up to date (version {cur})."), pal().ok);
+                    message_box(self.hwnd, &tf!("Omnix è aggiornata: la versione {cur} è l'ultima pubblicata.", "Omnix is up to date: version {cur} is the latest release."), "Omnix", MB_ICONINFORMATION);
+                }
+                return;
+            }
+            Ok(Some(rel)) => rel,
+        };
+        // In automatico: una versione rifiutata o già proposta in questa sessione non si ripropone.
+        if !manual && (self.store.ui.update_skip == rel.version || self.update_asked == rel.version) {
+            return;
+        }
+        self.update_asked = rel.version.clone();
+        let notes = crate::update::short_notes(&rel.notes, 8, crate::i18n::en());
+        let open = self.sessions.len() + self.external.len();
+        let mut q = tf!(
+            "È disponibile un aggiornamento: Omnix {} (in uso: {cur}).",
+            "An update is available: Omnix {} (installed: {cur}).",
+            rel.version
+        );
+        if !notes.is_empty() {
+            q += &tf!("\n\nNovità:\n{notes}", "\n\nWhat's new:\n{notes}");
+        }
+        q += t!("\n\nAggiornare adesso? Omnix verrà chiuso, aggiornato e riaperto.", "\n\nUpdate now? Omnix will be closed, updated and reopened.");
+        if open > 0 {
+            q += &tf!(" Le {open} sessioni aperte verranno chiuse.", " The {open} open sessions will be closed.");
+        }
+        if message_box(self.hwnd, &q, "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES {
+            self.store.ui.update_skip = rel.version.clone();
+            self.save();
+            self.set_status(
+                &tf!("Aggiornamento a {} rimandato: Impostazioni › Controlla aggiornamenti…", "Update to {} postponed: Settings › Check for updates…", rel.version),
+                pal().text_dim,
+            );
+            return;
+        }
+        self.update_busy = true;
+        self.set_status(&tf!("Scaricamento di Omnix {}…", "Downloading Omnix {}…", rel.version), pal().warn);
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let r = Box::new(crate::update::download(&rel));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_UPDATE_READY, WPARAM(0), LPARAM(Box::into_raw(r) as isize));
+            }
+        });
+    }
+
+    /// Setup scaricato: lo si avvia e Omnix si chiude (il setup lo riapre a fine installazione).
+    fn update_ready(&mut self, r: Result<std::path::PathBuf, String>) {
+        self.update_busy = false;
+        let started = r.and_then(|p| crate::update::run_installer(&p));
+        match started {
+            Ok(()) => {
+                self.quitting_update = true;
+                self.set_status(t!("Installazione dell'aggiornamento…", "Installing the update…"), pal().warn);
+                unsafe {
+                    let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            Err(e) => {
+                self.set_status(&tf!("Aggiornamento non riuscito: {e}", "Update failed: {e}"), pal().err);
+                message_box(self.hwnd, &tf!("Aggiornamento non riuscito:\n{e}", "Update failed:\n{e}"), "Omnix", MB_ICONERROR);
             }
         }
     }
@@ -4475,6 +4753,7 @@ impl App {
         match id {
             M_NEW_RDP => self.new_connection(Protocol::Rdp),
             M_NEW_SSH => self.new_connection(Protocol::Ssh),
+            M_NEW_VNC => self.new_connection(Protocol::Vnc),
             M_NEW_MENU => self.new_menu(),
             M_SPOTLIGHT => self.open_spotlight(),
             M_TRAY_OPEN => self.restore(),
@@ -4498,6 +4777,13 @@ impl App {
             }
             M_TOGGLE_NAV => self.toggle_nav(),
             M_COLOR => self.pick_look(true),
+            M_VNC_CAD => {
+                if self.active > 0 {
+                    if let Session::Vnc(v) = &mut self.sessions[self.active - 1] {
+                        v.send_ctrl_alt_del();
+                    }
+                }
+            }
             M_DETACH => {
                 if self.active > 0 {
                     self.detach(self.active - 1, None);
@@ -4610,6 +4896,29 @@ impl App {
             },
             M_NAV_AUTOHIDE => self.toggle_autohide(),
             M_ONEPASS => self.op_settings(),
+            M_UPDATE_CHECK => self.start_update_check(true),
+            M_DATA_DIR => {
+                if let Some(dir) = pick_folder(self.hwnd, t!("Cartella dove salvare le connessioni", "Folder where connections are saved")) {
+                    self.move_data(Some(dir));
+                }
+            }
+            M_DATA_DEFAULT => self.move_data(None),
+            M_UPDATE_AUTO => {
+                self.store.ui.update_off = !self.store.ui.update_off;
+                self.save();
+                if self.store.ui.update_off {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), TIMER_UPDATE);
+                    }
+                    self.set_status(t!("Controllo automatico degli aggiornamenti disattivato.", "Automatic update check turned off."), pal().ok);
+                } else {
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_UPDATE, UPDATE_EVERY_MS, None);
+                    }
+                    self.start_update_check(false);
+                    self.set_status(t!("Omnix controllerà gli aggiornamenti all'avvio e ogni 12 ore.", "Omnix will check for updates at startup and every 12 hours."), pal().ok);
+                }
+            }
             M_RDP_RETRY => {
                 self.store.ui.rdp_no_retry = !self.store.ui.rdp_no_retry;
                 crate::rdp::set_auto_reconnect(!self.store.ui.rdp_no_retry);
@@ -4671,7 +4980,7 @@ impl App {
 
     fn on_close(&mut self) -> bool {
         let active = self.sessions.len() + self.external.len();
-        if active > 0 {
+        if active > 0 && !self.quitting_update {
             let r = message_box(
                 self.hwnd,
                 &tf!("Ci sono {active} sessioni aperte. Chiuderle e uscire?", "There are {active} open sessions. Close them and exit?"),
@@ -4698,7 +5007,9 @@ impl App {
         let mut c: Vec<String> = self.collapsed.iter().cloned().collect();
         c.sort();
         self.store.ui.collapsed = c;
-        let _ = self.store.save();
+        if !self.skip_save {
+            let _ = self.store.save();
+        }
         // Una password copiata da poco non resta negli appunti dopo l'uscita.
         if let Some(seq) = self.clip_secret.take() {
             clipboard_clear_if(self.hwnd, seq);
@@ -4860,6 +5171,32 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(1)
             }
+            crate::vnc::WM_VNC_SAVE_USER => {
+                let job = Box::from_raw(lp.0 as *mut (u64, String));
+                if let Some(c) = app.store.connections.iter_mut().find(|c| c.id == job.0) {
+                    c.username = job.1;
+                    app.save();
+                }
+                LRESULT(0)
+            }
+            WM_UPDATE_CHECKED => {
+                let r = Box::from_raw(lp.0 as *mut (bool, Result<Option<crate::update::Release>, String>));
+                app.update_checked(r.0, r.1);
+                LRESULT(0)
+            }
+            WM_UPDATE_READY => {
+                let r = Box::from_raw(lp.0 as *mut Result<std::path::PathBuf, String>);
+                app.update_ready(*r);
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_DISK => {
+                app.reload_if_changed();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_UPDATE => {
+                app.start_update_check(false);
+                LRESULT(0)
+            }
             WM_OP_INDEX => {
                 let job = Box::from_raw(lp.0 as *mut (bool, Result<crate::onepass::OpIndex, String>));
                 app.op_index_done(job.0, job.1);
@@ -5003,6 +5340,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_STARTUP => {
+                SetTimer(Some(hwnd), TIMER_DISK, 4000, None);
+                if !app.store.ui.update_off {
+                    app.start_update_check(false);
+                    SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_EVERY_MS, None);
+                }
                 if app.store.onepassword.mode != crate::onepass::OpMode::Desktop && app.store.onepassword.is_configured() {
                     app.start_op_index(false);
                 }
@@ -5169,5 +5511,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
+    }
+}
+
+/// Scelta di una cartella (finestra di Windows "Seleziona cartella").
+fn pick_folder(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::*;
+    unsafe {
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let opts = dlg.GetOptions().ok()?;
+        let _ = dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let t = w(title);
+        let _ = dlg.SetTitle(t.pcwstr());
+        dlg.Show(Some(owner)).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.map(std::path::PathBuf::from)
     }
 }

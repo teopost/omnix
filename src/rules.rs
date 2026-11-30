@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{Connection, Protocol};
+use crate::store::Connection;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -203,8 +203,7 @@ pub fn value_of(c: &Connection, field: &str) -> String {
         "domain" => domain_of(c),
         "folder" => c.group.clone(),
         "protocol" => match c.protocol {
-            Protocol::Rdp => "RDP".into(),
-            Protocol::Ssh => "SSH".into(),
+            p => p.label().into(),
         },
         "os" => c.vm.as_ref().map(|v| v.guest_os.clone()).unwrap_or_default(),
         "origin" => c.vm.as_ref().map(|v| v.vcenter.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| "Manuale".into()),
@@ -276,6 +275,7 @@ pub fn known_values(conns: &[Connection], field: &str) -> Vec<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Protocol;
     use crate::vcenter::VmInfo;
 
     fn vm_conn(name: &str, dns: &str, proto: Protocol, company: &str) -> Connection {

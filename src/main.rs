@@ -30,6 +30,9 @@ mod termstyle;
 mod theme;
 mod thumb;
 mod transfer;
+mod update;
+mod rfb;
+mod vnc;
 mod traypeek;
 mod util;
 mod vcenter;
@@ -37,6 +40,52 @@ mod vcenter;
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+/// All'avvio: la cartella dati scelta (es. Dropbox) deve essere raggiungibile e il file
+/// leggibile; altrimenti si chiede cosa fare invece di partire con un elenco vuoto.
+fn check_data() -> bool {
+    use windows::Win32::Foundation::HWND;
+    loop {
+        if store::Store::portable_path().is_none() {
+            if let Some(dir) = store::Store::custom_dir() {
+                if !dir.exists() {
+                    let r = util::native_message_box(
+                        HWND::default(),
+                        &tf!(
+                            "La cartella dati non è raggiungibile:\n{}\n\n(es. Google Drive o Dropbox non ancora avviati, oppure disco non collegato)\n\nSì = riprova\nNo = per questa volta usa i dati locali (%APPDATA%\\Omnix)\nAnnulla = esci",
+                            "The data folder cannot be reached:\n{}\n\n(e.g. Google Drive or Dropbox not started yet, or drive not connected)\n\nYes = try again\nNo = use the local data this time (%APPDATA%\\Omnix)\nCancel = exit",
+                            dir.display()
+                        ),
+                        "Omnix",
+                        MB_YESNOCANCEL | MB_ICONWARNING,
+                    );
+                    match r {
+                        IDYES => continue,
+                        IDNO => store::Store::use_local_for_session(),
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        match store::Store::load_checked() {
+            Ok(_) => return true,
+            Err(e) => {
+                let r = util::native_message_box(
+                    HWND::default(),
+                    &tf!(
+                        "Impossibile leggere le connessioni:\n{e}\n\nSe il file è in una cartella sincronizzata potrebbe essere in aggiornamento: riprova tra poco. I backup giornalieri sono nella sottocartella \"backup\".",
+                        "Unable to read the connections:\n{e}\n\nIf the file is in a synced folder it may be updating: try again shortly. Daily backups are in the \"backup\" subfolder."
+                    ),
+                    "Omnix",
+                    MB_RETRYCANCEL | MB_ICONERROR,
+                );
+                if r != IDRETRY {
+                    return false;
+                }
+            }
+        }
+    }
+}
 
 fn main() {
     // Modalità SSH_ASKPASS: ssh.exe rilancia questo stesso eseguibile per chiedere la password.
@@ -51,6 +100,9 @@ fn main() {
     // Una sola copia per cartella dati: le richieste passano a quella già aperta.
     if !single::acquire() {
         single::forward(&args, tray);
+        return;
+    }
+    if !check_data() {
         return;
     }
 
@@ -69,6 +121,7 @@ fn main() {
     spotlight::register_class();
     traypeek::register_class();
     rdp::register_class();
+    vnc::register_class();
     term::register_class();
     mainwin::register_class();
     let main = mainwin::create(tray);

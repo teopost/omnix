@@ -1,10 +1,11 @@
-//! Astrazione comune alle schede di sessione (RDP o SSH).
+//! Astrazione comune alle schede di sessione (RDP, SSH o VNC).
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::rdp::RdpSession;
 use crate::term::TermSession;
+use crate::vnc::VncSession;
 
 /// Messaggio inviato alla finestra principale: wParam = id sessione, lParam = SessionEvent.
 pub const WM_SESSION_EVENT: u32 = WM_APP + 100;
@@ -49,6 +50,7 @@ pub enum Status {
 pub enum Session {
     Rdp(Box<RdpSession>),
     Ssh(Box<TermSession>),
+    Vnc(Box<VncSession>),
 }
 
 impl Session {
@@ -56,12 +58,14 @@ impl Session {
         match self {
             Session::Rdp(s) => s.id,
             Session::Ssh(s) => s.id,
+            Session::Vnc(s) => s.id,
         }
     }
     pub fn hwnd(&self) -> HWND {
         match self {
             Session::Rdp(s) => s.hwnd,
             Session::Ssh(s) => s.hwnd,
+            Session::Vnc(s) => s.hwnd,
         }
     }
     /// Miniatura per l'Overview: il terminale si disegna anche nascosto; RDP solo se visibile.
@@ -69,6 +73,7 @@ impl Session {
         match self {
             Session::Rdp(s) => crate::thumb::capture_window(s.hwnd),
             Session::Ssh(s) => s.snapshot(),
+            Session::Vnc(s) => s.snapshot(),
         }
     }
     pub fn title(&self) -> String {
@@ -78,6 +83,7 @@ impl Session {
         match self {
             Session::Rdp(s) => s.conn(),
             Session::Ssh(s) => s.conn(),
+            Session::Vnc(s) => s.conn(),
         }
     }
     pub fn status(&self) -> Status {
@@ -94,6 +100,11 @@ impl Session {
                     Status::Disconnected
                 }
             }
+            Session::Vnc(s) => match s.state {
+                crate::vnc::VncState::Connecting => Status::Connecting,
+                crate::vnc::VncState::Connected => Status::Connected,
+                crate::vnc::VncState::Disconnected => Status::Disconnected,
+            },
         }
     }
     pub fn repaint(&self) {
@@ -118,7 +129,7 @@ impl Session {
     /// Testo della notifica in sospeso (comando terminato, campanella).
     pub fn take_notice(&mut self) -> Option<String> {
         match self {
-            Session::Rdp(_) => None,
+            Session::Rdp(_) | Session::Vnc(_) => None,
             Session::Ssh(s) => s.take_notice(),
         }
     }
@@ -126,18 +137,21 @@ impl Session {
         match self {
             Session::Rdp(s) => s.focus(),
             Session::Ssh(s) => s.focus(),
+            Session::Vnc(s) => s.focus(),
         }
     }
     pub fn reconnect(&mut self) {
         match self {
             Session::Rdp(s) => s.manual_connect(),
             Session::Ssh(s) => s.start(),
+            Session::Vnc(s) => s.connect(),
         }
     }
     pub fn close(&mut self) {
         match self {
             Session::Rdp(s) => s.close(),
             Session::Ssh(s) => s.close(),
+            Session::Vnc(s) => s.close(),
         }
     }
 }

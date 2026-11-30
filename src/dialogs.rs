@@ -40,6 +40,8 @@ const TERM_IDS: (i32, i32, i32) = (ID_T_SCHEME, ID_T_FONT, ID_T_SIZE);
 const ID_LAUNCHER: i32 = 123;
 const ID_LAUNCH: i32 = 124;
 const ID_POSTCMD: i32 = 125;
+const ID_VNC_CLIP: i32 = 128;
+const ID_VNC_FAST: i32 = 129;
 
 /// Campi delle opzioni SSH secondo il programma di avvio.
 fn apply_launcher(f: &Form, l: Launcher) {
@@ -77,11 +79,53 @@ fn set_cue(h: HWND, text: &str) {
     send(h, EM_SETCUEBANNER, 1, t.0.as_ptr() as isize);
 }
 
-fn apply_proto(f: &Form, p: Protocol, g_rdp: usize, g_ssh: usize, g_rdp_cred: usize) {
-    let rdp = p == Protocol::Rdp;
-    f.show_group(g_rdp, rdp);
-    f.show_group(g_rdp_cred, rdp);
-    f.show_group(g_ssh, !rdp);
+fn apply_proto(f: &Form, p: Protocol, g_rdp: usize, g_ssh: usize, g_rdp_cred: usize, g_vnc: usize) {
+    f.show_group(g_rdp, p == Protocol::Rdp);
+    f.show_group(g_rdp_cred, p == Protocol::Rdp);
+    f.show_group(g_ssh, p == Protocol::Ssh);
+    f.show_group(g_vnc, p == Protocol::Vnc);
+}
+
+/// Credenziali VNC (il server le chiede e non ce ne sono di salvate, oppure sono state
+/// rifiutate). `login`: servono utente e password dell'account (Condivisione schermo di macOS),
+/// altrimenti solo la password VNC. Restituisce utente, password e se salvarle.
+pub fn ask_vnc_password(owner: HWND, conn: &Connection, allow_save: bool, wrong: bool, login: bool) -> Option<(String, String, bool)> {
+    const W: i32 = 460;
+    let title = if login { tf!("Accesso al Mac - {}", "Sign in to the Mac - {}", conn.display_name()) } else { tf!("Password VNC - {}", "VNC password - {}", conn.display_name()) };
+    let mut f = Form::new(owner, &title, W, 240);
+    if wrong {
+        f.note_line(if login {
+            t!("Utente o password rifiutati: riprova.", "Username or password rejected: try again.")
+        } else {
+            t!("La password è stata rifiutata dal server: riprova.", "The password was rejected by the server: try again.")
+        });
+    }
+    let u = if login { Some(f.row_edit(t!("Utente del Mac", "Mac username"), ID_USER, &conn.username, 0)) } else { None };
+    let pw = f.row_edit("Password", ID_PASS, "", ES_PASSWORD as u32);
+    if allow_save {
+        f.row_check(t!("Salva la password per questa connessione", "Save the password for this connection"), ID_SAVE, true);
+    }
+    f.note_line(if login {
+        t!("Utente e password dell'account macOS (es. quello con cui accedi al Mac).", "Username and password of the macOS account (e.g. the one you sign in to the Mac with).")
+    } else {
+        t!("Le password VNC usano al massimo 8 caratteri.", "VNC passwords use at most 8 characters.")
+    });
+    f.buttons(t!("Connetti", "Connect"), W);
+    f.fit_height(W);
+    f.set_command(Box::new(move |f: &Form, id, _code| match id {
+        IDOK_ => f.close(IDOK_),
+        IDCANCEL_ => f.close(IDCANCEL_),
+        _ => {}
+    }));
+    let focus = match u {
+        Some(u) if conn.username.is_empty() => u,
+        _ => pw,
+    };
+    if f.run_modal(owner, focus) != IDOK_ {
+        return None;
+    }
+    let user = if login { f.text(ID_USER).trim().to_string() } else { String::new() };
+    Some((user, f.text(ID_PASS), allow_save && f.checked(ID_SAVE)))
 }
 
 fn browse_key(owner: HWND) -> Option<String> {
@@ -137,7 +181,7 @@ pub fn edit_connection(
     let g = f.row_combo(t!("Cartella", "Folder"), ID_GROUP, &group_refs, 0, true);
     set_text(g, &conn.group);
     set_cue(g, t!("es. Clienti/ACME (vuoto = radice)", "e.g. Customers/ACME (empty = root)"));
-    f.row_combo(t!("Protocollo", "Protocol"), ID_PROTO, &["RDP (Windows)", "SSH (Linux)"], if conn.protocol == Protocol::Rdp { 0 } else { 1 }, false);
+    f.row_combo(t!("Protocollo", "Protocol"), ID_PROTO, &["RDP (Windows)", "SSH (Linux)", t!("VNC (schermo condiviso)", "VNC (shared screen)")], conn.protocol.index(), false);
     let h = f.row_edit("Host", ID_HOST, &conn.host, 0);
     set_cue(h, t!("nome DNS o indirizzo IP", "DNS name or IP address"));
     f.row_edit(t!("Porta", "Port"), ID_PORT, &conn.effective_port().to_string(), ES_NUMBER as u32);
@@ -197,6 +241,16 @@ pub fn edit_connection(
     f.end_group();
     let y_rdp = f.y();
     f.set_y(top);
+    let g_vnc = f.begin_group();
+    f.row_check(t!("Condividi gli appunti", "Share the clipboard"), ID_VNC_CLIP, conn.redirect_clipboard);
+    f.row_check(t!("Colori ridotti (più veloce)", "Reduced colours (faster)"), ID_VNC_FAST, conn.vnc_fast);
+    f.note_line(t!(
+        "Appunti: il testo copiato sul computer remoto arriva negli appunti di Windows e quello copiato qui viene mandato al server quando la sessione prende il focus. Colori ridotti: 16 bit invece di 32, circa metà dei dati (utile su reti lente o con schermi molto grandi).",
+        "Clipboard: text copied on the remote computer reaches the Windows clipboard, and text copied here is sent to the server when the session gets the focus. Reduced colours: 16 bit instead of 32, about half the data (useful on slow networks or very large screens)."
+    ));
+    f.end_group();
+    let y_vnc = f.y();
+    f.set_y(top);
     let g_ssh = f.begin_group();
     let launchers: Vec<String> = Launcher::ALL.iter().map(|l| l.label().to_string()).collect();
     f.row_combo_s(t!("Avvia con", "Start with"), ID_LAUNCHER, &launchers, Launcher::ALL.iter().position(|l| *l == conn.launcher).unwrap_or(0));
@@ -220,7 +274,7 @@ pub fn edit_connection(
     crate::termdlg::add_override_rows(&mut f, TERM_IDS, term, &conn.term);
     f.end_group();
     f.end_group();
-    bottom = bottom.max(y_rdp).max(f.y());
+    bottom = bottom.max(y_rdp).max(y_vnc).max(f.y());
 
     // --- Note
     f.set_y(top);
@@ -233,7 +287,7 @@ pub fn edit_connection(
     f.buttons(t!("Salva", "Save"), W);
     f.fit_height(W);
     f.set_tab_pages(ID_TABS, vec![p_gen, p_cred, p_opt, p_notes]);
-    apply_proto(&f, conn.protocol, g_rdp, g_ssh, g_rdp_cred);
+    apply_proto(&f, conn.protocol, g_rdp, g_ssh, g_rdp_cred, g_vnc);
     apply_cred(&f, cred_idx);
     let op_link = std::rc::Rc::new(std::cell::RefCell::new(conn.op_link.clone()));
     let (op2, idx2, conn2) = (op_link.clone(), op_index.clone(), conn.clone());
@@ -246,11 +300,11 @@ pub fn edit_connection(
 
     f.set_command(Box::new(move |f: &Form, id, code| match id {
         ID_PROTO if code == CBN_SELCHANGE => {
-            let p = if f.combo_sel(ID_PROTO) == 0 { Protocol::Rdp } else { Protocol::Ssh };
-            apply_proto(f, p, g_rdp, g_ssh, g_rdp_cred);
-            // Aggiorna la porta se era quella predefinita dell'altro protocollo.
+            let p = Protocol::from_index(f.combo_sel(ID_PROTO));
+            apply_proto(f, p, g_rdp, g_ssh, g_rdp_cred, g_vnc);
+            // Aggiorna la porta se era quella predefinita di un altro protocollo.
             let port = f.text(ID_PORT);
-            if port.is_empty() || port == "3389" || port == "22" {
+            if port.is_empty() || port == "3389" || port == "22" || port == "5900" {
                 set_text(f.item(ID_PORT), &p.default_port().to_string());
             }
         }
@@ -315,7 +369,7 @@ pub fn edit_connection(
     if !conn.is_synced() {
         c.name = f.text(ID_NAME).trim().to_string();
         c.group = f.text(ID_GROUP).trim().trim_matches('/').to_string();
-        c.protocol = if f.combo_sel(ID_PROTO) == 0 { Protocol::Rdp } else { Protocol::Ssh };
+        c.protocol = Protocol::from_index(f.combo_sel(ID_PROTO));
         c.host = f.text(ID_HOST).trim().to_string();
     }
     c.port = f.text(ID_PORT).trim().parse().unwrap_or(c.protocol.default_port());
@@ -324,7 +378,8 @@ pub fn edit_connection(
     c.gateway = f.text(ID_GATEWAY).trim().to_string();
     c.admin = f.checked(ID_ADMIN);
     c.redirect_drives = f.checked(ID_DRIVES);
-    c.redirect_clipboard = f.checked(ID_CLIP);
+    c.redirect_clipboard = f.checked(if c.protocol == Protocol::Vnc { ID_VNC_CLIP } else { ID_CLIP });
+    c.vnc_fast = f.checked(ID_VNC_FAST);
     c.identity_file = f.text(ID_KEY).trim().to_string();
     c.extra_args = f.text(ID_EXTRA).trim().to_string();
     c.launcher = Launcher::ALL[f.combo_sel(ID_LAUNCHER).min(2)];

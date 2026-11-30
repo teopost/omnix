@@ -18,20 +18,32 @@ pub enum Protocol {
     #[default]
     Rdp,
     Ssh,
+    Vnc,
 }
 
 impl Protocol {
+    /// Ordine nelle tendine.
+    pub const ALL: [Protocol; 3] = [Protocol::Rdp, Protocol::Ssh, Protocol::Vnc];
+
     pub fn default_port(self) -> u16 {
         match self {
             Protocol::Rdp => 3389,
             Protocol::Ssh => 22,
+            Protocol::Vnc => 5900,
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             Protocol::Rdp => "RDP",
             Protocol::Ssh => "SSH",
+            Protocol::Vnc => "VNC",
         }
+    }
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
+    }
+    pub fn from_index(i: usize) -> Protocol {
+        Self::ALL.get(i).copied().unwrap_or(Protocol::Rdp)
     }
 }
 
@@ -56,6 +68,9 @@ pub struct Connection {
     pub redirect_drives: bool,
     /// Solo RDP: redireziona gli appunti (default sì).
     pub redirect_clipboard: bool,
+    /// Solo VNC: colori ridotti (16 bit) per avere meno dati da trasferire.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vnc_fast: bool,
     /// Solo SSH: file della chiave privata (-i).
     pub identity_file: String,
     /// Solo SSH: argomenti aggiuntivi per ssh.exe.
@@ -233,28 +248,117 @@ pub struct UiState {
     pub rdp_no_retry: bool,
     /// Lingua dell'interfaccia: "it", "en" oppure "" (come Windows).
     pub lang: String,
+    /// Niente controllo automatico degli aggiornamenti.
+    pub update_off: bool,
+    /// Versione per cui l'utente ha risposto "No": non la si ripropone in automatico.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub update_skip: String,
+}
+
+/// Ultimo stato del file dati scritto o letto da noi (data di modifica, dimensione): serve a
+/// riconoscere le modifiche arrivate da fuori (sincronizzazione Dropbox/Drive da un altro PC).
+static LAST_DISK: std::sync::Mutex<Option<(std::time::SystemTime, u64)>> = std::sync::Mutex::new(None);
+/// Cartella dati scelta non raggiungibile all'avvio: per questa volta si usano i dati locali.
+static FORCE_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Location {
+    /// Cartella con connections.json scelta dall'utente (es. dentro Dropbox o Google Drive).
+    data_dir: String,
 }
 
 impl Store {
+    /// Cartella di Omnix sul PC (%APPDATA%\Omnix): posizione dei dati, cache e registri locali.
+    pub fn local_dir() -> PathBuf {
+        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        base.join("Omnix")
+    }
+
+    /// Modalità portable: connections.json accanto all'eseguibile.
+    pub fn portable_path() -> Option<PathBuf> {
+        let p = std::env::current_exe().ok()?.with_file_name("connections.json");
+        p.exists().then_some(p)
+    }
+
+    /// Cartella dati scelta dall'utente (vuota = quella predefinita in %APPDATA%).
+    pub fn custom_dir() -> Option<PathBuf> {
+        let b = std::fs::read(Self::local_dir().join("location.json")).ok()?;
+        let l: Location = serde_json::from_slice(&b).ok()?;
+        Some(PathBuf::from(l.data_dir.trim())).filter(|p| !p.as_os_str().is_empty())
+    }
+
+    /// Imposta (o, con None, toglie) la cartella dati scelta dall'utente.
+    pub fn set_custom_dir(dir: Option<&std::path::Path>) -> std::io::Result<()> {
+        let f = Self::local_dir().join("location.json");
+        match dir {
+            Some(d) => {
+                std::fs::create_dir_all(Self::local_dir())?;
+                let l = Location { data_dir: d.display().to_string() };
+                std::fs::write(f, serde_json::to_vec_pretty(&l)?)
+            }
+            None => match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
+    }
+
+    /// Per questa sessione si usano i dati locali (cartella scelta non raggiungibile).
+    pub fn use_local_for_session() {
+        FORCE_LOCAL.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn default_path() -> PathBuf {
+        Self::local_dir().join("connections.json")
+    }
+
     pub fn path() -> PathBuf {
-        // File di connessione accanto all'exe se presente (modalità portable),
-        // altrimenti in %APPDATA%\Omnix.
-        if let Ok(exe) = std::env::current_exe() {
-            let p = exe.with_file_name("connections.json");
-            if p.exists() {
-                return p;
+        // 1. accanto all'exe (portable); 2. cartella scelta dall'utente; 3. %APPDATA%\Omnix.
+        if let Some(p) = Self::portable_path() {
+            return p;
+        }
+        if !FORCE_LOCAL.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(d) = Self::custom_dir() {
+                return d.join("connections.json");
             }
         }
-        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        base.join("Omnix").join("connections.json")
+        Self::default_path()
+    }
+
+    fn record_disk(p: &std::path::Path) {
+        let m = std::fs::metadata(p).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        *LAST_DISK.lock().unwrap() = m;
+    }
+
+    /// Il file dati è stato cambiato da fuori (es. sincronizzato da un altro PC)?
+    pub fn changed_on_disk() -> bool {
+        let Some(now) = std::fs::metadata(Self::path()).ok().and_then(|m| Some((m.modified().ok()?, m.len()))) else {
+            return false;
+        };
+        *LAST_DISK.lock().unwrap() != Some(now)
+    }
+
+    /// Legge i dati; errore se il file c'è ma non si riesce a leggere (es. sincronizzazione in
+    /// corso): meglio non partire vuoti e poi sovrascriverlo.
+    pub fn load_checked() -> Result<Store, String> {
+        let p = Self::path();
+        let mut s: Store = match std::fs::read(&p) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::default(),
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        };
+        Self::record_disk(&p);
+        s.fixup();
+        Ok(s)
     }
 
     pub fn load() -> Store {
-        let p = Self::path();
-        let mut s: Store = std::fs::read(&p)
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        Self::load_checked().unwrap_or_default()
+    }
+
+    fn fixup(&mut self) {
+        let s = self;
         let max = s
             .connections
             .iter()
@@ -270,7 +374,6 @@ impl Store {
         if s.upgrade() {
             let _ = s.save();
         }
-        s
     }
 
     /// Migrazioni dei dati salvati da versioni precedenti. Restituisce true se ha cambiato qualcosa.
@@ -351,7 +454,9 @@ impl Store {
         Self::daily_backup(&p);
         let tmp = p.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, &p)
+        std::fs::rename(&tmp, &p)?;
+        Self::record_disk(&p);
+        Ok(())
     }
 
     /// Prima del primo salvataggio di ogni giorno copia il file attuale in
