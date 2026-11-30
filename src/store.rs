@@ -375,9 +375,36 @@ impl Store {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        Self::daily_backup(&p);
         let tmp = p.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, &p)
+    }
+
+    /// Prima del primo salvataggio di ogni giorno copia il file attuale in
+    /// `backup\connections-AAAA-MM-GG.json` (accanto ai dati) e tiene gli ultimi 10.
+    fn daily_backup(p: &std::path::Path) {
+        let Some(dir) = p.parent().map(|d| d.join("backup")) else { return };
+        if !p.exists() {
+            return;
+        }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+        let dest = dir.join(format!("connections-{y:04}-{m:02}-{d:02}.json"));
+        if dest.exists() || std::fs::create_dir_all(&dir).is_err() || std::fs::copy(p, &dest).is_err() {
+            return;
+        }
+        // Solo gli ultimi 10 (i nomi con la data si ordinano da soli).
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut files: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("connections-") && n.ends_with(".json")))
+                .collect();
+            files.sort();
+            while files.len() > 10 {
+                let _ = std::fs::remove_file(files.remove(0));
+            }
+        }
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -468,5 +495,29 @@ pub fn cred_delete(target: &str) {
     let t = w(target);
     unsafe {
         let _ = CredDeleteW(t.pcwstr(), CRED_TYPE_GENERIC, None);
+    }
+}
+
+/// Giorni dal 1970-01-01 -> (anno, mese, giorno) nel calendario gregoriano.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod date_tests {
+    #[test]
+    fn civil_dates() {
+        assert_eq!(super::civil_from_days(0), (1970, 1, 1));
+        assert_eq!(super::civil_from_days(20_787), (2026, 11, 30));
+        assert_eq!(super::civil_from_days(11_016), (2000, 2, 29));
     }
 }

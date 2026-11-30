@@ -186,7 +186,10 @@ l'eseguibile viene spostato, al primo avvio il percorso si aggiorna da solo.
 
 ## Dati
 
-Le connessioni sono in `%APPDATA%\Omnix\connections.json` (senza password). Se accanto
+Le connessioni sono in `%APPDATA%\Omnix\connections.json` (senza password). Ogni giorno, al primo
+salvataggio, Omnix ne copia la versione precedente in `backup\connections-AAAA-MM-GG.json`
+(ultimi 10 giorni): per ripristinarne una, chiudi Omnix e copiala al posto di `connections.json`.
+Può essere aperta una sola copia di Omnix per cartella dati. Se accanto
 all'eseguibile esiste un `connections.json`, viene usato quello (modalità portable).
 
 Il programma si chiamava **ai-rc**: al primo avvio Omnix copia `%APPDATA%\ai-rc\connections.json`
