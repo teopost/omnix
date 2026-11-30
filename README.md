@@ -43,8 +43,10 @@ connessioni possono usare al posto di utente/password propri.
 
 Impostazioni › **1Password…**:
 
-- **Accesso**: app 1Password (Windows Hello) oppure **Service Account** (token in sola lettura;
-  resta nel Windows Credential Manager, mai nel file delle connessioni).
+- **Accesso**: app 1Password (Windows Hello), **Service Account** (token `ops_…` in sola lettura)
+  oppure **1Password Connect** (indirizzo del server + token JWT, tramite la sua API REST; opzione
+  per i certificati self-signed). I token restano nel Windows Credential Manager, mai nel file
+  delle connessioni.
 - **Vault** da usare (es. «CORP ITC | Virtual Machines»): Omnix ne indicizza solo titoli, URL e
   utente — mai le password — in `op-index.json`, aggiornato all'avvio e con «Aggiorna indice».
 - **Abbina connessioni…**: per ogni connessione propone l'elemento il cui titolo o URL
