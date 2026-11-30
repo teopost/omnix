@@ -27,6 +27,11 @@ const ID_EXTRA: i32 = 115;
 const ID_NOTES: i32 = 116;
 const ID_SAVE: i32 = 117;
 const ID_CRED: i32 = 118;
+const ID_OPITEM: i32 = 126;
+const ID_OPBTN: i32 = 127;
+/// Voci della tendina Profilo: 0 = Automatica, 1 = elemento 1Password, 2 = utente e password
+/// propri, 3.. = profili.
+const CRED_OP: usize = 1;
 const ID_TABS: i32 = 119;
 const ID_T_SCHEME: i32 = 120;
 const ID_T_FONT: i32 = 121;
@@ -52,9 +57,12 @@ fn apply_launcher(f: &Form, l: Launcher) {
     send(f.item(ID_LAUNCH), EM_SETCUEBANNER, 1, t.0.as_ptr() as isize);
 }
 
-fn apply_cred(f: &Form, profile: bool) {
+/// Utente e password della connessione servono solo con "Automatica" (come ripiego) e con
+/// "Utente e password propri".
+fn apply_cred(f: &Form, sel: usize) {
+    let own = sel == 0 || sel == CRED_OP + 1;
     for id in [ID_USER, ID_PASS, ID_CLEARPASS, ID_DOMAIN] {
-        f.enable(id, !profile);
+        f.enable(id, own);
     }
 }
 
@@ -112,6 +120,7 @@ pub fn edit_connection(
     creds: &(Vec<String>, Vec<u64>),
     auto_hint: &str,
     term: &crate::termstyle::TermStyle,
+    op_index: &crate::onepass::OpIndex,
 ) -> Option<(Connection, PasswordChange)> {
     const W: i32 = 560;
     let mut f = Form::new(owner, title, W, 480);
@@ -144,11 +153,21 @@ pub fn edit_connection(
     // --- Credenziali
     f.set_y(top);
     let p_cred = f.begin_group();
-    // 0 = Automatica (regole), 1 = credenziali proprie, 2.. = profili.
-    let mut cred_items = vec![t!("Automatica (regole)", "Automatic (rules)").to_string()];
+    // 0 = Automatica (regole), 1 = elemento 1Password, 2 = credenziali proprie, 3.. = profili.
+    let mut cred_items = vec![t!("Automatica (regole)", "Automatic (rules)").to_string(), t!("Elemento 1Password", "1Password item").to_string()];
     cred_items.extend(creds.0.iter().cloned());
-    let cred_idx = if conn.credential_manual { 1 + creds.1.iter().position(|&i| i == conn.credential).unwrap_or(0) } else { 0 };
+    let cred_idx = if conn.credential_manual {
+        CRED_OP + 1 + creds.1.iter().position(|&i| i == conn.credential).unwrap_or(0)
+    } else if conn.op_link.is_some() {
+        CRED_OP
+    } else {
+        0
+    };
     f.row_combo_s(t!("Profilo", "Profile"), ID_CRED, &cred_items, cred_idx);
+    let op_label = |l: &Option<crate::onepass::OpLink>| l.as_ref().map(|l| l.label()).unwrap_or_default();
+    let ope = f.row_edit_button("1Password", ID_OPITEM, &op_label(&conn.op_link), ID_OPBTN);
+    send(ope, EM_SETREADONLY, 1, 0);
+    set_cue(ope, t!("nessun elemento: «…» per sceglierlo dal vault", "no item: \"…\" to pick it from the vault"));
     f.note_line(&tf!("Automatica: {auto_hint}", "Automatic: {auto_hint}"));
     let u = f.row_edit(t!("Utente", "Username"), ID_USER, &conn.username, 0);
     set_cue(u, t!("utente", "username"));
@@ -215,7 +234,9 @@ pub fn edit_connection(
     f.fit_height(W);
     f.set_tab_pages(ID_TABS, vec![p_gen, p_cred, p_opt, p_notes]);
     apply_proto(&f, conn.protocol, g_rdp, g_ssh, g_rdp_cred);
-    apply_cred(&f, cred_idx >= 2);
+    apply_cred(&f, cred_idx);
+    let op_link = std::rc::Rc::new(std::cell::RefCell::new(conn.op_link.clone()));
+    let (op2, idx2, conn2) = (op_link.clone(), op_index.clone(), conn.clone());
     apply_launcher(&f, conn.launcher);
     if conn.is_synced() {
         for id in [ID_NAME, ID_GROUP, ID_PROTO, ID_HOST] {
@@ -233,7 +254,32 @@ pub fn edit_connection(
                 set_text(f.item(ID_PORT), &p.default_port().to_string());
             }
         }
-        ID_CRED if code == CBN_SELCHANGE => apply_cred(f, f.combo_sel(ID_CRED) >= 2),
+        ID_CRED if code == CBN_SELCHANGE => {
+            let sel = f.combo_sel(ID_CRED);
+            apply_cred(f, sel);
+            // "Elemento 1Password" senza elemento: si apre subito la scelta.
+            if sel == CRED_OP && op2.borrow().is_none() {
+                if let Some(Some(l)) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), None) {
+                    set_text(f.item(ID_OPITEM), &l.label());
+                    *op2.borrow_mut() = Some(l);
+                }
+            }
+        }
+        ID_OPBTN => {
+            let cur = op2.borrow().clone();
+            if let Some(choice) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), cur.as_ref()) {
+                set_text(f.item(ID_OPITEM), &op_label(&choice));
+                // Collegare un elemento = usarlo; scollegarlo = tornare ad Automatica.
+                let sel = match &choice {
+                    Some(_) => CRED_OP,
+                    None if f.combo_sel(ID_CRED) == CRED_OP => 0,
+                    None => f.combo_sel(ID_CRED),
+                };
+                f.set_combo_sel(ID_CRED, sel);
+                apply_cred(f, sel);
+                *op2.borrow_mut() = choice;
+            }
+        }
         ID_LAUNCHER if code == CBN_SELCHANGE => apply_launcher(f, Launcher::ALL[f.combo_sel(ID_LAUNCHER).min(2)]),
         ID_KEYBTN => {
             if let Some(path) = browse_key(f.hwnd) {
@@ -244,6 +290,11 @@ pub fn edit_connection(
             if f.text(ID_HOST).trim().is_empty() {
                 f.select_tab(ID_TABS, 0);
                 message_box(f.hwnd, t!("Specifica l'host (nome o indirizzo IP).", "Enter the host (name or IP address)."), "Omnix", MB_ICONWARNING);
+                return;
+            }
+            if f.combo_sel(ID_CRED) == CRED_OP && op2.borrow().is_none() {
+                f.select_tab(ID_TABS, 1);
+                message_box(f.hwnd, t!("Scegli l'elemento 1Password con il pulsante «…», oppure un altro profilo.", "Pick the 1Password item with the \"…\" button, or another profile."), "Omnix", MB_ICONWARNING);
                 return;
             }
             if f.combo_sel(ID_PROTO) == 1 && Launcher::ALL[f.combo_sel(ID_LAUNCHER).min(2)] == Launcher::Custom && f.text(ID_LAUNCH).trim().is_empty() {
@@ -286,10 +337,18 @@ pub fn edit_connection(
         0 => {
             c.credential_manual = false;
             c.credential = 0;
+            c.op_link = None;
+        }
+        // Elemento 1Password collegato.
+        CRED_OP => {
+            c.credential_manual = false;
+            c.credential = 0;
+            c.op_link = op_link.borrow().clone();
         }
         n => {
             c.credential_manual = true;
-            c.credential = creds.1.get(n - 1).copied().unwrap_or(0);
+            c.credential = creds.1.get(n - CRED_OP - 1).copied().unwrap_or(0);
+            c.op_link = None;
         }
     }
     let pw = f.text(ID_PASS);

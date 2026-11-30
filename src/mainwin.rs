@@ -714,6 +714,7 @@ impl App {
         let mut probe = c.clone();
         probe.credential_manual = false;
         probe.credential = 0;
+        probe.op_link = None;
         match self.cred_for(&probe) {
             (Some(cr), origin) if !origin.is_empty() => tf!("{}, da {origin}.", "{}, from {origin}.", cr.name),
             _ => t!(
@@ -3135,7 +3136,7 @@ impl App {
         let title = tf!("Nuova connessione {}", "New {} connection", proto.label());
         let creds = setdlg::cred_choices(&self.store, t!("Utente e password propri", "Own username and password"));
         let hint = self.auto_hint(&c);
-        if let Some((mut c, pw)) = dialogs::edit_connection(self.hwnd, &title, &c, &self.groups(), &creds, &hint, &self.store.terminal) {
+        if let Some((mut c, pw)) = dialogs::edit_connection(self.hwnd, &title, &c, &self.groups(), &creds, &hint, &self.store.terminal, &self.op_index) {
             c.id = self.store.alloc_id();
             if let PasswordChange::Set(p) = &pw {
                 c.set_password(Some(p));
@@ -3152,7 +3153,7 @@ impl App {
         let Some(c) = self.store.get(id).cloned() else { return };
         let creds = setdlg::cred_choices(&self.store, t!("Utente e password propri", "Own username and password"));
         let hint = self.auto_hint(&c);
-        if let Some((c, pw)) = dialogs::edit_connection(self.hwnd, &tf!("Modifica — {}", "Edit — {}", c.display_name()), &c, &self.groups(), &creds, &hint, &self.store.terminal) {
+        if let Some((c, pw)) = dialogs::edit_connection(self.hwnd, &tf!("Modifica — {}", "Edit — {}", c.display_name()), &c, &self.groups(), &creds, &hint, &self.store.terminal, &self.op_index) {
             match pw {
                 PasswordChange::Set(p) => c.set_password(Some(&p)),
                 PasswordChange::Clear => c.set_password(None),

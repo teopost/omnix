@@ -570,6 +570,14 @@ impl Form {
         self.y += FIELD_H + 2.0 + MARGIN;
     }
 
+    /// Imposta la voce selezionata di una combo (senza notifica).
+    pub fn set_combo_sel(&self, id: i32, n: usize) {
+        if let Some(Kind::Combo { items, sel, .. }) = self.find(id).map(|w| &w.kind) {
+            sel.set(n.min(items.len().saturating_sub(1)));
+        }
+        self.invalidate();
+    }
+
     /// Ridimensiona l'area client all'altezza usata.
     pub fn fit_height(&self, total_w: i32) {
         unsafe {

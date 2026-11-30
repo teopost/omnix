@@ -53,7 +53,8 @@ Impostazioni › **1Password…**:
   corrisponde a nome VM, host, nome DNS o IP. ★ esatto (titolo o URL uguale), ☆ probabile (il
   titolo inizia con il nome o lo contiene, es. «APP-SRV01 administrator»), ⚠ più elementi (es.
   utenze diverse della stessa VM): scegli tu. «Collega gli esatti» li conferma in blocco.
-- Tasto destro su una connessione › **Elemento 1Password…** per collegarla (o scollegarla) a mano.
+- Nella connessione, Modifica › **Credenziali** › Profilo «**Elemento 1Password**» e pulsante «…» per
+  sceglierlo (candidati in cima, ricerca); oppure tasto destro › **Elemento 1Password…**.
 - Opzione «Usa da solo l'elemento quando la corrispondenza è esatta e unica»: le VM nuove del
   vCenter usano subito il loro elemento.
 
