@@ -159,30 +159,60 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
                 }
             },
             ID_VAULTBTN => match list() {
-                Ok(all) if all.is_empty() => {
-                    message_box(f.hwnd, t!("Nessun vault accessibile.", "No vaults available."), "1Password", MB_ICONINFORMATION);
-                }
-                Ok(all) => {
+                res => {
                     let chosen = v2.borrow().clone();
-                    let items: Vec<crate::menu::Item> =
-                        all.iter().enumerate().map(|(i, v)| crate::menu::Item::new(i as u16 + 1, &v.name, true, chosen.iter().any(|c| c.id == v.id))).collect();
+                    let all = match res {
+                        Ok(all) => all,
+                        Err(e) if chosen.is_empty() => {
+                            message_box(f.hwnd, &e, "1Password", MB_ICONWARNING);
+                            return;
+                        }
+                        // Token non valido o senza accesso: si possono comunque togliere i vault scelti.
+                        Err(_) => Vec::new(),
+                    };
+                    if all.is_empty() && chosen.is_empty() {
+                        message_box(f.hwnd, t!("Nessun vault accessibile.", "No vaults available."), "1Password", MB_ICONINFORMATION);
+                        return;
+                    }
+                    // Vault visibili con questo token, più quelli già scelti che non vede (es. dopo
+                    // aver cambiato Service Account): così si possono togliere.
+                    let mut entries: Vec<(Vault, bool)> = all.iter().map(|v| (v.clone(), true)).collect();
+                    for c in &chosen {
+                        if !all.iter().any(|v| v.id == c.id) {
+                            entries.push((c.clone(), false));
+                        }
+                    }
+                    let mut items: Vec<crate::menu::Item> = entries
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (v, ok))| {
+                            let name = if *ok { v.name.clone() } else { tf!("{}  (non accessibile: clic per toglierlo)", "{}  (not accessible: click to remove)", v.name) };
+                            crate::menu::Item::new(i as u16 + 1, &name, true, chosen.iter().any(|c| c.id == v.id))
+                        })
+                        .collect();
+                    const CLEAR: u16 = 999;
+                    if !chosen.is_empty() {
+                        items.push(crate::menu::Item::separator());
+                        items.push(crate::menu::Item::new(CLEAR, t!("Togli tutti i vault", "Remove all vaults"), true, false));
+                    }
                     let mut pt = POINT::default();
                     unsafe {
                         let _ = GetCursorPos(&mut pt);
                     }
                     if let Some(sel) = crate::menu::popup(f.hwnd, items, pt.x, pt.y, 300.0) {
-                        let v = all[sel as usize - 1].clone();
                         let mut cur = v2.borrow_mut();
-                        if let Some(p) = cur.iter().position(|c| c.id == v.id) {
-                            cur.remove(p);
+                        if sel == CLEAR {
+                            cur.clear();
                         } else {
-                            cur.push(v);
+                            let v = entries[sel as usize - 1].0.clone();
+                            if let Some(p) = cur.iter().position(|c| c.id == v.id) {
+                                cur.remove(p);
+                            } else {
+                                cur.push(v);
+                            }
                         }
                         set_text(f.item(ID_VAULTS), &cur.iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(", "));
                     }
-                }
-                Err(e) => {
-                    message_box(f.hwnd, &e, "1Password", MB_ICONWARNING);
                 }
             },
             ID_REINDEX | ID_MATCH | IDOK_ => {
