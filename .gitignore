@@ -2,3 +2,4 @@
 *.pdb
 connections.json
 __pycache__/
+/dist

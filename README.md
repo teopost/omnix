@@ -14,6 +14,11 @@ Language). Website: **https://teopost.github.io/omnix/**
 sessioni in schede. Interfaccia in **italiano e inglese** (segue Windows, oppure Impostazioni ›
 Lingua). Sito: **https://teopost.github.io/omnix/** - il resto di questo documento è in italiano.
 
+**Download / Installazione**: dalla pagina [Releases](https://github.com/teopost/omnix/releases)
+scarica `Omnix-Setup-<versione>.exe` e avvialo. Non servono diritti di amministratore (si installa
+per l'utente corrente; dal setup si può scegliere l'installazione per tutti gli utenti). Opzioni:
+icona sul desktop e avvio con Windows. La disinstallazione lascia i dati in `%APPDATA%\Omnix`.
+
 ## Funzionalità
 
 - **RDP integrato** nelle schede tramite il controllo ActiveX di Microsoft (`mstscax.dll`, lo
@@ -243,6 +248,10 @@ cargo build --release
 ```
 
 L'eseguibile risultante (`target\release\omnix.exe`) non ha dipendenze esterne.
+
+Setup (serve [Inno Setup 6](https://jrsoftware.org/isinfo.php), es. `winget install
+JRSoftware.InnoSetup`): `powershell -File installer\build.ps1` compila in release e crea
+`dist\Omnix-Setup-<versione>.exe`, con la versione presa da `Cargo.toml`.
 
 Il logo è generato da `assets/make_logo.py` (Python + Pillow): `omnix.ico` diventa l'icona
 dell'eseguibile (compilata con `rc.exe` del Windows SDK, insieme alle informazioni di versione) e
