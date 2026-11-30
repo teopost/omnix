@@ -496,7 +496,9 @@ pub fn candidates<'a>(c: &Connection, index: &'a OpIndex) -> Vec<(Score, &'a Ind
                 bump(Score::Exact);
             } else if specific(k) {
                 if let Some(pos) = contains_word(&title, k) {
-                    bump(if pos == 0 { Score::Prefix } else { Score::Contains });
+                    // L'IP della VM nel titolo (es. "ITC VM | HO-SRV01 - 10.0.99.20") la identifica.
+                    let is_ip = k.parse::<std::net::IpAddr>().is_ok();
+                    bump(if is_ip { Score::Exact } else if pos == 0 { Score::Prefix } else { Score::Contains });
                 }
             }
         }
@@ -561,6 +563,15 @@ mod tests {
         assert_eq!(candidates(&k8s, &index)[0].0, Score::Contains);
         assert!(unique_exact(&k8s, &index).is_none());
         assert_eq!(url_host("https://user@Host.Example.com:8443/path"), "host.example.com");
+        // Schema "ITC VM | NOME - IP": l'IP nel titolo rende l'abbinamento esatto; un IP che ne
+        // contiene un altro (10.0.99.20 / 10.0.99.200) non conta.
+        let itc = OpIndex {
+            updated: 0,
+            items: vec![item("p", "ITC VM | HO-PAMSRV-PRD - 10.0.99.20", &[]), item("q", "ITC VM | HO-OTHER - 10.0.99.200", &[])],
+        };
+        let pam = vm("HO-PAMSRV-PRD", "10.0.99.20");
+        assert_eq!(unique_exact(&pam, &itc).map(|i| i.id.as_str()), Some("p"));
+        assert_eq!(candidates(&pam, &itc).len(), 1);
         // Nomi brevi e generici ("sql") non vanno cercati dentro i titoli.
         let generic = OpIndex { updated: 0, items: vec![item("9", "Cluster SQL produzione", &[])] };
         assert!(candidates(&vm("Northwind SQL", "sql.northwind.local"), &generic).is_empty());
