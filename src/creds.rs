@@ -192,6 +192,9 @@ fn op_error(stderr: &[u8]) -> String {
 
 /// Legge un segreto: `op read op://vault/item/campo`.
 pub fn op_read(reference: &str) -> Result<String, String> {
+    if crate::onepass::connect_mode() {
+        return crate::onepass::connect_read_field(reference);
+    }
     let out = op_command()
         .args(["read", "--no-newline", reference])
         .output()

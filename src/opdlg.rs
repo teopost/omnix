@@ -22,6 +22,8 @@ const ID_VAULTBTN: i32 = 604;
 const ID_AUTO: i32 = 605;
 const ID_REINDEX: i32 = 606;
 const ID_MATCH: i32 = 607;
+const ID_URL: i32 = 608;
+const ID_INSECURE: i32 = 609;
 
 const ID_LIST: i32 = 620;
 const ID_FILTER: i32 = 621;
@@ -82,11 +84,19 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
         Some((crate::gfx::glyph::KEY, crate::theme::pal().accent)),
     );
     f.section(t!("Accesso", "Access"));
-    let modes = [t!("App 1Password (Windows Hello)", "1Password app (Windows Hello)"), t!("Service Account (token)", "Service Account (token)")];
-    f.row_combo(t!("Modalità", "Mode"), ID_MODE, &modes, if cur.mode == OpMode::ServiceAccount { 1 } else { 0 }, false);
+    let modes = [t!("App 1Password (Windows Hello)", "1Password app (Windows Hello)"), t!("Service Account (token)", "Service Account (token)"), t!("1Password Connect (server)", "1Password Connect (server)")];
+    let mode_idx = match cur.mode {
+        OpMode::Desktop => 0,
+        OpMode::ServiceAccount => 1,
+        OpMode::Connect => 2,
+    };
+    f.row_combo(t!("Modalità", "Mode"), ID_MODE, &modes, mode_idx, false);
+    let url = f.row_edit(t!("Server Connect", "Connect server"), ID_URL, &cur.connect_url, 0);
+    set_cue(url, t!("es. https://op-connect.example.com:8080", "e.g. https://op-connect.example.com:8080"));
+    f.row_check(t!("Ignora errori del certificato del server (self-signed)", "Ignore server certificate errors (self-signed)"), ID_INSECURE, cur.connect_insecure);
     let tok = f.row_edit_button(t!("Token", "Token"), ID_TOKEN, "", ID_VERIFY);
     send(tok, EM_SETPASSWORDCHAR, '•' as usize, 0);
-    set_cue(tok, if has_token { t!("•••••• salvato nel Credential Manager (vuoto = invariato)", "•••••• saved in Credential Manager (empty = unchanged)") } else { t!("ops_… (token del Service Account)", "ops_… (Service Account token)") });
+    set_cue(tok, if has_token { t!("•••••• salvato nel Credential Manager (vuoto = invariato)", "•••••• saved in Credential Manager (empty = unchanged)") } else { t!("token del Service Account (ops_…) o di Connect", "Service Account (ops_…) or Connect token") });
     f.note_line(t!("Il pulsante «…» verifica il token. Il token resta nel Windows Credential Manager, mai nel file delle connessioni.", "The \"…\" button checks the token. It is kept in Windows Credential Manager, never in the connections file."));
     f.section(t!("Vault", "Vaults"));
     let names = |v: &[Vault]| v.iter().map(|x| x.name.clone()).collect::<Vec<_>>().join(", ");
@@ -98,14 +108,27 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
     f.button_bar(&[(ID_REINDEX, t!("Aggiorna indice", "Refresh index"), 150), (ID_MATCH, t!("Abbina connessioni…", "Match connections…"), 190)]);
     f.buttons(t!("Salva", "Save"), W);
     f.fit_height(W);
-    f.enable(ID_TOKEN, cur.mode == OpMode::ServiceAccount);
-    f.enable(ID_VERIFY, cur.mode == OpMode::ServiceAccount);
+    let apply_mode = |f: &Form, m: usize| {
+        f.enable(ID_TOKEN, m >= 1);
+        f.enable(ID_VERIFY, m >= 1);
+        f.enable(ID_URL, m == 2);
+        f.enable(ID_INSECURE, m == 2);
+    };
+    apply_mode(&f, mode_idx);
 
     let vaults = Rc::new(RefCell::new(cur.vaults.clone()));
     let action = Rc::new(Cell::new(0i32));
     let (v2, a2) = (vaults.clone(), action.clone());
     f.set_command(Box::new(move |f: &Form, id, code| {
-        let sa = f.combo_sel(ID_MODE) == 1;
+        let mode = f.combo_sel(ID_MODE);
+        let sa = mode >= 1;
+        // Le prove usano i valori scritti nella finestra, non ancora salvati.
+        onepass::configure(&onepass::OpSettings {
+            mode: [OpMode::Desktop, OpMode::ServiceAccount, OpMode::Connect][mode.min(2)],
+            connect_url: f.text(ID_URL),
+            connect_insecure: f.checked(ID_INSECURE),
+            ..Default::default()
+        });
         // Token da usare per le prove: quello scritto, altrimenti quello salvato.
         let token = || {
             let typed = f.text(ID_TOKEN).trim().to_string();
@@ -119,18 +142,14 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
             if sa {
                 match token() {
                     Some(t) => with_wait(|| onepass::list_vaults(Some(&t))),
-                    None => Err(t!("Inserisci prima il token del Service Account.", "Enter the Service Account token first.").into()),
+                    None => Err(t!("Inserisci prima il token.", "Enter the token first.").into()),
                 }
             } else {
-                onepass::configure(OpMode::Desktop);
                 with_wait(|| onepass::list_vaults(None))
             }
         };
         match id {
-            ID_MODE if code == CBN_SELCHANGE => {
-                f.enable(ID_TOKEN, sa);
-                f.enable(ID_VERIFY, sa);
-            }
+            ID_MODE if code == CBN_SELCHANGE => apply_mode(f, mode),
             ID_VERIFY => match list() {
                 Ok(v) => {
                     message_box(f.hwnd, &tf!("Token valido: {} vault accessibili.", "Token is valid: {} vaults available.", v.len()), "1Password", MB_ICONINFORMATION);
@@ -180,17 +199,19 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
     }));
     let combo = f.item(ID_MODE);
     if f.run_modal(owner, combo) != IDOK_ {
-        onepass::configure(cur.mode);
+        onepass::configure(&cur);
         return OpAction::None;
     }
     let typed = f.text(ID_TOKEN).trim().to_string();
     if !typed.is_empty() {
         onepass::set_token(Some(&typed));
     }
-    store.onepassword.mode = if f.combo_sel(ID_MODE) == 1 { OpMode::ServiceAccount } else { OpMode::Desktop };
+    store.onepassword.mode = [OpMode::Desktop, OpMode::ServiceAccount, OpMode::Connect][f.combo_sel(ID_MODE).min(2)];
     store.onepassword.vaults = vaults.borrow().clone();
     store.onepassword.auto_match = f.checked(ID_AUTO);
-    onepass::configure(store.onepassword.mode);
+    store.onepassword.connect_url = f.text(ID_URL).trim().to_string();
+    store.onepassword.connect_insecure = f.checked(ID_INSECURE);
+    onepass::configure(&store.onepassword);
     match action.get() {
         ID_REINDEX => OpAction::Reindex,
         ID_MATCH => OpAction::Match,

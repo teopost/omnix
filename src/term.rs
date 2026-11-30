@@ -1820,7 +1820,7 @@ pub fn askpass_main() -> i32 {
     // Processo separato: la lingua dell'interfaccia va riletta dalle impostazioni.
     let store = crate::store::Store::load();
     crate::i18n::apply(&store.ui.lang);
-    crate::onepass::configure(store.onepassword.mode);
+    crate::onepass::configure(&store.onepassword);
     let prompt = std::env::args().nth(1).unwrap_or_default();
     let lower = prompt.to_lowercase();
     if lower.contains("yes/no") || lower.contains("fingerprint") {

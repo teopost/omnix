@@ -414,7 +414,7 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 pub fn create(tray: bool) -> HWND {
     let store = Store::load();
     let ui = store.ui.clone();
-    crate::onepass::configure(store.onepassword.mode);
+    crate::onepass::configure(&store.onepassword);
     crate::rdp::set_auto_reconnect(!ui.rdp_no_retry);
     crate::i18n::apply(&ui.lang);
     theme::apply_mode(&ui.theme);
@@ -4632,7 +4632,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_STARTUP => {
-                if app.store.onepassword.mode == crate::onepass::OpMode::ServiceAccount && app.store.onepassword.is_configured() {
+                if app.store.onepassword.mode != crate::onepass::OpMode::Desktop && app.store.onepassword.is_configured() {
                     app.start_op_index(false);
                 }
                 let ids: Vec<u64> = app.store.vcenters.iter().filter(|v| v.sync_on_start).map(|v| v.id).collect();

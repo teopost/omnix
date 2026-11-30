@@ -1,8 +1,9 @@
 //! Integrazione con 1Password per le credenziali delle singole VM.
 //!
-//! - Accesso: app desktop (CLI `op` + Windows Hello) oppure **Service Account** (token in sola
-//!   lettura, salvato nel Windows Credential Manager e passato a `op` solo nell'ambiente del
-//!   processo figlio).
+//! - Accesso: app desktop (CLI `op` + Windows Hello), **Service Account** (token in sola
+//!   lettura passato a `op` solo nell'ambiente del processo figlio) oppure **1Password Connect**
+//!   (API REST di un server Connect, con il suo token). I token stanno nel Windows Credential
+//!   Manager.
 //! - **Indice**: dai vault scelti si leggono solo i metadati degli elementi (titolo, URL, utente),
 //!   mai le password; l'indice è salvato accanto ai dati (`op-index.json`).
 //! - **Abbinamento**: ogni connessione può essere collegata a un elemento (`OpLink`). L'elemento
@@ -28,6 +29,8 @@ pub enum OpMode {
     Desktop,
     /// Service Account: token in sola lettura sui vault scelti.
     ServiceAccount,
+    /// Server 1Password Connect (API REST) con il suo token.
+    Connect,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -45,6 +48,10 @@ pub struct OpSettings {
     pub vaults: Vec<Vault>,
     /// Connessioni senza collegamento: usa l'elemento se la corrispondenza è esatta e unica.
     pub auto_match: bool,
+    /// 1Password Connect: indirizzo del server (es. https://op-connect.example.com:8080).
+    pub connect_url: String,
+    /// 1Password Connect: accetta certificati non validi (server interni self-signed).
+    pub connect_insecure: bool,
 }
 
 impl OpSettings {
@@ -133,14 +140,107 @@ pub fn set_token(token: Option<&str>) {
 }
 
 static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static CONNECT: std::sync::Mutex<(String, bool)> = std::sync::Mutex::new((String::new(), false));
 
 /// Modalità d'accesso in uso (impostata all'avvio e quando cambiano le impostazioni).
-pub fn configure(mode: OpMode) {
-    MODE.store(if mode == OpMode::ServiceAccount { 1 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+pub fn configure(s: &OpSettings) {
+    let m = match s.mode {
+        OpMode::Desktop => 0,
+        OpMode::ServiceAccount => 1,
+        OpMode::Connect => 2,
+    };
+    MODE.store(m, std::sync::atomic::Ordering::Relaxed);
+    *CONNECT.lock().unwrap() = (s.connect_url.trim().trim_end_matches('/').to_string(), s.connect_insecure);
 }
 
 fn service_account() -> bool {
     MODE.load(std::sync::atomic::Ordering::Relaxed) == 1
+}
+
+/// true se si usa un server 1Password Connect.
+pub fn connect_mode() -> bool {
+    MODE.load(std::sync::atomic::Ordering::Relaxed) == 2
+}
+
+// ------------------------------------------------------------------ 1Password Connect (REST)
+
+/// Server Connect: indirizzo, token e certificato.
+pub struct ConnectServer {
+    pub url: String,
+    pub token: String,
+    pub insecure: bool,
+}
+
+impl ConnectServer {
+    /// Quello configurato (token dal Credential Manager).
+    pub fn configured() -> Result<ConnectServer, String> {
+        let (url, insecure) = CONNECT.lock().unwrap().clone();
+        if url.is_empty() {
+            return Err(t!("Manca l'indirizzo del server 1Password Connect (Impostazioni › 1Password).", "The 1Password Connect server address is missing (Settings › 1Password).").into());
+        }
+        let token = token().ok_or_else(|| t!("Manca il token di 1Password Connect (Impostazioni › 1Password).", "The 1Password Connect token is missing (Settings › 1Password).").to_string())?;
+        Ok(ConnectServer { url, token, insecure })
+    }
+
+    fn get(&self, path: &str) -> Result<serde_json::Value, String> {
+        let mut base = self.url.trim().trim_end_matches('/').to_string();
+        if !base.contains("://") {
+            base = format!("https://{base}");
+        }
+        let http = crate::http::Http::new(self.insecure)?;
+        let auth = format!("Bearer {}", self.token.trim());
+        let r = http.request("GET", &format!("{base}{path}"), &[("Authorization", &auth), ("Accept", "application/json")], &[])?;
+        let text = r.text();
+        if r.status == 401 || r.status == 403 {
+            return Err(t!("1Password Connect: token non valido o senza accesso a questo vault.", "1Password Connect: the token is invalid or has no access to this vault.").into());
+        }
+        if r.status != 200 {
+            let msg = serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(|m| m.to_string())).unwrap_or_default();
+            return Err(tf!("1Password Connect: HTTP {} {msg}", "1Password Connect: HTTP {} {msg}", r.status));
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    pub fn vaults(&self) -> Result<Vec<Vault>, String> {
+        self.get("/v1/vaults").map(|v| parse_vaults(&v))
+    }
+
+    pub fn items(&self, vault: &Vault) -> Result<Vec<IndexItem>, String> {
+        let v = self.get(&format!("/v1/vaults/{}/items", vault.id))?;
+        let mut items = parse_items(&v);
+        for it in items.iter_mut() {
+            it.vault = vault.id.clone();
+            it.vault_name = vault.name.clone();
+        }
+        Ok(items)
+    }
+
+    pub fn item(&self, vault: &str, item: &str) -> Result<serde_json::Value, String> {
+        self.get(&format!("/v1/vaults/{vault}/items/{item}"))
+    }
+}
+
+/// Valore di un campo ("op://vault/elemento/campo") via Connect: per id o etichetta.
+pub fn connect_read_field(reference: &str) -> Result<String, String> {
+    let r = reference.trim().trim_start_matches("op://");
+    let parts: Vec<&str> = r.split('/').collect();
+    if parts.len() < 3 {
+        return Err(tf!("Riferimento 1Password non valido: {reference}", "Invalid 1Password reference: {reference}"));
+    }
+    let v = ConnectServer::configured()?.item(parts[0], parts[1])?;
+    let want = parts[2].to_lowercase();
+    let fields = v.get("fields").and_then(|f| f.as_array()).cloned().unwrap_or_default();
+    let s = |f: &serde_json::Value, k: &str| f.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if let Some(f) = fields.iter().find(|f| s(f, "id").to_lowercase() == want || s(f, "label").to_lowercase() == want) {
+        return Ok(s(f, "value"));
+    }
+    // "username"/"password": anche per scopo o etichetta localizzata ("Nome utente").
+    let (user, pw) = credentials_from_item(&v);
+    match want.as_str() {
+        "username" if !user.is_empty() => Ok(user),
+        "password" => pw.ok_or_else(|| t!("L'elemento 1Password non ha una password.", "The 1Password item has no password.").into()),
+        _ => Err(tf!("Campo «{}» non trovato nell'elemento 1Password.", "Field \"{}\" not found in the 1Password item.", parts[2])),
+    }
 }
 
 /// Comando `op`, con il token del Service Account nell'ambiente se in uso.
@@ -190,6 +290,22 @@ fn parse_vaults(v: &serde_json::Value) -> Vec<Vault> {
 
 /// Vault visibili. Con `token` si prova un token non ancora salvato.
 pub fn list_vaults(token: Option<&str>) -> Result<Vec<Vault>, String> {
+    if connect_mode() {
+        let mut srv = ConnectServer::configured().or_else(|e| match token {
+            Some(_) => {
+                let (url, insecure) = CONNECT.lock().unwrap().clone();
+                Ok::<ConnectServer, String>(ConnectServer { url, token: String::new(), insecure })
+            }
+            None => Err(e),
+        })?;
+        if let Some(t) = token {
+            srv.token = t.to_string();
+        }
+        if srv.url.is_empty() {
+            return Err(t!("Inserisci l'indirizzo del server 1Password Connect.", "Enter the 1Password Connect server address.").into());
+        }
+        return srv.vaults();
+    }
     let mut cmd = match token {
         Some(t) => op_with_token(t),
         None => op_command(),
@@ -225,6 +341,14 @@ fn parse_items(v: &serde_json::Value) -> Vec<IndexItem> {
 /// Indice degli elementi dei vault scelti (solo metadati).
 pub fn build_index(vaults: &[Vault]) -> Result<OpIndex, String> {
     let mut items = Vec::new();
+    if connect_mode() {
+        let srv = ConnectServer::configured()?;
+        for v in vaults {
+            items.extend(srv.items(v)?);
+        }
+        items.sort_by_key(|i| i.title.to_lowercase());
+        return Ok(OpIndex { updated: now(), items });
+    }
     for v in vaults {
         let mut cmd = op_command();
         cmd.args(["item", "list", "--vault", &v.id, "--format", "json"]);
@@ -269,6 +393,9 @@ pub fn read_item(reference: &str) -> Result<(String, Option<String>), String> {
     let (Some(vault), Some(item)) = (parts.next(), parts.next()) else {
         return Err(tf!("Riferimento 1Password non valido: {reference}", "Invalid 1Password reference: {reference}"));
     };
+    if connect_mode() {
+        return ConnectServer::configured()?.item(vault, item).map(|v| credentials_from_item(&v));
+    }
     let mut cmd = op_command();
     cmd.args(["item", "get", item, "--vault", vault, "--format", "json", "--reveal"]);
     run(cmd).map(|v| credentials_from_item(&v))
