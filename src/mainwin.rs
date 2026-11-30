@@ -78,6 +78,10 @@ const M_NOTIFY: u16 = 1513;
 const M_LANG_SYSTEM: u16 = 1514;
 /// Dashboard: alterna Dettagli / Overview (Ctrl+Maiusc+O).
 const M_OVERVIEW: u16 = 1517;
+/// Impostazioni 1Password e collegamento di una connessione a un elemento.
+const M_ONEPASS: u16 = 1518;
+const M_OP_LINK: u16 = 1519;
+const M_RDP_RETRY: u16 = 1520;
 const M_LANG_IT: u16 = 1515;
 const M_LANG_EN: u16 = 1516;
 /// Clic sul fumetto della notifica (lParam di WM_TRAY).
@@ -102,6 +106,8 @@ const WM_STARTUP: u32 = WM_APP + 203;
 const WM_COPY_DONE: u32 = WM_APP + 204;
 /// Connessione chiesta da un'altra copia di Omnix: lParam = Box<String>.
 const WM_CONNECT_ARG: u32 = WM_APP + 205;
+/// Indice 1Password pronto (thread): lParam = Box<(bool interattivo, Result<OpIndex, String>)>.
+const WM_OP_INDEX: u32 = WM_APP + 206;
 /// Svuota gli appunti dopo aver copiato una password.
 const TIMER_CLIP: usize = 3;
 /// Pannello nascosto automaticamente: controlla il mouse sul bordo sinistro.
@@ -303,6 +309,9 @@ pub struct App {
     sync_interactive: HashSet<u64>,
     /// Numero di sequenza degli appunti dopo aver copiato una password (da svuotare).
     clip_secret: Option<u32>,
+    /// Indice degli elementi 1Password (solo metadati) e aggiornamento in corso.
+    op_index: crate::onepass::OpIndex,
+    op_indexing: bool,
     dash_scroll: f32,
     dash_h: Cell<f32>,
     icon_big: HICON,
@@ -405,6 +414,8 @@ unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 pub fn create(tray: bool) -> HWND {
     let store = Store::load();
     let ui = store.ui.clone();
+    crate::onepass::configure(store.onepassword.mode);
+    crate::rdp::set_auto_reconnect(!ui.rdp_no_retry);
     crate::i18n::apply(&ui.lang);
     theme::apply_mode(&ui.theme);
     let app = Box::new(App {
@@ -454,6 +465,8 @@ pub fn create(tray: bool) -> HWND {
         syncing: HashSet::new(),
         sync_interactive: HashSet::new(),
         clip_secret: None,
+        op_index: crate::onepass::OpIndex::load(),
+        op_indexing: false,
         dash_scroll: 0.0,
         dash_h: Cell::new(0.0),
         icon_big: HICON::default(),
@@ -573,6 +586,8 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_SYNC => glyph::SYNC,
         M_OPEN_DATA => glyph::FOLDER_OPEN,
         M_ABOUT => glyph::INFO,
+        M_ONEPASS | M_OP_LINK => glyph::KEY,
+        M_RDP_RETRY => glyph::REFRESH,
         M_AUTOSTART => glyph::PLAY,
         M_NOTIFY => glyph::INFO,
         _ => return None,
@@ -660,16 +675,47 @@ impl App {
             .unwrap_or(proto_glyph(c.protocol))
     }
 
+    /// Profilo temporaneo per un elemento 1Password collegato o abbinato.
+    fn op_cred(&self, l: &crate::onepass::OpLink) -> Credential {
+        let user = self.op_index.find(l).map(|i| i.username.clone()).unwrap_or_default();
+        Credential {
+            name: format!("1Password · {}", l.title),
+            username: user,
+            source: CredSource::OnePassword,
+            op_ref: l.reference(),
+            op_label: l.label(),
+            ..Default::default()
+        }
+    }
+
+    /// Credenziale effettiva della connessione e da dove viene. Ordine: scelta a mano, elemento
+    /// 1Password collegato, elemento abbinato automaticamente (corrispondenza esatta), regole,
+    /// utente e password della connessione.
+    fn cred_for(&self, c: &Connection) -> (Option<Credential>, String) {
+        if c.credential_manual {
+            return (self.store.credential(c.credential).cloned(), String::new());
+        }
+        if let Some(l) = &c.op_link {
+            return (Some(self.op_cred(l)), t!("elemento 1Password collegato", "linked 1Password item").into());
+        }
+        if self.store.onepassword.auto_match {
+            if let Some(it) = crate::onepass::unique_exact(c, &self.op_index) {
+                return (Some(self.op_cred(&it.link())), t!("abbinato in 1Password", "matched in 1Password").into());
+            }
+        }
+        match self.store.effective_credential(c) {
+            (id, Some(r)) => (self.store.credential(id).cloned(), tf!("regola «{}»", "rule \"{}\"", r.title())),
+            (id, None) => (self.store.credential(id).cloned(), String::new()),
+        }
+    }
+
     /// Cosa sceglierebbe "Automatica" per questa connessione (testo per l'editor).
     fn auto_hint(&self, c: &Connection) -> String {
         let mut probe = c.clone();
         probe.credential_manual = false;
         probe.credential = 0;
-        match self.store.effective_credential(&probe) {
-            (id, Some(r)) => {
-                let name = self.store.credential(id).map(|cr| cr.name.clone()).unwrap_or_else(|| t!("profilo mancante", "missing profile").into());
-                tf!("{name}, dalla regola «{}».", "{name}, from rule \"{}\".", r.title())
-            }
+        match self.cred_for(&probe) {
+            (Some(cr), origin) if !origin.is_empty() => tf!("{}, da {origin}.", "{}, from {origin}.", cr.name),
             _ => t!(
                 "nessuna regola corrisponde, quindi utente e password qui sotto (Impostazioni › Regole…).",
                 "no rule matches, so the username and password below are used (Settings › Rules…)."
@@ -2022,10 +2068,10 @@ impl App {
         y += 60.0;
 
         let mut rows: Vec<(char, String, String)> = vec![(glyph::GLOBE, "Host".into(), format!("{}:{}", conn.host, conn.effective_port()))];
-        let (cred_id, by_rule) = self.store.effective_credential(conn);
-        match self.store.credential(cred_id) {
+        let (cred, origin) = self.cred_for(conn);
+        match cred.as_ref() {
             Some(cr) => {
-                let how = by_rule.map(|r| tf!("  (regola «{}»)", "  (rule \"{}\")", r.title())).unwrap_or_default();
+                let how = if origin.is_empty() { String::new() } else { format!("  ({origin})") };
                 rows.push((glyph::KEY, t!("Credenziale", "Credential").into(), format!("{}{how}", cr.name)));
                 rows.push((glyph::PERSON, t!("Utente", "User").into(), cr.user_label()));
                 rows.push((glyph::KEY, t!("Origine", "Source").into(), cr.source_label()));
@@ -2167,7 +2213,7 @@ impl App {
     }
 
     fn user_of(&self, c: &Connection) -> String {
-        if let Some(cr) = self.store.credential(self.store.effective_credential(c).0) {
+        if let Some(cr) = self.cred_for(c).0 {
             return cr.user_label();
         }
         match (c.domain.is_empty(), c.username.is_empty()) {
@@ -2178,9 +2224,11 @@ impl App {
     }
 
     fn credential_of(&self, c: &Connection) -> String {
-        let id = self.store.effective_credential(c).0;
-        if id != 0 {
-            return self.store.credential(id).map(|cr| cr.name.clone()).unwrap_or_else(|| t!("profilo mancante", "missing profile").into());
+        if let Some(cr) = self.cred_for(c).0 {
+            return cr.name;
+        }
+        if !c.credential_manual && c.credential != 0 {
+            return t!("profilo mancante", "missing profile").into();
         }
         if self.has_password(c) { t!("Salvata", "Saved").into() } else { String::new() }
     }
@@ -2849,11 +2897,13 @@ impl App {
                 }, true, false),
             (M_NAV_AUTOHIDE, t!("Nascondi automaticamente il pannello", "Auto-hide panel"), true, self.store.ui.nav_autohide),
             (M_AUTOSTART, t!("Avvia con Windows", "Start with Windows"), true, autostart_get().is_some()),
+            (M_RDP_RETRY, t!("Riconnetti da solo le sessioni RDP cadute", "Automatically reconnect dropped RDP sessions"), true, !self.store.ui.rdp_no_retry),
             (M_NOTIFY, t!("Notifica la fine dei comandi lunghi", "Notify when long commands finish"), true, !self.store.ui.notify_off),
             (0, "", true, false),
             (M_TERM_STYLE, t!("Aspetto terminale…", "Terminal appearance…"), true, false),
             (0, "", true, false),
             (M_CREDS, t!("Credenziali…", "Credentials…"), true, false),
+            (M_ONEPASS, "1Password…", true, false),
             (M_RULES, t!("Regole…", "Rules…"), true, false),
             (M_VCENTER, t!("Sorgenti vCenter…", "vCenter sources…"), true, false),
             (M_SYNC, t!("Sincronizza vCenter ora", "Sync vCenter now"), !self.store.vcenters.is_empty() && self.syncing.is_empty(), false),
@@ -3014,6 +3064,7 @@ impl App {
             (M_DELETE, t!("Elimina\tCanc", "Delete\tDel"), is_conn, false),
             (0, "", true, false),
             (M_FAVORITE, if is_fav { t!("Rimuovi dai preferiti", "Remove from favorites") } else { t!("Aggiungi ai preferiti", "Add to favorites") }, is_conn, false),
+            (M_OP_LINK, t!("Elemento 1Password…", "1Password item…"), is_conn, false),
         ]);
         if is_fav {
             if let Some(it) = items.iter_mut().find(|i| i.id == M_FAVORITE) {
@@ -3214,11 +3265,10 @@ impl App {
         if self.nav_peek {
             self.set_peek(false, false);
         }
-        if !c.credential_manual {
-            c.credential = self.store.effective_credential(&c).0;
-            c.credential_manual = true;
-        }
-        match self.store.credential(c.credential).cloned() {
+        let cred = self.cred_for(&c).0;
+        c.credential = cred.as_ref().map(|cr| cr.id).unwrap_or(0);
+        c.credential_manual = true;
+        match cred {
             Some(cred) if cred.source == CredSource::OnePassword => {
                 self.set_status(&tf!("Recupero credenziali \"{}\" da 1Password…", "Retrieving credentials \"{}\" from 1Password…", cred.name), pal().warn);
                 let hwnd = self.hwnd.0 as isize;
@@ -3356,7 +3406,7 @@ impl App {
             },
             _ => {
                 let want_pw = what == M_COPY_PASS;
-                let cred = self.store.credential(self.store.effective_credential(&c).0).cloned();
+                let cred = self.cred_for(&c).0;
                 match cred {
                     Some(cred) if cred.source == CredSource::OnePassword => {
                         self.set_status(&tf!("Lettura da 1Password (\"{}\")…", "Reading from 1Password (\"{}\")…", cred.name), pal().warn);
@@ -3438,6 +3488,93 @@ impl App {
         use std::net::ToSocketAddrs;
         let addrs: Vec<std::net::IpAddr> = (host, 0).to_socket_addrs().ok()?.map(|a| a.ip()).collect();
         addrs.iter().find(|a| a.is_ipv4()).or(addrs.first()).map(|a| a.to_string())
+    }
+
+    // ---------------------------------------------------------------- 1Password
+
+    /// Aggiorna l'indice degli elementi 1Password in background.
+    fn start_op_index(&mut self, interactive: bool) {
+        if self.op_indexing {
+            return;
+        }
+        self.op_indexing = true;
+        self.set_status(t!("Lettura dell'elenco degli elementi 1Password…", "Reading the list of 1Password items…"), pal().warn);
+        let vaults = self.store.onepassword.vaults.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let r = crate::onepass::build_index(&vaults);
+            let job = Box::new((interactive, r));
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_OP_INDEX, WPARAM(0), LPARAM(Box::into_raw(job) as isize));
+            }
+        });
+    }
+
+    fn op_index_done(&mut self, interactive: bool, r: Result<crate::onepass::OpIndex, String>) {
+        self.op_indexing = false;
+        match r {
+            Ok(idx) => {
+                idx.save();
+                self.op_index = idx;
+                self.set_status(&crate::opdlg::index_status(&self.op_index), pal().ok);
+                if interactive {
+                    self.op_match();
+                }
+            }
+            Err(e) => {
+                self.set_status(&e, pal().err);
+                if interactive {
+                    message_box(self.hwnd, &e, "1Password", MB_ICONWARNING);
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn op_settings(&mut self) {
+        let action = crate::opdlg::settings(self.hwnd, &mut self.store, &self.op_index);
+        self.save();
+        match action {
+            crate::opdlg::OpAction::Reindex => self.start_op_index(false),
+            // Abbinamento: con l'indice vuoto prima lo si costruisce, poi si apre la tabella.
+            crate::opdlg::OpAction::Match if self.op_index.items.is_empty() => self.start_op_index(true),
+            crate::opdlg::OpAction::Match => self.op_match(),
+            crate::opdlg::OpAction::None => {}
+        }
+        self.invalidate();
+    }
+
+    fn op_match(&mut self) {
+        if crate::opdlg::match_wizard(self.hwnd, &mut self.store, &self.op_index) {
+            self.save();
+            self.rebuild_rows();
+        }
+        self.invalidate();
+    }
+
+    /// Collega la connessione selezionata a un elemento 1Password (o la scollega).
+    fn op_link_selected(&mut self) {
+        let Some(id) = self.selected_conn() else { return };
+        let Some(c) = self.store.get(id).cloned() else { return };
+        if let Some(choice) = crate::opdlg::pick_item(self.hwnd, &self.op_index, Some(&c), c.op_link.as_ref()) {
+            if let Some(sc) = self.store.connections.iter_mut().find(|x| x.id == id) {
+                sc.op_link = choice.clone();
+                // Collegare un elemento significa usarlo: si torna ad "Automatica".
+                if choice.is_some() {
+                    sc.credential_manual = false;
+                    sc.credential = 0;
+                }
+            }
+            self.save();
+            self.set_status(
+                &match choice {
+                    Some(l) => tf!("«{}» collegata a {}.", "\"{}\" linked to {}.", c.display_name(), l.label()),
+                    None => tf!("«{}» scollegata da 1Password.", "\"{}\" unlinked from 1Password.", c.display_name()),
+                },
+                pal().ok,
+            );
+            self.invalidate();
+        }
     }
 
     fn set_status(&mut self, msg: &str, color: u32) {
@@ -4115,6 +4252,21 @@ impl App {
                 }
             },
             M_NAV_AUTOHIDE => self.toggle_autohide(),
+            M_ONEPASS => self.op_settings(),
+            M_RDP_RETRY => {
+                self.store.ui.rdp_no_retry = !self.store.ui.rdp_no_retry;
+                crate::rdp::set_auto_reconnect(!self.store.ui.rdp_no_retry);
+                self.save();
+                self.set_status(
+                    if self.store.ui.rdp_no_retry {
+                        t!("Riconnessione automatica RDP disattivata.", "Automatic RDP reconnection turned off.")
+                    } else {
+                        t!("Le sessioni RDP cadute (es. riavvio della VM) si riconnettono da sole ogni 15 secondi, per 15 minuti.", "Dropped RDP sessions (e.g. a VM reboot) reconnect on their own every 15 seconds, for 15 minutes.")
+                    },
+                    pal().ok,
+                );
+            }
+            M_OP_LINK => self.op_link_selected(),
             M_NOTIFY => {
                 self.store.ui.notify_off = !self.store.ui.notify_off;
                 self.save();
@@ -4351,6 +4503,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 LRESULT(1)
             }
+            WM_OP_INDEX => {
+                let job = Box::from_raw(lp.0 as *mut (bool, Result<crate::onepass::OpIndex, String>));
+                app.op_index_done(job.0, job.1);
+                LRESULT(0)
+            }
             WM_CONNECT_ARG => {
                 // Dopo WM_COPYDATA (che non deve aprire finestre mentre l'altra copia aspetta).
                 let t = Box::from_raw(lp.0 as *mut String);
@@ -4475,6 +4632,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_STARTUP => {
+                if app.store.onepassword.mode == crate::onepass::OpMode::ServiceAccount && app.store.onepassword.is_configured() {
+                    app.start_op_index(false);
+                }
                 let ids: Vec<u64> = app.store.vcenters.iter().filter(|v| v.sync_on_start).map(|v| v.id).collect();
                 for id in ids {
                     app.start_sync(id, false);

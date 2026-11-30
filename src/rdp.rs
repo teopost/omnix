@@ -23,6 +23,25 @@ use crate::util::*;
 
 const WM_RDP_EVENT: u32 = WM_APP + 1;
 const TIMER_RESIZE: usize = 1;
+/// Riconnessione automatica: conto alla rovescia (ogni secondo).
+const TIMER_RETRY: usize = 2;
+/// Intervallo tra un tentativo e l'altro e durata massima dei tentativi.
+const RETRY_EVERY_SECS: u64 = 15;
+const RETRY_FOR_SECS: u64 = 15 * 60;
+
+static AUTO_RECONNECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Riconnessione automatica delle sessioni RDP cadute (es. riavvio della VM).
+pub fn set_auto_reconnect(on: bool) {
+    AUTO_RECONNECT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tentativi automatici in corso.
+struct Retry {
+    attempt: u32,
+    next_at: std::time::Instant,
+    until: std::time::Instant,
+}
 
 const EV_CONNECTING: usize = 1;
 const EV_CONNECTED: usize = 2;
@@ -436,6 +455,9 @@ pub struct RdpSession {
     logged_in: bool,
     canvas: Option<crate::gfx::Canvas>,
     button: crate::gfx::R,
+    /// Riconnessione automatica in corso e pulsante per interromperla.
+    retry: Option<Retry>,
+    cancel: crate::gfx::R,
 }
 
 const CLASS: PCWSTR = windows::core::w!("OmnixRdpHost");
@@ -471,6 +493,8 @@ impl RdpSession {
             logged_in: false,
             canvas: None,
             button: crate::gfx::R::default(),
+            retry: None,
+            cancel: crate::gfx::R::default(),
         });
         unsafe {
             let hwnd = CreateWindowExW(
@@ -647,6 +671,38 @@ impl RdpSession {
         notify_main(self.hwnd, self.id, SessionEvent::StateChanged);
     }
 
+    /// Connessione chiesta dall'utente (pulsante, Invio, menu): niente più tentativi automatici.
+    pub fn manual_connect(&mut self) {
+        self.stop_retry();
+        self.connect();
+    }
+
+    fn stop_retry(&mut self) {
+        if self.retry.take().is_some() {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
+                let _ = InvalidateRect(Some(self.hwnd), None, true);
+            }
+        }
+    }
+
+    /// Ogni secondo: aggiorna il conto alla rovescia e, allo scadere, riprova.
+    fn retry_tick(&mut self) {
+        let Some(r) = &mut self.retry else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
+            }
+            return;
+        };
+        if self.state == RdpState::Disconnected && std::time::Instant::now() >= r.next_at {
+            r.attempt += 1;
+            self.connect();
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
     fn fail(&mut self, msg: &str) {
         self.state = RdpState::Disconnected;
         self.message = msg.to_string();
@@ -813,12 +869,14 @@ impl RdpSession {
             EV_LOGIN => {
                 self.state = RdpState::Connected;
                 self.logged_in = true;
+                self.stop_retry();
                 unsafe {
                     SetTimer(Some(self.hwnd), TIMER_RESIZE, 200, None);
                 }
                 self.hook_drop_targets();
             }
             EV_DISCONNECTED | EV_FATAL => {
+                let was_in = self.logged_in;
                 let mut msg = String::new();
                 if kind == EV_FATAL {
                     msg = tf!("Errore fatale del client RDP (codice {arg}).", "Fatal RDP client error (code {arg}).");
@@ -838,6 +896,22 @@ impl RdpSession {
                 self.logged_in = false;
                 self.message = msg;
                 self.destroy_control();
+                // Sessione caduta (non chiusa dall'utente: 1 = disconnessione locale, 2 = logoff):
+                // si riprova ogni 15 secondi, es. mentre la VM si riavvia.
+                let user_ended = kind == EV_DISCONNECTED && (arg == 1 || arg == 2);
+                if AUTO_RECONNECT.load(std::sync::atomic::Ordering::Relaxed) && !user_ended && (was_in || self.retry.is_some()) {
+                    let now = std::time::Instant::now();
+                    let r = self.retry.get_or_insert(Retry { attempt: 0, next_at: now, until: now + std::time::Duration::from_secs(RETRY_FOR_SECS) });
+                    if now < r.until {
+                        r.next_at = now + std::time::Duration::from_secs(RETRY_EVERY_SECS);
+                        unsafe {
+                            SetTimer(Some(self.hwnd), TIMER_RETRY, 1000, None);
+                        }
+                    } else {
+                        self.stop_retry();
+                        self.message.push_str(t!("\n\nRiconnessione automatica interrotta dopo 15 minuti.", "\n\nAutomatic reconnection stopped after 15 minutes."));
+                    }
+                }
                 unsafe {
                     let _ = InvalidateRect(Some(self.hwnd), None, true);
                 }
@@ -859,6 +933,7 @@ impl RdpSession {
         let (w, h) = (rc.right as f32 * k, rc.bottom as f32 * k);
         let mut canvas = self.canvas.take().unwrap_or_else(|| Canvas::new(self.hwnd));
         let mut button = R::default();
+        let mut cancel = R::default();
         canvas.draw(rc.right as u32, rc.bottom as u32, dpi, |p| {
             let c = pal();
             p.clear(c.content);
@@ -881,22 +956,44 @@ impl RdpSession {
                 c.text_dim,
                 Align::Left,
             );
-            let msg = match self.state {
+            let mut msg = match self.state {
                 RdpState::Disconnected if self.message.is_empty() => t!("Non connesso.", "Not connected.").to_string(),
                 RdpState::Disconnected => self.message.clone(),
                 _ => tf!("Connessione a {} in corso…", "Connecting to {}…", self.conn.host),
             };
+            if let Some(r) = &self.retry {
+                let left = r.next_at.saturating_duration_since(std::time::Instant::now()).as_secs() + 1;
+                msg = if disconnected {
+                    tf!("{msg}\nNuovo tentativo tra {left} s (tentativo {}).", "{msg}\nRetrying in {left} s (attempt {}).", r.attempt + 1)
+                } else {
+                    tf!("{msg}  (tentativo {})", "{msg}  (attempt {})", r.attempt)
+                };
+            }
             p.paragraph(&msg, R::new(card.x + 28.0, card.y + 100.0, card.w - 56.0, 64.0), c.text);
             if disconnected {
                 button = R::new(card.x + 28.0, card.bottom() - 58.0, 140.0, 34.0);
                 p.round(button, 7.0, c.accent);
                 p.icon(glyph::REFRESH, R::new(button.x + 14.0, button.y, 16.0, button.h), Font::IconSmall, c.on_accent);
                 p.text(t!("Riconnetti", "Reconnect"), R::new(button.x + 38.0, button.y, 96.0, button.h), Font::BodyBold, c.on_accent, Align::Left);
-                p.text(t!("oppure premi Invio", "or press Enter"), R::new(button.right() + 14.0, button.y, 200.0, button.h), Font::Small, c.text_faint, Align::Left);
+                if self.retry.is_some() {
+                    // Interrompe i tentativi automatici.
+                    let cr = R::new(button.right() + 10.0, button.y, 150.0, button.h);
+                    p.round_stroke(cr, 7.0, c.border, 1.0);
+                    p.text(t!("Annulla tentativi", "Stop retrying"), cr, Font::Body, c.text_dim, Align::Center);
+                    cancel = cr;
+                } else {
+                    p.text(t!("oppure premi Invio", "or press Enter"), R::new(button.right() + 14.0, button.y, 200.0, button.h), Font::Small, c.text_faint, Align::Left);
+                }
+            } else if self.retry.is_some() {
+                let cr = R::new(card.x + 28.0, card.bottom() - 58.0, 150.0, 34.0);
+                p.round_stroke(cr, 7.0, c.border, 1.0);
+                p.text(t!("Annulla tentativi", "Stop retrying"), cr, Font::Body, c.text_dim, Align::Center);
+                cancel = cr;
             }
         });
         self.canvas = Some(canvas);
         self.button = button;
+        self.cancel = cancel;
     }
 }
 
@@ -933,6 +1030,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.on_size(loword(lp.0 as usize) as i32, hiword(lp.0 as usize) as i32);
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_RETRY => {
+                s.retry_tick();
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_RESIZE => {
                 let _ = KillTimer(Some(hwnd), TIMER_RESIZE);
                 s.apply_resolution();
@@ -954,14 +1055,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = SetFocus(Some(hwnd));
                 let k = 96.0 / dpi_of(hwnd) as f32;
                 let (x, y) = (get_x_lparam(lp) as f32 * k, get_y_lparam(lp) as f32 * k);
-                if s.state == RdpState::Disconnected && (msg == WM_LBUTTONDBLCLK || s.button.contains(x, y)) {
-                    s.connect();
+                if s.retry.is_some() && s.cancel.contains(x, y) {
+                    s.stop_retry();
+                } else if s.state == RdpState::Disconnected && (msg == WM_LBUTTONDBLCLK || s.button.contains(x, y)) {
+                    s.manual_connect();
                 }
                 LRESULT(0)
             }
             WM_KEYDOWN if wp.0 == 0x0D => {
                 if s.state == RdpState::Disconnected {
-                    s.connect();
+                    s.manual_connect();
                 }
                 LRESULT(0)
             }

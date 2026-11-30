@@ -56,6 +56,7 @@ pub const FIELDS: &[(&str, &str)] = &[
     ("os", "Sistema operativo"),
     ("origin", "Origine"),
     ("power", "Stato VM"),
+    ("onepassword", "Elemento 1Password"),
 ];
 
 pub const ATTR_PREFIX: &str = "attr:";
@@ -70,6 +71,7 @@ const FIELDS_EN: &[(&str, &str)] = &[
     ("os", "Operating system"),
     ("origin", "Source"),
     ("power", "VM state"),
+    ("onepassword", "1Password item"),
 ];
 
 /// Etichetta di un campo nella lingua corrente.
@@ -206,6 +208,7 @@ pub fn value_of(c: &Connection, field: &str) -> String {
         },
         "os" => c.vm.as_ref().map(|v| v.guest_os.clone()).unwrap_or_default(),
         "origin" => c.vm.as_ref().map(|v| v.vcenter.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| "Manuale".into()),
+        "onepassword" => c.op_link.as_ref().map(|l| l.title.clone()).unwrap_or_default(),
         "power" => match &c.vm {
             Some(vm) if vm.powered_on() => "accesa".into(),
             Some(_) => "spenta".into(),

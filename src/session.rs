@@ -130,7 +130,7 @@ impl Session {
     }
     pub fn reconnect(&mut self) {
         match self {
-            Session::Rdp(s) => s.connect(),
+            Session::Rdp(s) => s.manual_connect(),
             Session::Ssh(s) => s.start(),
         }
     }

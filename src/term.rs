@@ -1818,7 +1818,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 pub fn askpass_main() -> i32 {
     use std::io::Write;
     // Processo separato: la lingua dell'interfaccia va riletta dalle impostazioni.
-    crate::i18n::apply(&crate::store::Store::load().ui.lang);
+    let store = crate::store::Store::load();
+    crate::i18n::apply(&store.ui.lang);
+    crate::onepass::configure(store.onepassword.mode);
     let prompt = std::env::args().nth(1).unwrap_or_default();
     let lower = prompt.to_lowercase();
     if lower.contains("yes/no") || lower.contains("fingerprint") {
@@ -1852,7 +1854,16 @@ pub fn askpass_main() -> i32 {
         return 1;
     }
     let _ = std::fs::write(&marker, b"");
-    let pw = if !op_ref.is_empty() { crate::creds::op_read(&op_ref).ok() } else { crate::store::cred_read(&target) };
+    let pw = if !op_ref.is_empty() {
+        // "op://vault/elemento/password"; se il campo non si chiama così, lo si cerca tra quelli
+        // dell'elemento ("password", campo nascosto…).
+        crate::creds::op_read(&op_ref).ok().or_else(|| {
+            let base = op_ref.trim_end_matches('/').rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_default();
+            crate::onepass::read_item(&base).ok().and_then(|(_, pw)| pw)
+        })
+    } else {
+        crate::store::cred_read(&target)
+    };
     match pw {
         Some(pw) => {
             let _ = writeln!(std::io::stdout(), "{pw}");

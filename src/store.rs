@@ -97,6 +97,9 @@ pub struct Connection {
     /// Aspetto del terminale specifico della connessione (vuoto = impostazioni globali).
     #[serde(skip_serializing_if = "crate::termstyle::TermOverride::is_empty")]
     pub term: crate::termstyle::TermOverride,
+    /// Elemento 1Password con le credenziali di questa connessione.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_link: Option<crate::onepass::OpLink>,
 }
 
 /// Con che cosa si apre una connessione SSH nel terminale integrato.
@@ -199,6 +202,8 @@ pub struct Store {
     pub folders: std::collections::BTreeMap<String, crate::look::FolderStyle>,
     /// Regole automatiche (credenziale, colore, icona), in ordine di priorità.
     pub rules: Vec<crate::rules::Rule>,
+    /// Accesso a 1Password (app desktop o Service Account) e vault da indicizzare.
+    pub onepassword: crate::onepass::OpSettings,
     /// Versione dei dati, per le migrazioni una tantum.
     pub data_version: u32,
 }
@@ -227,6 +232,8 @@ pub struct UiState {
     pub nav_autohide: bool,
     /// Niente notifiche di fine comando / campanella.
     pub notify_off: bool,
+    /// Niente riconnessione automatica delle sessioni RDP cadute.
+    pub rdp_no_retry: bool,
     /// Lingua dell'interfaccia: "it", "en" oppure "" (come Windows).
     pub lang: String,
 }

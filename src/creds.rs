@@ -2,14 +2,12 @@
 //! Credential Manager oppure in 1Password, letta al momento tramite la CLI `op`
 //! (con l'integrazione dell'app desktop: sblocco con Windows Hello, nessun segreto su disco).
 
-use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::store::{cred_delete, cred_read, cred_write};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -130,11 +128,23 @@ impl Credential {
                 if self.op_ref.trim().is_empty() {
                     return Err(tf!("Il profilo \"{}\" non ha un elemento 1Password associato.", "The profile \"{}\" has no linked 1Password item.", self.name));
                 }
-                if r.username.is_empty() {
-                    r.username = op_read(&field_ref(&self.op_ref, "username"))?;
-                }
-                if need_password {
-                    r.password = Some(op_read(&self.op_password_ref())?);
+                if self.op_ref.trim().trim_start_matches("op://").trim_end_matches('/').split('/').count() == 2 {
+                    // Elemento intero (vault/elemento): utente e password dai suoi campi, anche se
+                    // si chiamano "Nome utente" e simili.
+                    let (user, pw) = crate::onepass::read_item(&self.op_ref)?;
+                    if r.username.is_empty() {
+                        r.username = user;
+                    }
+                    if need_password {
+                        r.password = pw;
+                    }
+                } else {
+                    if r.username.is_empty() {
+                        r.username = op_read(&field_ref(&self.op_ref, "username"))?;
+                    }
+                    if need_password {
+                        r.password = Some(op_read(&self.op_password_ref())?);
+                    }
                 }
             }
         }
@@ -167,10 +177,9 @@ fn field_ref(base: &str, field: &str) -> String {
     }
 }
 
+/// `op` con il token del Service Account, se è la modalità in uso.
 fn op_command() -> Command {
-    let mut c = Command::new("op");
-    c.creation_flags(CREATE_NO_WINDOW);
-    c
+    crate::onepass::op_command()
 }
 
 fn op_error(stderr: &[u8]) -> String {

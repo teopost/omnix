@@ -39,6 +39,35 @@ connessioni possono usare al posto di utente/password propri.
   CLI* attiva: alla connessione l'app chiede conferma (Windows Hello). Per SSH la password non
   passa mai da Omnix: è `ssh.exe` a chiederla, tramite askpass, direttamente a `op`.
 
+## 1Password per le singole VM
+
+Impostazioni › **1Password…**:
+
+- **Accesso**: app 1Password (Windows Hello) oppure **Service Account** (token in sola lettura;
+  resta nel Windows Credential Manager, mai nel file delle connessioni).
+- **Vault** da usare (es. «CORP ITC | Virtual Machines»): Omnix ne indicizza solo titoli, URL e
+  utente — mai le password — in `op-index.json`, aggiornato all'avvio e con «Aggiorna indice».
+- **Abbina connessioni…**: per ogni connessione propone l'elemento il cui titolo o URL
+  corrisponde a nome VM, host, nome DNS o IP. ★ esatto (titolo o URL uguale), ☆ probabile (il
+  titolo inizia con il nome o lo contiene, es. «APP-SRV01 administrator»), ⚠ più elementi (es.
+  utenze diverse della stessa VM): scegli tu. «Collega gli esatti» li conferma in blocco.
+- Tasto destro su una connessione › **Elemento 1Password…** per collegarla (o scollegarla) a mano.
+- Opzione «Usa da solo l'elemento quando la corrispondenza è esatta e unica»: le VM nuove del
+  vCenter usano subito il loro elemento.
+
+Ordine con cui si sceglie la credenziale: scelta a mano sulla connessione › elemento 1Password
+collegato › elemento abbinato automaticamente › regole › utente e password della connessione.
+Utente e password si leggono al momento della connessione dai campi dell'elemento («Nome
+utente»/«username» e «password»). Nelle regole c'è la condizione «Elemento 1Password» (es. «è
+vuoto» per trovare le VM ancora senza credenziali).
+
+## Riconnessione automatica RDP
+
+Se una sessione RDP cade senza che tu l'abbia chiusa (es. riavvio della VM), Omnix riprova da
+solo ogni 15 secondi per 15 minuti, con il conto alla rovescia e il pulsante «Annulla tentativi».
+Si disattiva da Impostazioni › Riconnetti da solo le sessioni RDP cadute. «Riconnetti» resta
+anche nel tasto destro sulla scheda.
+
 ## vCenter
 
 Impostazioni › **Sorgenti vCenter…** (o "Aggiungi vCenter" nella Dashboard):

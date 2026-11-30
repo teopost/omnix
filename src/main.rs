@@ -14,6 +14,8 @@ mod import;
 mod look;
 mod mainwin;
 mod menu;
+mod onepass;
+mod opdlg;
 mod rdp;
 mod rules;
 mod rulesdlg;
