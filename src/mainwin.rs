@@ -305,6 +305,11 @@ pub struct App {
     /// Mostrato dall'utente anche se la finestra è stretta (altrimenti si nasconde da solo).
     nav_force: bool,
     collapsed: HashSet<String>,
+    /// Cartelle chiuse a mano mentre c'è una ricerca (i risultati partono tutti aperti; si
+    /// azzera quando cambia il testo cercato).
+    search_collapsed: HashSet<String>,
+    /// Testo cercato all'ultima ricostruzione dell'elenco.
+    last_filter: String,
     rows: Vec<Row>,
     sel: Option<Key>,
     nav_scroll: f32,
@@ -435,6 +440,8 @@ pub fn create(tray: bool) -> HWND {
     let app = Box::new(App {
         hwnd: HWND::default(),
         collapsed: ui.collapsed.iter().cloned().collect(),
+        search_collapsed: HashSet::new(),
+        last_filter: String::new(),
         store,
         sessions: Vec::new(),
         next_session: 1,
@@ -1447,7 +1454,6 @@ impl App {
             folders: &BTreeSet<String>,
             conns: &[&Connection],
             collapsed: &HashSet<String>,
-            filtering: bool,
             out: &mut Vec<Row>,
         ) {
             let children: Vec<&String> = folders
@@ -1461,7 +1467,7 @@ impl App {
                 })
                 .collect();
             for f in children {
-                let expanded = filtering || !collapsed.contains(f);
+                let expanded = !collapsed.contains(f);
                 let count = conns.iter().filter(|c| {
                     let g = norm_group(&c.group);
                     g == *f || g.starts_with(&format!("{f}/"))
@@ -1477,7 +1483,7 @@ impl App {
                     dim: false,
                 });
                 if expanded {
-                    visit(f, depth + 1, folders, conns, collapsed, filtering, out);
+                    visit(f, depth + 1, folders, conns, collapsed, out);
                 }
             }
             for c in conns.iter().filter(|c| norm_group(&c.group) == path) {
@@ -1493,11 +1499,12 @@ impl App {
                 });
             }
         }
+        let collapsed = if filter.is_empty() { &self.collapsed } else { &self.search_collapsed };
         let mut rows = Vec::new();
         let mut favs: Vec<&&Connection> = conns.iter().filter(|c| c.favorite).collect();
         if !favs.is_empty() {
             favs.sort_by_key(|c| c.display_name().to_lowercase());
-            let expanded = !filter.is_empty() || !self.collapsed.contains(FAV_SECTION);
+            let expanded = !collapsed.contains(FAV_SECTION);
             rows.push(Row { key: Key::Favs, depth: 0, label: t!("Preferiti", "Favorites").into(), sub: String::new(), proto: None, expanded, count: favs.len(), dim: false });
             if expanded {
                 for c in favs {
@@ -1514,12 +1521,22 @@ impl App {
                 }
             }
         }
-        visit("", 0, &folders, &conns, &self.collapsed, !filter.is_empty(), &mut rows);
+        visit("", 0, &folders, &conns, collapsed, &mut rows);
         self.rows = rows;
 
-        if !filter.is_empty() {
+        let changed = filter != self.last_filter;
+        self.last_filter = filter.clone();
+        if !filter.is_empty() && changed {
+            // Nuova ricerca: si parte dal primo risultato (non quando si apre/chiude una cartella).
             self.sel = self.rows.iter().find(|r| matches!(r.key, Key::Conn(_))).map(|r| r.key.clone());
             self.nav_scroll = 0.0;
+        } else if !filter.is_empty() {
+            if let Some(k) = &self.sel {
+                if !self.rows.iter().any(|r| &r.key == k) {
+                    // La connessione selezionata è in una cartella appena chiusa.
+                    self.sel = None;
+                }
+            }
         } else if let Some(Key::Conn(id) | Key::Fav(id)) = &self.sel {
             if self.store.get(*id).is_none() {
                 self.sel = None;
@@ -1560,11 +1577,10 @@ impl App {
     }
 
     fn toggle_folder(&mut self, path: &str) {
-        if !get_text(self.search).trim().is_empty() {
-            return;
-        }
-        if !self.collapsed.remove(path) {
-            self.collapsed.insert(path.to_string());
+        // Con una ricerca attiva si chiude/apre solo nei risultati, senza toccare l'albero.
+        let set = if get_text(self.search).trim().is_empty() { &mut self.collapsed } else { &mut self.search_collapsed };
+        if !set.remove(path) {
+            set.insert(path.to_string());
         }
         self.rebuild_rows();
     }
@@ -4961,6 +4977,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let code = hiword(wp.0) as u32;
                 if id as i32 == ID_SEARCH {
                     if code == EN_CHANGE {
+                        app.search_collapsed.clear();
                         app.rebuild_rows();
                         // Mostra/nasconde la "x" per cancellare.
                         app.invalidate();
