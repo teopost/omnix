@@ -789,9 +789,24 @@ impl App {
             return;
         }
         unsafe {
-            // Menu, finestre di dialogo, trascinamenti: non si tocca niente.
-            if GetForegroundWindow() != self.hwnd || !GetCapture().is_invalid() || self.nav_drag.is_some() || self.dragging {
+            // Trascinamenti nel pannello (connessioni, larghezza): non si tocca niente. Conta solo
+            // la cattura della finestra principale: RDP e terminale catturano il mouse per conto loro.
+            if GetCapture() == self.hwnd || self.nav_drag.is_some() || self.dragging {
                 self.peek_hover = 0;
+                return;
+            }
+            let fg = GetForegroundWindow();
+            if fg != self.hwnd {
+                self.peek_hover = 0;
+                // Un menu o una finestra di dialogo di Omnix (di proprietà della finestra
+                // principale): il pannello resta com'è.
+                if !fg.is_invalid() && GetAncestor(fg, GA_ROOTOWNER) == self.hwnd {
+                    return;
+                }
+                // Un'altra applicazione (o una finestra separata di Omnix): il pannello si richiude.
+                if self.nav_peek {
+                    self.set_peek(false, false);
+                }
                 return;
             }
         }
