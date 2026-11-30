@@ -1,6 +1,6 @@
 [package]
 name = "omnix"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Omnix: gestore di connessioni remote per Windows (RDP + SSH) nativo e leggero"
 

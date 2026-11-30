@@ -31,7 +31,34 @@ icona sul desktop e avvio con Windows. La disinstallazione lascia i dati in `%AP
   Per SSH la password salvata viene fornita a `ssh.exe` tramite `SSH_ASKPASS`.
 - Cartelle annidate, ricerca istantanea, connessione rapida (`utente@host` → SSH, `host` → RDP).
 - Dashboard con la scheda della connessione o della cartella selezionata.
-- Tema scuro/chiaro (segue il sistema), importazione da CSV (es. export di Remote Desktop Manager).
+- Tema scuro/chiaro (segue il sistema), importazione da Remote Desktop Manager (`.rdm`) e da CSV.
+
+## Importazione da Remote Desktop Manager
+
+Servono due export di RDM (File › Esporta), con **Credenziali** spuntato:
+
+1. **`.rdm`** senza chiave di protezione (un file protetto non è leggibile): cartelle, host,
+   utenti, voci credenziali e quali connessioni le usano. Le password qui sono cifrate da RDM.
+2. **CSV**: RDM lo mette in uno zip protetto da una password scelta da te; estrai il `.csv`
+   (es. con 7-Zip). Contiene le password **in chiaro**, ma non i collegamenti alle credenziali.
+
+In Omnix: **«+» › Importa da Remote Desktop Manager…** (o Impostazioni › stessa voce): scegli il
+`.rdm`, poi Omnix chiede il CSV. Le password del CSV vengono abbinate alle voci del `.rdm` per
+cartella e nome (e host) e salvate nel **Gestione credenziali di Windows**; alla fine Omnix propone
+di eliminare il CSV. Senza CSV si importano solo le connessioni.
+
+- Voci **RDP** (host, porta, `DOMINIO\utente` diviso in utente e dominio, dischi redirezionati)
+  e **SSH** (host, porta, utente, file della chiave privata); la descrizione diventa la nota.
+- Le **voci credenziali** di RDM ("Nome utente e password") usate dalle connessioni diventano
+  **profili credenziali** (riusati se ne esiste già uno con stesso nome, utente e dominio), e le
+  connessioni che le usano in RDM usano il profilo.
+- Le cartelle di RDM vengono ricreate sotto la cartella **RDM** (`Clienti\ACME` →
+  `RDM/Clienti/ACME`).
+- Gli altri tipi (Web, VNC, VPN, tunnel SSH…) vengono saltati e contati nel riepilogo.
+- Reimportare non crea doppioni: le connessioni già presenti (stesso protocollo, nome, host e
+  porta) ricevono solo password e profilo che mancano. Si può quindi importare prima il solo
+  `.rdm` e in seguito di nuovo con il CSV.
+- Dopo l'importazione elimina gli export di RDM (zip, CSV, `.rdm`, `.json`).
 
 ## Credenziali
 
@@ -234,10 +261,6 @@ salvataggio, Omnix ne copia la versione precedente in `backup\connections-AAAA-M
 (ultimi 10 giorni): per ripristinarne una, chiudi Omnix e copiala al posto di `connections.json`.
 Può essere aperta una sola copia di Omnix per cartella dati. Se accanto
 all'eseguibile esiste un `connections.json`, viene usato quello (modalità portable).
-
-Il programma si chiamava **ai-rc**: al primo avvio Omnix copia `%APPDATA%\ai-rc\connections.json`
-nella nuova cartella e le password dal prefisso `ai-rc:` al prefisso `omnix:` del Credential
-Manager. I dati vecchi restano come backup e si possono eliminare.
 
 ## Build
 

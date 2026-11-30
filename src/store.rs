@@ -12,9 +12,6 @@ use windows::Win32::Security::Credentials::*;
 
 use crate::util::w;
 
-/// Nome precedente del programma (cartella dati e prefisso delle password).
-const LEGACY_NAME: &str = "ai-rc";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -252,18 +249,9 @@ impl Store {
         base.join("Omnix").join("connections.json")
     }
 
-    /// Configurazione della versione precedente (quando il programma si chiamava "ai-rc").
-    fn legacy_path() -> Option<PathBuf> {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from)?;
-        let p = base.join(LEGACY_NAME).join("connections.json");
-        p.exists().then_some(p)
-    }
-
     pub fn load() -> Store {
         let p = Self::path();
-        let migrate = !p.exists() && Self::legacy_path().is_some();
-        let src = if migrate { Self::legacy_path().unwrap() } else { p.clone() };
-        let mut s: Store = std::fs::read(&src)
+        let mut s: Store = std::fs::read(&p)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -279,12 +267,7 @@ impl Store {
         if s.next_id <= max {
             s.next_id = max + 1;
         }
-        if migrate {
-            s.migrate_legacy_secrets();
-        }
-        let upgraded = s.upgrade();
-        if migrate || upgraded {
-            // Con la migrazione da ai-rc: copia nella nuova cartella (la vecchia resta).
+        if s.upgrade() {
             let _ = s.save();
         }
         s
@@ -358,23 +341,6 @@ impl Store {
     /// Credenziale effettiva della connessione e regola che la fornisce.
     pub fn effective_credential(&self, c: &Connection) -> (u64, Option<&crate::rules::Rule>) {
         crate::rules::credential(&self.rules, c)
-    }
-
-    /// Copia le password dal vecchio prefisso "ai-rc:" del Credential Manager al nuovo
-    /// "omnix:". Le voci vecchie restano, così la versione precedente continua a funzionare.
-    fn migrate_legacy_secrets(&self) {
-        let pairs = self
-            .connections
-            .iter()
-            .map(|c| (format!("{LEGACY_NAME}:{}", c.id), c.cred_target(), c.username.clone()))
-            .chain(self.credentials.iter().map(|c| (format!("{LEGACY_NAME}:cred:{}", c.id), c.target(), c.username.clone())));
-        for (old, new, user) in pairs {
-            if cred_read(&new).is_none() {
-                if let Some(pw) = cred_read(&old) {
-                    cred_write(&new, &user, &pw);
-                }
-            }
-        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {

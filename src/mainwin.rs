@@ -44,6 +44,7 @@ const M_NEW_SSH: u16 = 1002;
 const M_NEW_MENU: u16 = 1003;
 const M_IMPORT: u16 = 1010;
 const M_OPEN_DATA: u16 = 1011;
+const M_IMPORT_RDM: u16 = 1012;
 const M_CONNECT: u16 = 1101;
 const M_EDIT: u16 = 1102;
 const M_DUPLICATE: u16 = 1103;
@@ -593,7 +594,7 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_NEW_RDP => glyph::MONITOR,
         M_NEW_SSH => glyph::TERMINAL,
         M_ADD_VC => glyph::CLOUD,
-        M_IMPORT => glyph::IMPORT,
+        M_IMPORT | M_IMPORT_RDM => glyph::IMPORT,
         M_RECONNECT => glyph::REFRESH,
         M_FULLSCREEN => glyph::FULLSCREEN,
         M_DETACH => glyph::NEW_WINDOW,
@@ -3006,6 +3007,7 @@ impl App {
             (M_NEW_SSH, t!("Nuova connessione SSH…", "New SSH connection…"), true, false),
             (0, "", true, false),
             (M_ADD_VC, t!("Aggiungi vCenter…", "Add vCenter…"), true, false),
+            (M_IMPORT_RDM, t!("Importa da Remote Desktop Manager…", "Import from Remote Desktop Manager…"), true, false),
             (M_IMPORT, t!("Importa da CSV…", "Import from CSV…"), true, false),
         ]);
     }
@@ -3041,6 +3043,7 @@ impl App {
             (M_VCENTER, t!("Sorgenti vCenter…", "vCenter sources…"), true, false),
             (M_SYNC, t!("Sincronizza vCenter ora", "Sync vCenter now"), !self.store.vcenters.is_empty() && self.syncing.is_empty(), false),
             (0, "", true, false),
+            (M_IMPORT_RDM, t!("Importa da Remote Desktop Manager…", "Import from Remote Desktop Manager…"), true, false),
             (M_IMPORT, t!("Importa da CSV…", "Import from CSV…"), true, false),
             (M_OPEN_DATA, t!("Apri cartella dati", "Open data folder"), true, false),
         ])
@@ -3872,10 +3875,11 @@ impl App {
         }
     }
 
-    fn import_csv(&mut self) {
+    /// Finestra "Apri file"; `filter` nel formato di OPENFILENAME ("Nome\0*.ext\0…\0\0").
+    fn open_file(&self, filter: &str) -> Option<String> {
         use windows::Win32::UI::Controls::Dialogs::*;
         let mut buf = vec![0u16; 1024];
-        let filter: Vec<u16> = t!("CSV\0*.csv\0Tutti i file\0*.*\0\0", "CSV\0*.csv\0All files\0*.*\0\0").encode_utf16().collect();
+        let filter: Vec<u16> = filter.encode_utf16().collect();
         let mut ofn = OPENFILENAMEW {
             lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
             hwndOwner: self.hwnd,
@@ -3886,9 +3890,193 @@ impl App {
             ..Default::default()
         };
         if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
-            return;
+            return None;
         }
-        let path = from_wide(&buf);
+        Some(from_wide(&buf))
+    }
+
+    /// Importa un export .rdm di Remote Desktop Manager nella cartella "RDM" e, se c'è, le
+    /// password dall'export CSV. Le voci credenziali di RDM usate dalle connessioni diventano
+    /// profili credenziali. Le connessioni già presenti (stesso protocollo, nome, host e porta)
+    /// non vengono duplicate, ma ricevono password e profilo se non li hanno.
+    fn import_rdm(&mut self) {
+        let Some(path) = self.open_file(t!(
+            "Export di Remote Desktop Manager (.rdm)\0*.rdm;*.xml\0Tutti i file\0*.*\0\0",
+            "Remote Desktop Manager export (.rdm)\0*.rdm;*.xml\0All files\0*.*\0\0"
+        )) else {
+            return;
+        };
+        let mut r = match crate::import::import_rdm(&path, "RDM") {
+            Ok(r) => r,
+            Err(e) => {
+                message_box(self.hwnd, &tf!("Importazione fallita:\n{e}", "Import failed:\n{e}"), "Omnix", MB_ICONERROR);
+                return;
+            }
+        };
+        // Password: solo dall'export CSV (nel .rdm sono cifrate da RDM).
+        let mut csv_path = None;
+        let mut matched = crate::import::CsvMatch::default();
+        if r.with_password > 0 {
+            let ask = tf!(
+                "Nell'export ci sono {} password, ma nel file .rdm sono cifrate da Remote Desktop Manager.\n\nPer importarle serve anche l'export CSV di RDM (File › Esporta, formato CSV, con \"Credenziali\" spuntato): RDM lo mette in uno zip protetto da password, da cui va estratto il file .csv.\n\nHai il file CSV?",
+                "The export contains {} passwords, but in the .rdm file they are encrypted by Remote Desktop Manager.\n\nTo import them you also need the RDM CSV export (File › Export, CSV format, with \"Credentials\" ticked): RDM puts it in a password-protected zip, from which the .csv file must be extracted.\n\nDo you have the CSV file?",
+                r.with_password
+            );
+            if message_box(self.hwnd, &ask, "Omnix", MB_YESNO | MB_ICONQUESTION) == IDYES {
+                while let Some(p) = self.open_file(t!("Export CSV di Remote Desktop Manager\0*.csv\0Tutti i file\0*.*\0\0", "Remote Desktop Manager CSV export\0*.csv\0All files\0*.*\0\0")) {
+                    match crate::import::apply_rdm_csv(&mut r, &p) {
+                        Ok(m) => {
+                            matched = m;
+                            csv_path = Some(p);
+                            break;
+                        }
+                        Err(e) => {
+                            let again = tf!("{e}\n\nScegliere un altro file?", "{e}\n\nPick another file?");
+                            if message_box(self.hwnd, &again, "Omnix", MB_YESNO | MB_ICONWARNING) != IDYES {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Voci credenziali di RDM -> profili (riusati se esiste già uno uguale).
+        let mut profile_of: HashMap<String, u64> = HashMap::new();
+        let (mut new_profiles, mut profile_pw) = (0usize, 0usize);
+        for rc in &r.credentials {
+            let existing = self.store.credentials.iter().find(|c| {
+                c.name.eq_ignore_ascii_case(&rc.name) && c.username.eq_ignore_ascii_case(&rc.username) && c.domain.eq_ignore_ascii_case(&rc.domain)
+            });
+            let cred = match existing {
+                Some(c) => c.clone(),
+                None => {
+                    let c = crate::creds::Credential {
+                        id: self.store.alloc_id(),
+                        name: rc.name.clone(),
+                        username: rc.username.clone(),
+                        domain: rc.domain.clone(),
+                        ..Default::default()
+                    };
+                    self.store.credentials.push(c.clone());
+                    new_profiles += 1;
+                    c
+                }
+            };
+            if let Some(pw) = &rc.password {
+                if cred.source == crate::creds::CredSource::Local && cred.local_password().as_deref() != Some(pw.as_str()) {
+                    cred.set_local_password(Some(pw));
+                    profile_pw += 1;
+                }
+            }
+            profile_of.insert(rc.id.clone(), cred.id);
+        }
+
+        let key = |c: &Connection| (c.protocol == Protocol::Rdp, c.name.to_lowercase(), c.host.to_lowercase(), c.effective_port());
+        let mut have: HashMap<_, u64> = self.store.connections.iter().map(|c| (key(c), c.id)).collect();
+        let (mut added, mut dup, mut rdp, mut conn_pw, mut linked, mut updated) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        for rc in r.connections {
+            let profile = rc.cred_ref.as_ref().and_then(|id| profile_of.get(id)).copied();
+            if let Some(&id) = have.get(&key(&rc.conn)) {
+                // Già presente: si completano password e profilo, senza toccare scelte fatte a mano.
+                dup += 1;
+                let Some(c) = self.store.connections.iter_mut().find(|c| c.id == id) else { continue };
+                let mut changed = false;
+                if let Some(pw) = &rc.password {
+                    if c.password().is_none() {
+                        c.set_password(Some(pw));
+                        conn_pw += 1;
+                        changed = true;
+                    }
+                }
+                if let Some(pid) = profile {
+                    if !c.credential_manual && c.op_link.is_none() {
+                        c.credential = pid;
+                        c.credential_manual = true;
+                        linked += 1;
+                        changed = true;
+                    }
+                }
+                updated += changed as usize;
+                continue;
+            }
+            let mut c = rc.conn;
+            c.id = self.store.alloc_id();
+            if let Some(pid) = profile {
+                c.credential = pid;
+                c.credential_manual = true;
+                linked += 1;
+            }
+            if let Some(pw) = &rc.password {
+                c.set_password(Some(pw));
+                conn_pw += 1;
+            }
+            rdp += (c.protocol == Protocol::Rdp) as usize;
+            have.insert(key(&c), c.id);
+            self.store.upsert(c);
+            added += 1;
+        }
+        if added + updated + new_profiles + profile_pw > 0 {
+            self.save();
+            self.rebuild_rows();
+        }
+
+        let mut msg = if added == 0 {
+            t!("Nessuna connessione nuova da importare.", "No new connections to import.").to_string()
+        } else {
+            tf!(
+                "Importate {added} connessioni ({rdp} RDP, {} SSH) nella cartella «RDM».",
+                "Imported {added} connections ({rdp} RDP, {} SSH) into the \"RDM\" folder.",
+                added - rdp
+            )
+        };
+        if dup > 0 {
+            msg += &tf!("\nGià presenti, non duplicate: {dup} (completate: {updated}).", "\nAlready present, not duplicated: {dup} (completed: {updated}).");
+        }
+        if !r.credentials.is_empty() {
+            msg += &tf!(
+                "\nProfili credenziali dalle voci di RDM: {} ({new_profiles} nuovi), usati da {linked} connessioni.",
+                "\nCredential profiles from RDM entries: {} ({new_profiles} new), used by {linked} connections.",
+                r.credentials.len()
+            );
+        }
+        if csv_path.is_some() {
+            msg += &tf!(
+                "\nPassword salvate nel Gestione credenziali di Windows: {conn_pw} delle connessioni, {profile_pw} dei profili (dal CSV: {} connessioni e {} credenziali abbinate).",
+                "\nPasswords saved in Windows Credential Manager: {conn_pw} for connections, {profile_pw} for profiles (from the CSV: {} connections and {} credentials matched).",
+                matched.connections,
+                matched.credentials
+            );
+        } else if r.with_password > 0 {
+            msg += t!(
+                "\n\nPassword non importate: serve l'export CSV di RDM. Puoi rifare l'importazione con il CSV: le connessioni già importate vengono solo completate.",
+                "\n\nPasswords not imported: the RDM CSV export is needed. You can import again with the CSV: connections already imported are just completed."
+            );
+        }
+        if !r.skipped.is_empty() {
+            let list: Vec<String> = r.skipped.iter().map(|(k, n)| format!("{k} {n}")).collect();
+            msg += &tf!("\nVoci non importate (tipi non gestiti): {}.", "\nEntries not imported (unsupported types): {}.", list.join(", "));
+        }
+        message_box(self.hwnd, &msg, "Omnix", MB_ICONINFORMATION);
+
+        // Il CSV contiene le password in chiaro: meglio non lasciarlo in giro.
+        if let Some(p) = csv_path {
+            let q = tf!(
+                "Il file CSV contiene le password in chiaro:\n{p}\n\nEliminarlo adesso? (Elimina definitivamente, senza cestino. Ricordati anche dello zip e degli altri export di RDM.)",
+                "The CSV file contains the passwords in clear text:\n{p}\n\nDelete it now? (Permanently, without the Recycle Bin. Remember the zip and the other RDM exports too.)"
+            );
+            if message_box(self.hwnd, &q, "Omnix", MB_YESNO | MB_ICONWARNING) == IDYES {
+                if let Err(e) = std::fs::remove_file(&p) {
+                    message_box(self.hwnd, &tf!("Impossibile eliminare il file:\n{e}", "Could not delete the file:\n{e}"), "Omnix", MB_ICONERROR);
+                }
+            }
+        }
+    }
+
+    fn import_csv(&mut self) {
+        let Some(path) = self.open_file(t!("CSV\0*.csv\0Tutti i file\0*.*\0\0", "CSV\0*.csv\0All files\0*.*\0\0")) else {
+            return;
+        };
         match crate::import::import_csv(&path) {
             Ok(list) => {
                 let n = list.len();
@@ -4315,6 +4503,7 @@ impl App {
                 }
             }
             M_IMPORT => self.import_csv(),
+            M_IMPORT_RDM => self.import_rdm(),
             M_OPEN_DATA => {
                 if let Some(dir) = Store::path().parent() {
                     let _ = std::fs::create_dir_all(dir);
