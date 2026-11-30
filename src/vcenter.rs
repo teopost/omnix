@@ -658,6 +658,14 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
         store.remove(id);
         st.removed += 1;
     }
+    // Cartella radice dell'import con l'icona VMware (se non ne ha già una scelta a mano).
+    let root = clean_folder(&src.root);
+    if !src.root.trim().is_empty() && !seen.is_empty() {
+        let style = store.folders.entry(root).or_default();
+        if style.icon.is_empty() {
+            style.icon = "vmware".into();
+        }
+    }
     st
 }
 
@@ -796,6 +804,19 @@ mod tests {
         let saved = serde_json::to_value(&store).unwrap();
         assert!(saved["vcenters"][0].get("rules").is_none());
         assert!(saved["vcenters"][0].get("windows_default").is_none());
+    }
+
+    #[test]
+    fn sync_root_icon() {
+        let s = source();
+        let mut store = Store::default();
+        let vms = vec![vm("DC01", "DC01.contoso.local", "windowsGuest", "poweredOn")];
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.folders["vCenter"].icon, "vmware", "cartella radice con l'icona VMware");
+        // Icona scelta a mano per la radice: non va sovrascritta.
+        store.folders.get_mut("vCenter").unwrap().icon = "cloud".into();
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.folders["vCenter"].icon, "cloud");
     }
 
     #[test]

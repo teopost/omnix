@@ -283,7 +283,7 @@ pub fn pick_item(owner: HWND, index: &OpIndex, conn: Option<&Connection>, curren
     let all: Vec<String> = order.iter().map(|(s, it)| label(&(*s, it))).collect();
     const W: i32 = 640;
     let title = match conn {
-        Some(c) => tf!("Elemento 1Password — {}", "1Password item — {}", c.display_name()),
+        Some(c) => tf!("Elemento 1Password - {}", "1Password item - {}", c.display_name()),
         None => t!("Elemento 1Password", "1Password item").into(),
     };
     let mut f = Form::new(owner, &title, W, 520);
@@ -355,7 +355,7 @@ impl Row {
             Some((Score::Exact, it)) => tf!("★ esatto  ·  {}", "★ exact  ·  {}", it.title),
             Some((_, it)) => tf!("☆ probabile  ·  {}", "☆ likely  ·  {}", it.title),
             None if self.cands > 1 => tf!("⚠ {} candidati: scegli", "⚠ {} candidates: choose", self.cands),
-            None => t!("— nessun elemento", "— no item").into(),
+            None => t!("- nessun elemento", "- no item").into(),
         }
     }
     /// Filtri: 0 = da rivedere, 1 = tutte, 2 = collegate, 3 = senza corrispondenza.

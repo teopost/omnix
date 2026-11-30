@@ -283,7 +283,7 @@ pub fn askpass_dialog(prompt: &str) -> Option<String> {
     crate::menu::register_class();
     crate::theme::apply_mode(&crate::store::Store::load().ui.theme);
     const W: i32 = 460;
-    let mut f = Form::new(HWND::default(), t!("Omnix — autenticazione SSH", "Omnix — SSH authentication"), W, 200);
+    let mut f = Form::new(HWND::default(), t!("Omnix - autenticazione SSH", "Omnix - SSH authentication"), W, 200);
     f.paragraph(prompt.trim(), Some((crate::gfx::glyph::KEY, crate::theme::pal().accent)));
     let e = f.row_edit("Password", ID_DIR, "", ES_PASSWORD as u32);
     f.buttons("OK", W);

@@ -385,7 +385,31 @@ impl Painter {
 
     /// Glifo dell'icon font (Segoe Fluent Icons / MDL2) centrato nel rettangolo.
     pub fn icon(&self, glyph: char, r: R, font: Font, c: u32) {
+        if glyph == glyph::VMWARE {
+            self.vmware(r, font, c);
+            return;
+        }
         self.text(&glyph.to_string(), r, font, c, Align::Center);
+    }
+
+    /// Simbolo VMware (non c'è nei font di icone): tre quadrati intrecciati in diagonale,
+    /// grande come un glifo del font `font` e centrato in `r`.
+    fn vmware(&self, r: R, font: Font, c: u32) {
+        let s: f32 = match font {
+            Font::IconSmall => 12.0,
+            Font::IconLarge => 28.0,
+            _ => 16.0,
+        };
+        let s = s.min(r.w).min(r.h);
+        let (x0, y0) = (r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0);
+        let side = s * 0.62;
+        let step = (s - side) / 2.0;
+        let width = (s * 0.1).max(1.2);
+        for i in 0..3 {
+            let off = step * i as f32;
+            let q = R::new(x0 + off, y0 + off, side, side);
+            self.round_stroke(q, s * 0.08, c, width);
+        }
     }
 
     /// Disegna `f` spostato di (dx, dy) (es. un pannello che scorre dentro).
@@ -413,6 +437,8 @@ impl Painter {
 
 /// Glifi Segoe Fluent Icons / MDL2 Assets.
 pub mod glyph {
+    /// Simbolo VMware, disegnato a mano da `Painter::icon` (carattere privato, fuori dai font).
+    pub const VMWARE: char = '\u{F0E01}';
     pub const MONITOR: char = '\u{E7F4}';
     pub const TERMINAL: char = '\u{E756}';
     pub const FOLDER: char = '\u{E8B7}';

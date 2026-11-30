@@ -30,6 +30,7 @@ mod termstyle;
 mod theme;
 mod thumb;
 mod transfer;
+mod traypeek;
 mod util;
 mod vcenter;
 
@@ -66,6 +67,7 @@ fn main() {
     form::register_class();
     menu::register_class();
     spotlight::register_class();
+    traypeek::register_class();
     rdp::register_class();
     term::register_class();
     mainwin::register_class();

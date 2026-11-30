@@ -2,17 +2,17 @@
 
 <p align="center"><img src="docs/img/en/hero.png" alt="Omnix" width="860"></p>
 
-**🇬🇧 English** — Omnix is a native, lightweight **RDP and SSH connection manager for Windows**
+**🇬🇧 English** - Omnix is a native, lightweight **RDP and SSH connection manager for Windows**
 (Rust + Win32, Direct2D/DirectWrite, a single 2 MB executable). Remote desktops and SSH terminals
 live in tabs; VMs sync from vCenter; rules assign the right credentials (Windows Credential Manager
 or 1Password); Alt+Space quick search, detachable tabs, auto-hide panel, command-done
 notifications. The UI is available in **English and Italian** (follows Windows, or Settings ›
 Language). Website: **https://teopost.github.io/omnix/**
 
-**🇮🇹 Italiano** — Gestore di connessioni remote **RDP** e **SSH** per Windows, nativo e leggero
+**🇮🇹 Italiano** - Gestore di connessioni remote **RDP** e **SSH** per Windows, nativo e leggero
 (Rust + Win32, Direct2D/DirectWrite). Interfaccia in stile Royal TSX: navigatore a sinistra,
 sessioni in schede. Interfaccia in **italiano e inglese** (segue Windows, oppure Impostazioni ›
-Lingua). Sito: **https://teopost.github.io/omnix/** — il resto di questo documento è in italiano.
+Lingua). Sito: **https://teopost.github.io/omnix/** - il resto di questo documento è in italiano.
 
 ## Funzionalità
 
@@ -48,7 +48,7 @@ Impostazioni › **1Password…**:
   per i certificati self-signed). I token restano nel Windows Credential Manager, mai nel file
   delle connessioni.
 - **Vault** da usare (es. «CORP ITC | Virtual Machines»): Omnix ne indicizza solo titoli, URL e
-  utente — mai le password — in `op-index.json`, aggiornato all'avvio e con «Aggiorna indice».
+  utente - mai le password - in `op-index.json`, aggiornato all'avvio e con «Aggiorna indice».
 - **Abbina connessioni…**: per ogni connessione propone l'elemento il cui titolo o URL
   corrisponde a nome VM, host, nome DNS o IP. ★ esatto (titolo o URL uguale), ☆ probabile (il
   titolo inizia con il nome o lo contiene, es. «APP-SRV01 administrator»), ⚠ più elementi (es.
@@ -170,12 +170,18 @@ tu risponda prima di inviare il comando successivo; le password non vengono mai 
 automatico. I comandi ripartono anche con «Riconnetti».
 
 **Notifica della fine dei comandi**: se un comando SSH dura almeno 10 secondi e intanto non stai
-guardando quella sessione (finestra ridotta, altra scheda o altra applicazione), alla sua fine
-— quando ricompare il prompt — Omnix mostra una notifica di Windows («Server: «apt upgrade»
+guardando quella sessione (finestra ridotta, altra scheda o altra applicazione), alla sua fine -
+quando ricompare il prompt - Omnix mostra una notifica di Windows («Server: «apt upgrade»
 terminato dopo 3 min 12 s»), fa lampeggiare il pulsante sulla barra delle applicazioni e mette
 un pallino sulla scheda. Clic sulla notifica = si torna a quella sessione. Notifica anche la
 campanella del terminale (es. `comando_lungo; tput bel`). Si disattiva da Impostazioni › Notifica
 la fine dei comandi lunghi. Non vale dentro i programmi a schermo intero (vim, htop, less).
+
+**Anteprima dall'area di notifica**: con Omnix ridotta, passando il mouse sulla sua icona accanto
+all'orologio compaiono le miniature delle sessioni aperte (fino a 6), aggiornate ogni secondo: i
+terminali SSH dal vivo, le sessioni RDP con l'ultima immagine vista. Il pallino colorato indica lo
+stato della connessione, quello blu in alto a destra un comando terminato. Clic su una miniatura =
+Omnix si riapre su quella sessione.
 
 ## Aspetto del terminale
 

@@ -67,7 +67,7 @@ impl Credential {
         let user = if self.username.is_empty() && self.source == CredSource::OnePassword {
             t!("(dall'elemento 1Password)", "(from the 1Password item)").to_string()
         } else if self.username.is_empty() {
-            "—".to_string()
+            "-".to_string()
         } else {
             self.username.clone()
         };

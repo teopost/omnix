@@ -881,7 +881,7 @@ impl TermSession {
              New fingerprint: {}\n\n\
              Remove the old key and reconnect? ssh will then ask you to accept the new one.",
             info.host,
-            if info.fingerprint.is_empty() { "—" } else { &info.fingerprint }
+            if info.fingerprint.is_empty() { "-" } else { &info.fingerprint }
         );
         let r = message_box(owner, &msg, t!("Chiave dell'host cambiata", "Host key changed"), MB_YESNO | MB_ICONWARNING);
         if r != IDYES {
@@ -1827,7 +1827,7 @@ pub fn askpass_main() -> i32 {
         let r = native_message_box(
             HWND::default(),
             &prompt,
-            t!("Omnix — verifica host SSH", "Omnix — SSH host verification"),
+            t!("Omnix - verifica host SSH", "Omnix - SSH host verification"),
             MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
         );
         let ans = if r == IDYES { "yes" } else { "no" };

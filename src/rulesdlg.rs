@@ -201,7 +201,7 @@ pub fn manage_rules(owner: HWND, store: &mut Store) -> bool {
 /// Editor di una regola. `idx` = posizione nell'elenco (None = nuova, va in fondo).
 fn edit_rule(owner: HWND, ctx: &Rc<Ctx>, all: &[Rule], idx: Option<usize>, rule: &Rule) -> Option<Rule> {
     const W: i32 = 720;
-    let title = if idx.is_none() { t!("Nuova regola", "New rule").to_string() } else { tf!("Regola — {}", "Rule — {}", rule.title()) };
+    let title = if idx.is_none() { t!("Nuova regola", "New rule").to_string() } else { tf!("Regola - {}", "Rule - {}", rule.title()) };
     let mut f = Form::new(owner, &title, W, 700);
 
     let name = f.row_edit(t!("Nome", "Name"), ID_NAME, &rule.name, 0);

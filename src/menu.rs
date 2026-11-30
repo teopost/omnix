@@ -257,19 +257,25 @@ fn popup_inner(owner: HWND, items: Vec<Item>, x: i32, y: i32, min_width: f32, pa
         view_h: 0.0,
     });
     let full_h = st.content_h();
-    let max_h = MAX_VISIBLE as f32 * ITEM_H + PAD * 2.0;
+    let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let have_mon = unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() };
+    // Le tendine (combo) scorrono dopo MAX_VISIBLE voci; i menu si mostrano interi finché
+    // stanno nello schermo (es. le impostazioni aperte dall'ingranaggio in alto).
+    let max_h = if min_width > 0.0 || !have_mon {
+        MAX_VISIBLE as f32 * ITEM_H + PAD * 2.0
+    } else {
+        ((mi.rcWork.bottom - mi.rcWork.top - px(16.0)) as f32 * 96.0 / dpi as f32).max(ITEM_H * 4.0)
+    };
     let view_h = full_h.min(max_h);
     let mut st = st;
     st.view_h = view_h;
-    let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
     let (w_px, h_px) = (px(width), px(view_h));
 
     // Dentro l'area di lavoro del monitor.
     let (mut x, mut y) = (x, y);
-    unsafe {
-        let mon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(mon, &mut mi).as_bool() {
+    {
+        if have_mon {
             let wa = mi.rcWork;
             if x + w_px > wa.right {
                 // Un sottomenu che non sta a destra va a sinistra del menu superiore.

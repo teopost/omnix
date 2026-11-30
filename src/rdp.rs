@@ -878,11 +878,21 @@ impl RdpSession {
             EV_DISCONNECTED | EV_FATAL => {
                 let was_in = self.logged_in;
                 let mut msg = String::new();
+                let mut ext = 0;
                 if kind == EV_FATAL {
                     msg = tf!("Errore fatale del client RDP (codice {arg}).", "Fatal RDP client error (code {arg}).");
                 } else if let Some(d) = &self.disp {
-                    let ext = get_i32(d, "ExtendedDisconnectReason").unwrap_or(0);
-                    msg = call_str(d, "GetErrorDescription", &[Arg::I32(arg as i32), Arg::I32(ext)]).unwrap_or_default();
+                    ext = get_i32(d, "ExtendedDisconnectReason").unwrap_or(0);
+                    // Chiusure normali: GetErrorDescription per queste restituisce testi fuorvianti
+                    // (es. "Errore interno" dopo Start › Disconnetti nella sessione remota).
+                    msg = match ext {
+                        1 | 11 => t!("Sessione disconnessa dal computer remoto (Start › Disconnetti).", "Session disconnected from the remote computer (Start › Disconnect).").into(),
+                        2 | 12 => t!("Disconnessione dall'account eseguita nel computer remoto.", "Signed out on the remote computer.").into(),
+                        3 => t!("Sessione chiusa dal server per inattività.", "Session closed by the server after being idle.").into(),
+                        4 => t!("Superato il tempo massimo della sessione impostato sul server.", "The session time limit set on the server was reached.").into(),
+                        5 => t!("Un'altra connessione ha preso il posto di questa sessione.", "Another connection took over this session.").into(),
+                        _ => call_str(d, "GetErrorDescription", &[Arg::I32(arg as i32), Arg::I32(ext)]).unwrap_or_default(),
+                    };
                     // 1 = disconnessione locale, 2 = remota da utente (logoff), 3 = remota da server
                     if msg.trim().is_empty() {
                         msg = match arg {
@@ -898,7 +908,8 @@ impl RdpSession {
                 self.destroy_control();
                 // Sessione caduta (non chiusa dall'utente: 1 = disconnessione locale, 2 = logoff):
                 // si riprova ogni 15 secondi, es. mentre la VM si riavvia.
-                let user_ended = kind == EV_DISCONNECTED && (arg == 1 || arg == 2);
+                // Anche disconnessione/logoff fatti dentro la sessione e una connessione subentrata.
+                let user_ended = kind == EV_DISCONNECTED && (arg == 1 || arg == 2 || matches!(ext, 1..=5 | 11 | 12));
                 if AUTO_RECONNECT.load(std::sync::atomic::Ordering::Relaxed) && !user_ended && (was_in || self.retry.is_some()) {
                     let now = std::time::Instant::now();
                     let r = self.retry.get_or_insert(Retry { attempt: 0, next_at: now, until: now + std::time::Duration::from_secs(RETRY_FOR_SECS) });
@@ -940,22 +951,7 @@ impl RdpSession {
             if !self.ax.is_invalid() {
                 return;
             }
-            let card = R::new(((w - 520.0) / 2.0).max(16.0), ((h - 260.0) / 2.5).max(16.0), 520.0f32.min(w - 32.0), 250.0);
-            p.round(card, 14.0, c.card);
-            p.round_stroke(card, 14.0, c.border, 1.0);
             let disconnected = self.state == RdpState::Disconnected;
-            let accent = if disconnected && !self.message.is_empty() { c.warn } else { c.rdp };
-            let badge = R::new(card.x + 28.0, card.y + 28.0, 52.0, 52.0);
-            p.round_a(badge, 14.0, accent, 0.16);
-            p.icon(glyph::MONITOR, badge, Font::IconLarge, accent);
-            p.text(&self.conn.display_name(), R::new(badge.right() + 16.0, card.y + 30.0, card.w - 124.0, 28.0), Font::H2, c.text, Align::Left);
-            p.text(
-                &format!("RDP  ·  {}:{}", self.conn.host, self.conn.effective_port()),
-                R::new(badge.right() + 16.0, card.y + 56.0, card.w - 124.0, 20.0),
-                Font::Small,
-                c.text_dim,
-                Align::Left,
-            );
             let mut msg = match self.state {
                 RdpState::Disconnected if self.message.is_empty() => t!("Non connesso.", "Not connected.").to_string(),
                 RdpState::Disconnected => self.message.clone(),
@@ -969,7 +965,26 @@ impl RdpSession {
                     tf!("{msg}  (tentativo {})", "{msg}  (attempt {})", r.attempt)
                 };
             }
-            p.paragraph(&msg, R::new(card.x + 28.0, card.y + 100.0, card.w - 56.0, 64.0), c.text);
+            // La scheda cresce con il messaggio (i motivi di disconnessione possono essere lunghi).
+            let card_w = 520.0f32.min(w - 32.0);
+            let msg_h = crate::gfx::measure_paragraph(&msg, card_w - 56.0).ceil() + 4.0;
+            let card_h = (100.0 + msg_h + 24.0 + 34.0 + 24.0).max(250.0);
+            let card = R::new(((w - card_w) / 2.0).max(16.0), ((h - card_h) / 2.5).max(16.0), card_w, card_h);
+            p.round(card, 14.0, c.card);
+            p.round_stroke(card, 14.0, c.border, 1.0);
+            let accent = if disconnected && !self.message.is_empty() { c.warn } else { c.rdp };
+            let badge = R::new(card.x + 28.0, card.y + 28.0, 52.0, 52.0);
+            p.round_a(badge, 14.0, accent, 0.16);
+            p.icon(glyph::MONITOR, badge, Font::IconLarge, accent);
+            p.text(&self.conn.display_name(), R::new(badge.right() + 16.0, card.y + 30.0, card.w - 124.0, 28.0), Font::H2, c.text, Align::Left);
+            p.text(
+                &format!("RDP  ·  {}:{}", self.conn.host, self.conn.effective_port()),
+                R::new(badge.right() + 16.0, card.y + 56.0, card.w - 124.0, 20.0),
+                Font::Small,
+                c.text_dim,
+                Align::Left,
+            );
+            p.paragraph(&msg, R::new(card.x + 28.0, card.y + 100.0, card.w - 56.0, msg_h), c.text);
             if disconnected {
                 button = R::new(card.x + 28.0, card.bottom() - 58.0, 140.0, 34.0);
                 p.round(button, 7.0, c.accent);
@@ -977,7 +992,7 @@ impl RdpSession {
                 p.text(t!("Riconnetti", "Reconnect"), R::new(button.x + 38.0, button.y, 96.0, button.h), Font::BodyBold, c.on_accent, Align::Left);
                 if self.retry.is_some() {
                     // Interrompe i tentativi automatici.
-                    let cr = R::new(button.right() + 10.0, button.y, 150.0, button.h);
+                    let cr = R::new(button.right() + 10.0, button.y, (crate::gfx::measure(t!("Annulla tentativi", "Stop retrying"), Font::Body) + 32.0).max(150.0), button.h);
                     p.round_stroke(cr, 7.0, c.border, 1.0);
                     p.text(t!("Annulla tentativi", "Stop retrying"), cr, Font::Body, c.text_dim, Align::Center);
                     cancel = cr;
@@ -985,7 +1000,7 @@ impl RdpSession {
                     p.text(t!("oppure premi Invio", "or press Enter"), R::new(button.right() + 14.0, button.y, 200.0, button.h), Font::Small, c.text_faint, Align::Left);
                 }
             } else if self.retry.is_some() {
-                let cr = R::new(card.x + 28.0, card.bottom() - 58.0, 150.0, 34.0);
+                let cr = R::new(card.x + 28.0, card.bottom() - 58.0, (crate::gfx::measure(t!("Annulla tentativi", "Stop retrying"), Font::Body) + 32.0).max(150.0), 34.0);
                 p.round_stroke(cr, 7.0, c.border, 1.0);
                 p.text(t!("Annulla tentativi", "Stop retrying"), cr, Font::Body, c.text_dim, Align::Center);
                 cancel = cr;

@@ -169,7 +169,7 @@ pub fn manage_credentials(owner: HWND, store: &mut Store) -> bool {
 /// Editor di un profilo credenziali.
 pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(Credential, PasswordChange)> {
     const W: i32 = 520;
-    let title = if is_new { t!("Nuovo profilo credenziali", "New credential profile").to_string() } else { tf!("Profilo — {}", "Profile — {}", cred.name) };
+    let title = if is_new { t!("Nuovo profilo credenziali", "New credential profile").to_string() } else { tf!("Profilo - {}", "Profile - {}", cred.name) };
     let mut f = Form::new(owner, &title, W, 400);
     let has_pw = !is_new && cred.local_password().is_some();
 
@@ -245,7 +245,7 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
                         Some(p) if !p.is_empty() => tf!("password disponibile ({} caratteri)", "password available ({} characters)", p.chars().count()),
                         _ => t!("nessuna password salvata", "no saved password").to_string(),
                     };
-                    message_box(f.hwnd, &tf!("Utente: {}\n{}", "Username: {}\n{}", if user.is_empty() { "—".into() } else { user }, pw), t!("Verifica credenziali", "Test credentials"), MB_ICONINFORMATION);
+                    message_box(f.hwnd, &tf!("Utente: {}\n{}", "Username: {}\n{}", if user.is_empty() { "-".into() } else { user }, pw), t!("Verifica credenziali", "Test credentials"), MB_ICONINFORMATION);
                 }
                 Err(e) => {
                     message_box(f.hwnd, &e, t!("Verifica credenziali", "Test credentials"), MB_ICONWARNING);
@@ -467,7 +467,7 @@ pub fn manage_vcenters(owner: HWND, store: &mut Store) -> (bool, VcAction) {
 
 pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: bool) -> Option<VcenterSource> {
     const W: i32 = 560;
-    let title = if is_new { t!("Aggiungi vCenter", "Add vCenter").to_string() } else { format!("vCenter — {}", src.name) };
+    let title = if is_new { t!("Aggiungi vCenter", "Add vCenter").to_string() } else { format!("vCenter - {}", src.name) };
     let mut f = Form::new(owner, &title, W, 600);
     let (cnames, cids) = cred_choices(store, t!("(scegli un profilo)", "(choose a profile)"));
 

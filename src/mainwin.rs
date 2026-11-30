@@ -35,7 +35,6 @@ const HEADER_H: f32 = 54.0;
 const SEARCH_H: f32 = 34.0;
 const LIST_Y: f32 = HEADER_H + SEARCH_H + 12.0;
 const ROW_H: f32 = 30.0;
-const FOOTER_H: f32 = 52.0;
 const TABBAR_H: f32 = 42.0;
 const STATUS_H: f32 = 28.0;
 
@@ -55,6 +54,8 @@ const M_COPY_PASS: u16 = 1107;
 const M_COPY_IP: u16 = 1108;
 const M_COPY_HOST: u16 = 1109;
 const M_FAVORITE: u16 = 1110;
+/// "Copia negli appunti" dal menu della scheda (stesso ordine di M_COPY_USER..M_COPY_HOST).
+const M_TAB_COPY: u16 = 1121;
 const M_RECONNECT: u16 = 1201;
 const M_FULLSCREEN: u16 = 1202;
 const M_CLOSE_TAB: u16 = 1203;
@@ -86,6 +87,8 @@ const M_LANG_IT: u16 = 1515;
 const M_LANG_EN: u16 = 1516;
 /// Clic sul fumetto della notifica (lParam di WM_TRAY).
 const NIN_BALLOONUSERCLICK_: u32 = 0x0405;
+/// Invio o barra spaziatrice sull'icona selezionata da tastiera.
+const NIN_KEYSELECT_: u32 = 0x0401;
 const FRAME_CLASS: PCWSTR = windows::core::w!("OmnixSessionWindow");
 /// Voce del menu di sistema delle finestre separate (multiplo di 16, < 0xF000).
 const SC_REATTACH: usize = 0x0110;
@@ -123,6 +126,8 @@ const M_TAB_COLOR: u16 = 1700;
 const CLIP_SECRET_MS: u32 = 30_000;
 const TIMER_STATUS: usize = 1;
 const TIMER_THUMBS: usize = 2;
+/// Anteprima sopra l'icona di notifica: chiusura quando il mouse se ne va e aggiornamento.
+const TIMER_PEEK: usize = 6;
 const ZOOM_MIN: f32 = 180.0;
 const ZOOM_MAX: f32 = 620.0;
 const TABLE_ROW_H: f32 = 34.0;
@@ -282,6 +287,10 @@ pub struct App {
     peek_t: f32,
     /// A fine animazione, dare il focus alla casella di ricerca (aperto da tastiera).
     peek_focus: bool,
+    /// Pannello agganciato che entra/esce (pulsante pannello, Ctrl+Maiusc+B): avanzamento
+    /// (0 = fuori, 1 = dentro) e animazione in corso.
+    dock_t: f32,
+    dock_anim: bool,
     /// Colore scelto per una scheda (id sessione -> chiave di `look::COLORS`).
     tab_colors: HashMap<u64, String>,
     /// Sessioni con una notifica non ancora vista (pallino sulla scheda).
@@ -318,6 +327,10 @@ pub struct App {
     icon_small: HICON,
     hotkey_ok: bool,
     taskbar_created: u32,
+    /// Icona di notifica (coordinate schermo) quando si è aperta l'anteprima.
+    peek_icon: RECT,
+    peek_ticks: u32,
+    peek_away: u32,
 }
 
 pub fn register_class() {
@@ -448,6 +461,8 @@ pub fn create(tray: bool) -> HWND {
         peek_out: 0,
         peek_t: 0.0,
         peek_focus: false,
+        dock_t: 1.0,
+        dock_anim: false,
         tab_colors: HashMap::new(),
         attention: HashSet::new(),
         last_notice: None,
@@ -473,6 +488,9 @@ pub fn create(tray: bool) -> HWND {
         icon_small: HICON::default(),
         hotkey_ok: false,
         taskbar_created: 0,
+        peek_icon: RECT::default(),
+        peek_ticks: 0,
+        peek_away: 0,
     });
     let app = Box::into_raw(app);
     unsafe {
@@ -563,8 +581,11 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_DUPLICATE => glyph::COPY,
         M_DELETE => glyph::DELETE,
         M_FAVORITE => glyph::STAR,
-        M_COPY_USER => glyph::PERSON,
+        M_COPY_USER | M_TAB_COPY => glyph::PERSON,
         M_COPY_PASS => glyph::KEY,
+        n if n == M_TAB_COPY + 1 => glyph::KEY,
+        n if n == M_TAB_COPY + 2 => glyph::NETWORK,
+        n if n == M_TAB_COPY + 3 => glyph::GLOBE,
         M_COPY_IP => glyph::NETWORK,
         M_COPY_HOST => glyph::GLOBE,
         M_COLOR => glyph::PALETTE,
@@ -736,11 +757,15 @@ impl App {
 
     /// Spostamento orizzontale del pannello che scorre (0 = tutto dentro, -larghezza = fuori).
     fn peek_dx(&self) -> f32 {
-        if !self.autohide_on() {
+        let t = if self.autohide_on() {
+            self.peek_t
+        } else if self.dock_anim {
+            self.dock_t
+        } else {
             return 0.0;
-        }
+        };
         // Rallenta alla fine (ease-out cubica).
-        let e = 1.0 - (1.0 - self.peek_t.clamp(0.0, 1.0)).powi(3);
+        let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
         -(self.panel_w() + 1.0) * (1.0 - e)
     }
 
@@ -756,6 +781,30 @@ impl App {
     /// Un passo dell'animazione del pannello.
     fn anim_tick(&mut self) {
         let step = ANIM_STEP_MS as f32 / ANIM_MS;
+        if self.dock_anim {
+            // Pannello agganciato: il contenuto si allarga/restringe insieme al pannello.
+            let target = if self.nav_visible() { 1.0 } else { 0.0 };
+            self.dock_t = if target > self.dock_t { (self.dock_t + step).min(1.0) } else { (self.dock_t - step).max(0.0) };
+            if self.dock_t == target || self.autohide_on() {
+                self.dock_anim = false;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+                }
+                self.layout();
+                if self.peek_focus && self.nav_visible() {
+                    unsafe {
+                        let _ = SetFocus(Some(self.search));
+                        send(self.search, EM_SETSEL, 0, -1);
+                    }
+                }
+                self.peek_focus = false;
+                self.invalidate();
+                return;
+            }
+            self.layout();
+            self.invalidate();
+            return;
+        }
         self.peek_t = if self.nav_peek { (self.peek_t + step).min(1.0) } else { (self.peek_t - step).max(0.0) };
         if !self.autohide_on() {
             self.peek_t = 0.0;
@@ -786,7 +835,7 @@ impl App {
 
     /// Larghezza del pannello quando occupa spazio accanto al contenuto.
     fn docked_w(&self) -> f32 {
-        if self.nav_visible() {
+        if self.dock_anim || self.nav_visible() {
             self.panel_w()
         } else {
             0.0
@@ -798,7 +847,7 @@ impl App {
         if self.autohide_on() {
             0.0
         } else {
-            self.docked_w()
+            (self.docked_w() + self.peek_dx()).max(0.0)
         }
     }
 
@@ -948,10 +997,15 @@ impl App {
             self.nav_hidden = false;
             self.nav_force = self.nav_auto_hidden();
         }
+        // Entra/esce con un'animazione; il focus alla ricerca arriva quando è al suo posto.
+        self.dock_t = if self.nav_visible() { 0.0 } else { 1.0 };
+        self.dock_anim = true;
+        self.peek_focus = self.nav_visible();
         self.layout();
         unsafe {
+            SetTimer(Some(self.hwnd), TIMER_ANIM, ANIM_STEP_MS, None);
             if self.nav_visible() {
-                let _ = SetFocus(Some(self.search));
+                let _ = SetFocus(Some(self.hwnd));
             } else if self.active > 0 {
                 self.sessions[self.active - 1].focus();
             } else {
@@ -962,7 +1016,7 @@ impl App {
 
     fn list_rect(&self) -> R {
         let (_, h) = self.client_dip();
-        R::new(0.0, LIST_Y, self.sb(), (h - LIST_Y - FOOTER_H).max(0.0))
+        R::new(0.0, LIST_Y, self.sb(), (h - LIST_Y).max(0.0))
     }
 
     fn content_rect(&self) -> R {
@@ -1052,16 +1106,100 @@ impl App {
             hIcon: self.icon_small,
             ..Default::default()
         };
-        let tip: Vec<u16> = t!("Omnix — Alt+Spazio per la ricerca rapida", "Omnix — Alt+Space for quick search").encode_utf16().collect();
+        let tip: Vec<u16> = t!("Omnix - Alt+Spazio per la ricerca rapida", "Omnix - Alt+Space for quick search").encode_utf16().collect();
         let n = tip.len().min(nid.szTip.len() - 1);
         nid.szTip[..n].copy_from_slice(&tip[..n]);
         nid
     }
 
     fn tray_add(&self) {
-        let nid = self.tray_data();
+        let mut nid = self.tray_data();
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            // Versione 4: niente tooltip standard, ma NIN_POPUPOPEN per l'anteprima delle sessioni.
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        }
+    }
+
+    /// Rettangolo dell'icona di notifica; se non si trova, quello attorno al cursore.
+    fn tray_icon_rect(&self) -> RECT {
+        let id = NOTIFYICONIDENTIFIER { cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() };
+        unsafe { Shell_NotifyIconGetRect(&id) }.unwrap_or_else(|_| {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            RECT { left: pt.x - 8, top: pt.y - 8, right: pt.x + 8, bottom: pt.y + 8 }
+        })
+    }
+
+    /// Miniature per l'anteprima: i terminali si ridisegnano anche con Omnix nascosta, per
+    /// RDP resta l'ultima immagine catturata.
+    fn peek_items(&mut self) -> (Vec<crate::traypeek::Item>, usize) {
+        let n = self.sessions.len();
+        let mut items = Vec::new();
+        for i in 0..n.min(crate::traypeek::MAX) {
+            if let Some(t) = self.sessions[i].snapshot() {
+                self.thumbs.insert(self.sessions[i].id(), t);
+            }
+            let s = &self.sessions[i];
+            let stored = self.store.get(s.conn().id);
+            items.push(crate::traypeek::Item {
+                title: s.title(),
+                thumb: self.thumbs.get(&s.id()).cloned(),
+                color: stored.and_then(|cn| self.conn_color(cn)).unwrap_or(proto_color(s.conn().protocol)),
+                glyph: stored.map(|cn| self.conn_glyph(cn)).unwrap_or(proto_glyph(s.conn().protocol)),
+                status: status_color(s.status()),
+                attention: self.attention.contains(&s.id()),
+            });
+        }
+        (items, n.saturating_sub(crate::traypeek::MAX))
+    }
+
+    fn peek_open(&mut self) {
+        if crate::traypeek::is_open() {
+            return;
+        }
+        let (items, more) = self.peek_items();
+        self.peek_icon = self.tray_icon_rect();
+        crate::traypeek::show(self.hwnd, self.peek_icon, items, more);
+        self.peek_ticks = 0;
+        self.peek_away = 0;
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_PEEK, 200, None);
+        }
+    }
+
+    /// Ogni 200 ms: chiude l'anteprima quando il mouse lascia icona e anteprima, e una volta
+    /// al secondo aggiorna le miniature.
+    fn peek_tick(&mut self) {
+        let Some(pr) = crate::traypeek::rect() else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+            }
+            return;
+        };
+        let ir = self.peek_icon;
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        // Rettangolo che copre icona e anteprima (e lo spazio tra le due).
+        let (l, t, r, b) = (ir.left.min(pr.left) - 4, ir.top.min(pr.top) - 4, ir.right.max(pr.right) + 4, ir.bottom.max(pr.bottom) + 4);
+        let inside = pt.x >= l && pt.x < r && pt.y >= t && pt.y < b;
+        self.peek_away = if inside { 0 } else { self.peek_away + 1 };
+        if self.peek_away >= 2 {
+            crate::traypeek::close();
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_PEEK);
+            }
+            return;
+        }
+        self.peek_ticks += 1;
+        if self.peek_ticks % 5 == 0 {
+            let (items, more) = self.peek_items();
+            crate::traypeek::update(self.peek_icon, items, more);
         }
     }
 
@@ -1074,6 +1212,7 @@ impl App {
 
     /// Riporta in primo piano la finestra (dalla tray o da minimizzata).
     fn restore(&self) {
+        crate::traypeek::close();
         unsafe {
             if !IsWindowVisible(self.hwnd).as_bool() {
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
@@ -1086,6 +1225,7 @@ impl App {
     }
 
     fn tray_menu(&self) {
+        crate::traypeek::close();
         let items = vec![
             crate::menu::Item::new(M_TRAY_OPEN, t!("Apri Omnix", "Open Omnix"), true, false).with_glyph(glyph::HOME),
             crate::menu::Item::new(M_SPOTLIGHT, if self.hotkey_ok { t!("Ricerca rapida\tAlt+Spazio", "Quick search\tAlt+Space") } else { t!("Ricerca rapida", "Quick search") }, true, false).with_glyph(glyph::SEARCH),
@@ -1224,7 +1364,7 @@ impl App {
         let sbx = self.search_box();
         let edit_h = 20.0;
         unsafe {
-            let show = self.sb() > 0.0 && !self.peek_animating() && (!self.autohide_on() || self.nav_peek);
+            let show = self.sb() > 0.0 && !self.peek_animating() && !self.dock_anim && (!self.autohide_on() || self.nav_peek);
             let _ = ShowWindow(self.search, if show { SW_SHOWNA } else { SW_HIDE });
             let _ = MoveWindow(
                 self.search,
@@ -1584,8 +1724,15 @@ impl App {
 
         // Intestazione: logo + nome + pulsante "+"
         p.logo(R::new(14.0, 13.0, 28.0, 28.0));
-        p.text("Omnix", R::new(52.0, 9.0, sb - 140.0, 20.0), Font::H2, c.text, Align::Left);
-        p.text("Remote Connections", R::new(52.0, 27.0, sb - 140.0, 16.0), Font::Small, c.text_dim, Align::Left);
+        p.text("Omnix", R::new(52.0, 9.0, sb - 164.0, 20.0), Font::H2, c.text, Align::Left);
+        p.text("Remote Connections", R::new(52.0, 27.0, sb - 164.0, 16.0), Font::Small, c.text_dim, Align::Left);
+        // Impostazioni (ingranaggio).
+        let gear = R::new(sb - 108.0, 13.0, 30.0, 28.0);
+        if self.is_hover(&Act::SettingsMenu) {
+            p.round(gear, 6.0, c.hover);
+        }
+        p.icon(glyph::SETTINGS, gear, Font::IconSmall, c.text_dim);
+        self.hit(gear, Act::SettingsMenu);
         // Puntina: fissato (puntina) / nascosto automaticamente (puntina staccata).
         let pin = R::new(sb - 76.0, 13.0, 30.0, 28.0);
         if self.is_hover(&Act::Cmd(M_NAV_AUTOHIDE)) {
@@ -1717,21 +1864,6 @@ impl App {
             p.round(R::new(sb - 6.0, ty, 3.0, th), 1.5, c.text_faint);
         }
 
-        // Piede: nuova connessione + impostazioni
-        let fy = h - FOOTER_H;
-        p.hline(0.0, sb, fy, c.border);
-        let nb = R::new(12.0, fy + 10.0, sb - 24.0 - 40.0, 32.0);
-        p.round(nb, 7.0, if self.is_hover(&Act::Cmd(M_NEW_MENU)) { c.hover } else { c.sidebar });
-        p.round_stroke(nb, 7.0, c.border, 1.0);
-        p.icon(glyph::ADD, R::new(nb.x + 8.0, nb.y, 22.0, nb.h), Font::IconSmall, c.text);
-        p.text(t!("Nuova connessione", "New connection"), R::new(nb.x + 32.0, nb.y, nb.w - 36.0, nb.h), Font::Body, c.text, Align::Left);
-        self.hit(nb, Act::Cmd(M_NEW_MENU));
-        let gb = R::new(sb - 46.0, fy + 10.0, 34.0, 32.0);
-        if self.is_hover(&Act::SettingsMenu) {
-            p.round(gb, 7.0, c.hover);
-        }
-        p.icon(glyph::SETTINGS, gb, Font::Icon, c.text_dim);
-        self.hit(gb, Act::SettingsMenu);
     }
 
     fn nav_button_rect(&self) -> R {
@@ -2079,7 +2211,7 @@ impl App {
             }
             None => {
                 let user = if conn.username.is_empty() {
-                    "—".to_string()
+                    "-".to_string()
                 } else if conn.domain.is_empty() {
                     conn.username.clone()
                 } else {
@@ -2103,7 +2235,7 @@ impl App {
                 if conn.redirect_drives {
                     opts.push(t!("dischi locali", "local drives"));
                 }
-                rows.push((glyph::MONITOR, t!("Opzioni", "Options").into(), if opts.is_empty() { "—".into() } else { opts.join(", ") }));
+                rows.push((glyph::MONITOR, t!("Opzioni", "Options").into(), if opts.is_empty() { "-".into() } else { opts.join(", ") }));
             }
             Protocol::Ssh => {
                 rows.push((glyph::KEY, t!("Chiave privata", "Private key").into(), if conn.identity_file.is_empty() { t!("Predefinita / ssh-agent", "Default / ssh-agent").into() } else { conn.identity_file.clone() }));
@@ -2118,7 +2250,7 @@ impl App {
                 let mut r = vec![
                     (glyph::MONITOR, "VM".into(), format!("{}  ({})", vm.vm_name, vm.vcenter)),
                     (glyph::PLAY, t!("Stato", "State").into(), if vm.powered_on() { t!("Accesa", "Powered on").into() } else if vm.power_state == "suspended" { t!("Sospesa", "Suspended").into() } else { t!("Spenta", "Powered off").into() }),
-                    (glyph::TERMINAL, t!("Sistema", "System").into(), if vm.guest_os.is_empty() { "—".into() } else { vm.guest_os.clone() }),
+                    (glyph::TERMINAL, t!("Sistema", "System").into(), if vm.guest_os.is_empty() { "-".into() } else { vm.guest_os.clone() }),
                     (glyph::GLOBE, t!("Rete", "Network").into(), [vm.dns_name.as_str(), vm.ip.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ")),
                     (glyph::FOLDER, "Datacenter".into(), if vm.folder.is_empty() { vm.datacenter.clone() } else { format!("{}  ›  {}", vm.datacenter, vm.folder.replace('/', " › ")) }),
                 ];
@@ -2335,7 +2467,7 @@ impl App {
                         let (label, dot) = match self.conn_status(cn.id) {
                             Some(st) => (status_label(st).to_string(), status_color(st)),
                             None if off => (t!("VM spenta", "VM powered off").to_string(), c.text_faint),
-                            None => ("—".to_string(), c.border),
+                            None => ("-".to_string(), c.border),
                         };
                         p.circle(cr.x + 4.0, ry + TABLE_ROW_H / 2.0, 4.0, dot);
                         p.text(&label, R::new(cr.x + 16.0, ry, cr.w - 16.0, TABLE_ROW_H), Font::Body, c.text_dim, Align::Left);
@@ -3072,13 +3204,7 @@ impl App {
                 it.glyph = Some(glyph::UNSTAR);
             }
         }
-        let copy = Self::menu_items(&[
-            (M_COPY_USER, t!("Nome utente", "Username"), true, false),
-            (M_COPY_PASS, "Password", true, false),
-            (M_COPY_IP, t!("Indirizzo IP", "IP address"), true, false),
-            (M_COPY_HOST, "Host", true, false),
-        ]);
-        items.push(crate::menu::Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), is_conn, copy).with_glyph(glyph::COPY));
+        items.push(crate::menu::Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), is_conn, Self::copy_items(M_COPY_USER)).with_glyph(glyph::COPY));
         items.extend(Self::menu_items(&[
             (0, "", true, false),
             (M_COLOR, t!("Colore…", "Color…"), self.sel.is_some(), false),
@@ -3088,6 +3214,16 @@ impl App {
             (M_NEW_SSH, t!("Nuova connessione SSH…", "New SSH connection…"), true, false),
         ]));
         self.popup_items(items);
+    }
+
+    /// Voci del sottomenu "Copia negli appunti" (id da `first`: utente, password, IP, host).
+    fn copy_items(first: u16) -> Vec<crate::menu::Item> {
+        Self::menu_items(&[
+            (first, t!("Nome utente", "Username"), true, false),
+            (first + 1, "Password", true, false),
+            (first + 2, t!("Indirizzo IP", "IP address"), true, false),
+            (first + 3, "Host", true, false),
+        ])
     }
 
     fn tab_menu(&self) {
@@ -3115,6 +3251,7 @@ impl App {
             (M_DETACH, t!("Apri in una finestra separata", "Open in a separate window"), true, false),
             (0, "", true, false),
         ]);
+        items.push(Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), self.active > 0, Self::copy_items(M_TAB_COPY)).with_glyph(glyph::COPY));
         items.push(Item::submenu(t!("Colore scheda", "Tab color"), self.active > 0, colors).with_glyph(glyph::PALETTE));
         items.extend(Self::menu_items(&[(0, "", true, false), (M_CLOSE_TAB, t!("Chiudi scheda\tCtrl+F4", "Close tab\tCtrl+F4"), true, false)]));
         self.popup_items(items);
@@ -3153,7 +3290,7 @@ impl App {
         let Some(c) = self.store.get(id).cloned() else { return };
         let creds = setdlg::cred_choices(&self.store, t!("Utente e password propri", "Own username and password"));
         let hint = self.auto_hint(&c);
-        if let Some((c, pw)) = dialogs::edit_connection(self.hwnd, &tf!("Modifica — {}", "Edit — {}", c.display_name()), &c, &self.groups(), &creds, &hint, &self.store.terminal, &self.op_index) {
+        if let Some((c, pw)) = dialogs::edit_connection(self.hwnd, &tf!("Modifica - {}", "Edit - {}", c.display_name()), &c, &self.groups(), &creds, &hint, &self.store.terminal, &self.op_index) {
             match pw {
                 PasswordChange::Set(p) => c.set_password(Some(&p)),
                 PasswordChange::Clear => c.set_password(None),
@@ -3396,6 +3533,12 @@ impl App {
     /// profilo). Con un profilo 1Password i dati vengono letti in background.
     fn copy_field(&mut self, id: u64, what: u16) {
         let Some(c) = self.store.get(id).cloned() else { return };
+        self.copy_conn_field(c, what);
+    }
+
+    /// Copia un campo della connessione `c` (anche di una sessione aperta senza connessione
+    /// salvata, come "utente@host" dalla ricerca).
+    fn copy_conn_field(&mut self, c: Connection, what: u16) {
         let name = c.display_name();
         match what {
             M_COPY_HOST => self.copy_text(&c.host, &tf!("Host di {name} copiato negli appunti.", "Host of {name} copied to clipboard."), false),
@@ -3943,7 +4086,7 @@ impl App {
                     (r.left + 60, r.top + 60)
                 }
             };
-            let title = crate::util::w(&format!("{} — Omnix", s.title()));
+            let title = crate::util::w(&format!("{} - Omnix", s.title()));
             let frame = CreateWindowExW(
                 ex,
                 FRAME_CLASS,
@@ -4015,7 +4158,7 @@ impl App {
     fn update_frame_title(&self, frame: HWND) {
         if let Some(i) = self.external_index(frame) {
             let s = &self.external[i].session;
-            let t = crate::util::w(&format!("{} — {} — Omnix", s.title(), status_label(s.status())));
+            let t = crate::util::w(&format!("{} - {} - Omnix", s.title(), status_label(s.status())));
             unsafe {
                 let _ = SetWindowTextW(frame, t.pcwstr());
             }
@@ -4205,6 +4348,14 @@ impl App {
                     self.copy_field(cid, id);
                 }
             }
+            n if (M_TAB_COPY..M_TAB_COPY + 4).contains(&n) => {
+                if self.active > 0 {
+                    // La connessione salvata (aggiornata), altrimenti quella della sessione.
+                    let sc = self.sessions[self.active - 1].conn().clone();
+                    let c = self.store.get(sc.id).cloned().unwrap_or(sc);
+                    self.copy_conn_field(c, M_COPY_USER + (n - M_TAB_COPY));
+                }
+            }
             M_DELETE => self.delete_selected(),
             M_EXTERNAL => self.connect_external(),
             M_RECONNECT => {
@@ -4391,7 +4542,7 @@ fn shell_open(file: &str, params: &str) {
 // ---------------------------------------------------------------- subclass ricerca
 
 fn or_dash(s: String) -> String {
-    if s.is_empty() { "—".into() } else { s }
+    if s.is_empty() { "-".into() } else { s }
 }
 
 fn now_secs() -> u64 {
@@ -4401,7 +4552,7 @@ fn now_secs() -> u64 {
 /// "oggi", "ieri", "5 giorni fa" o la data (gg/mm/aaaa).
 fn days_ago(ts: u64, today: u64) -> String {
     if ts == 0 {
-        return "—".into();
+        return "-".into();
     }
     let d = ts / 86_400;
     match today.saturating_sub(d) {
@@ -4545,12 +4696,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_TRAY => {
-                match lp.0 as u32 {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => app.restore(),
+                // Versione 4: evento nella parola bassa di lParam.
+                match lp.0 as u32 & 0xFFFF {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_KEYSELECT_ => app.restore(),
                     NIN_BALLOONUSERCLICK_ => app.open_notice(),
-                    WM_RBUTTONUP | WM_CONTEXTMENU => app.tray_menu(),
+                    WM_CONTEXTMENU => app.tray_menu(),
+                    NIN_POPUPOPEN => app.peek_open(),
                     _ => {}
                 }
+                LRESULT(0)
+            }
+            crate::traypeek::WM_PEEK_PICK => {
+                app.restore();
+                if wp.0 < app.sessions.len() {
+                    app.select_tab(wp.0 + 1);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_PEEK => {
+                app.peek_tick();
                 LRESULT(0)
             }
             crate::spotlight::WM_SPOTLIGHT_PICK => {
@@ -4791,6 +4955,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_DESTROY => {
+                crate::traypeek::close();
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(p));
                 PostQuitMessage(0);

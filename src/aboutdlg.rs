@@ -17,7 +17,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Data di compilazione (AAAA-MM-GG), impostata da build.rs.
 pub const BUILD_DATE: &str = env!("OMNIX_BUILD_DATE");
 
-/// Righe "etichetta — valore" con icona, nello stile delle schede della Dashboard.
+/// Righe "etichetta - valore" con icona, nello stile delle schede della Dashboard.
 fn rows(p: &Painter, r: R, items: &[(char, &str, String)]) {
     let c = pal();
     p.round(r, 10.0, c.card);

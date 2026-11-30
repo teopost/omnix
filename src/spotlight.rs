@@ -305,7 +305,7 @@ pub fn toggle(main: HWND, entries: Vec<Entry>) {
         let x = wa.left + ((wa.right - wa.left) - px(W)) / 2;
         let y = wa.top + (wa.bottom - wa.top) / 5;
         let ptr = Box::into_raw(st);
-        let title = w(t!("Omnix — Ricerca rapida", "Omnix — Quick search"));
+        let title = w(t!("Omnix - Ricerca rapida", "Omnix - Quick search"));
         let Ok(hwnd) = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             CLASS,
