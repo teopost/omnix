@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::session::{notify_main, SessionEvent};
-use crate::store::{Connection, Launcher};
+use crate::store::{Connection, Launcher, Persist};
 use crate::util::*;
 
 const WM_TERM_DIRTY: u32 = WM_APP + 10;
@@ -39,6 +39,8 @@ const WM_TERM_EXIT: u32 = WM_APP + 11;
 const WM_TERM_TITLE: u32 = WM_APP + 12;
 /// Campanella (BEL) dal server.
 const WM_TERM_BELL: u32 = WM_APP + 13;
+/// Fine dell'output della pty (dopo la chiusura della ConPTY): wParam = generazione.
+const WM_TERM_DRAINED: u32 = WM_APP + 14;
 /// Fine dei comandi: controllo periodico mentre un comando è in corso.
 const TIMER_CMD: usize = 9;
 /// Durata minima di un comando perché la sua fine venga notificata.
@@ -51,6 +53,34 @@ const TIMER_HOSTKEY: usize = 7;
 const TIMER_POSTCMD: usize = 8;
 /// Silenzio dell'output dopo cui si considera la shell pronta per il comando successivo.
 const POSTCMD_QUIET_MS: u128 = 700;
+/// Sessione tmux caduta: nuovo tentativo di connessione.
+const TIMER_RETRY: usize = 10;
+/// Ridimensionamento della ConPTY rimandato (vedi `on_size`).
+const TIMER_RESIZE: usize = 11;
+const RESIZE_DELAY_MS: u32 = 150;
+/// Durante l'aggancio di tmux la ConPTY non si ridimensiona: ssh.exe per Windows, a un
+/// ridimensionamento, può ripetere l'output appena ricevuto (Win32-OpenSSH #2275). La richiesta
+/// di tmux "che terminale sei?" riceve così due risposte e la seconda finisce nella shell
+/// ("1;0c"). Il blocco dura fino a poco dopo l'aggancio, al massimo `RESIZE_HOLD_MAX_SECS`.
+const RESIZE_HOLD_AFTER_MS: u128 = 2000;
+const RESIZE_HOLD_MAX_SECS: u64 = 15;
+/// Primo tentativo dopo la caduta e intervallo dei successivi (come RDP: 15 s per 15 minuti).
+const RETRY_FIRST_SECS: u32 = 3;
+const RETRY_EVERY_SECS: u32 = 15;
+const RETRY_FOR_SECS: u64 = 15 * 60;
+
+/// Stato della sessione tmux nella connessione in corso.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TmuxPhase {
+    /// Nessun segno ancora dal server (autenticazione, connessione in corso).
+    Waiting,
+    /// Sessione nuova creata.
+    New,
+    /// Agganciata a una sessione esistente.
+    Resumed,
+    /// tmux non c'è: shell normale.
+    Missing,
+}
 
 #[derive(Clone, Copy)]
 struct SendHandle(isize);
@@ -120,14 +150,16 @@ struct Pty {
     generation: u32,
 }
 
+/// ssh.exe da usare. Prima quello di Win32-OpenSSH installato a parte (MSI o winget, in
+/// Programmi\OpenSSH): è più recente di quello di Windows e ha correzioni importanti per il
+/// terminale (es. risposte doppie con tmux, Win32-OpenSSH #2275). Poi quello di sistema.
 pub fn find_ssh() -> String {
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
     let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    let p = format!("{sys}\\System32\\OpenSSH\\ssh.exe");
-    if std::path::Path::new(&p).exists() {
-        p
-    } else {
-        "ssh.exe".into()
-    }
+    [format!("{pf}\\OpenSSH\\ssh.exe"), format!("{sys}\\System32\\OpenSSH\\ssh.exe")]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or_else(|| "ssh.exe".into())
 }
 
 fn quote_arg(a: &str) -> String {
@@ -175,6 +207,106 @@ pub fn ssh_command_line(c: &Connection) -> String {
 /// Riga di comando SSH passando dal gateway (`-F` configurazione generata, `-J` alias).
 pub fn ssh_command_line_via(c: &Connection, conf: &str, alias: &str) -> String {
     format!("{} -F {} -J {} {} {}", quote_arg(&find_ssh()), quote_arg(conf), alias, ssh_options(c), quote_arg(&ssh_target(c)))
+}
+
+/// Cosa chiedere al programma della sessione persistente sul server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PersistCmd {
+    /// Riaggancia la sessione (o la crea); senza il programma apre la shell di login.
+    Attach,
+    /// Termina la sessione.
+    Kill,
+}
+
+/// Nome della sessione persistente di una connessione: `omnix-<id>`, `omnix-<id>-2` per la
+/// seconda scheda aperta sulla stessa connessione, ecc. Solo caratteri sicuri per la shell.
+pub fn persist_session_name(c: &Connection, index: usize) -> String {
+    let base = if c.id != 0 {
+        c.id.to_string()
+    } else {
+        c.host.trim().chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' { ch } else { '_' }).collect()
+    };
+    if index <= 1 {
+        format!("omnix-{base}")
+    } else {
+        format!("omnix-{base}-{index}")
+    }
+}
+
+/// Righe stampate dal comando remoto prima di avviare tmux o herdr: Omnix le riconosce
+/// nell'output (sessione nuova, ripresa, programma assente). Niente apici: finiscono dentro
+/// `sh -c '...'`.
+pub fn persist_markers(tool: Persist, name: &str) -> [String; 3] {
+    let t = tool.tool();
+    [
+        tf!("[omnix] {t} {}: nuova sessione", "[omnix] {t} {}: new session", name),
+        tf!("[omnix] {t} {}: sessione ripresa", "[omnix] {t} {}: session resumed", name),
+        tf!(
+            "[omnix] {t} non trovato sul server: questa sessione non sopravvive alla disconnessione.",
+            "[omnix] {t} not found on the server: this session will not survive a disconnection."
+        ),
+    ]
+}
+
+/// Comando remoto (una sola stringa, eseguita dalla shell dell'utente sul server).
+/// `sh -c` perché funzioni anche con fish o csh; il PATH aggiunge le cartelle dove tmux, screen
+/// e herdr stanno spesso e che una shell non di login non ha (herdr si installa in ~/.local/bin). La
+/// pausa dopo la riga stampata serve alla ConPTY: se il programma passa subito allo schermo
+/// alternativo, la riga non arriva mai a Omnix.
+pub fn persist_remote_command(tool: Persist, name: &str, cmd: PersistCmd) -> String {
+    let path = r#"PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/snap/bin"; export PATH"#;
+    let t = tool.tool();
+    let body = match cmd {
+        PersistCmd::Attach => {
+            let [new, resumed, missing] = persist_markers(tool, name);
+            // Sessione già viva? tmux: has-session (nome esatto); herdr: stato "running" nella
+            // tabella di `herdr session list` (le sessioni ferme restano in elenco); screen:
+            // l'identificativo "pid.nome" esatto in `screen -ls` (screen -r accetta anche nomi
+            // solo simili: omnix-5 prenderebbe omnix-5-2).
+            let (pre, alive, attach) = match tool {
+                Persist::Herdr => (
+                    String::new(),
+                    format!(r#"herdr session list 2>/dev/null | grep -Eq "^{name}[[:space:]]+running([[:space:]]|$)""#),
+                    format!("exec herdr --session {name}"),
+                ),
+                Persist::Screen => (
+                    format!("{}; ", screen_find(name)),
+                    r#"[ -n "$s" ]"#.to_string(),
+                    format!(r#"if [ -n "$s" ]; then exec screen -D -r "$s"; fi; exec screen -S {name}"#),
+                ),
+                _ => (String::new(), format!("tmux has-session -t ={name} 2>/dev/null"), format!("exec tmux new-session -A -s {name}")),
+            };
+            format!(
+                r#"{path}; if command -v {t} >/dev/null 2>&1; then {pre}if {alive}; then echo "{resumed}"; else echo "{new}"; fi; sleep 0.3 2>/dev/null || sleep 1; {attach}; fi; echo "{missing}"; exec "${{SHELL:-/bin/sh}}" -l"#
+            )
+        }
+        PersistCmd::Kill => match tool {
+            Persist::Herdr => format!("{path}; herdr session stop {name}"),
+            Persist::Screen => format!(r#"{path}; {}; [ -n "$s" ] && screen -S "$s" -X quit"#, screen_find(name)),
+            _ => format!("{path}; tmux kill-session -t ={name}"),
+        },
+    };
+    format!("sh -c '{body}'")
+}
+
+/// Comando sh che mette in `$s` l'identificativo "pid.nome" della sessione screen con quel nome
+/// esatto (vuoto se non c'è).
+fn screen_find(name: &str) -> String {
+    let re = name.replace('.', "\\.");
+    format!(r#"s=$(screen -ls 2>/dev/null | grep -Eo "[0-9]+\.{re}([[:space:]]|$)" | head -n 1 | tr -d "[:space:]")"#)
+}
+
+/// Riga di comando ssh.exe con la sessione persistente (`-t` per avere il terminale anche con
+/// un comando remoto).
+pub fn ssh_command_line_persist(c: &Connection, via: Option<(&str, &str)>, tool: Persist, name: &str, cmd: PersistCmd) -> String {
+    let gw = via.map(|(conf, alias)| format!("-F {} -J {alias} ", quote_arg(conf))).unwrap_or_default();
+    format!(
+        "{} {gw}{} -t {} {}",
+        quote_arg(&find_ssh()),
+        ssh_options(c),
+        quote_arg(&ssh_target(c)),
+        quote_arg(&persist_remote_command(tool, name, cmd))
+    )
 }
 
 /// "utente@host" (o solo "host").
@@ -393,6 +525,26 @@ pub struct TermSession {
     /// Notifica in attesa di essere letta dalla finestra principale.
     notice: Option<String>,
     last_bell: Option<std::time::Instant>,
+    /// Nome della sessione persistente (connessioni con "Sessione persistente") e programma
+    /// che la tiene viva sul server.
+    tmux: Option<String>,
+    tool: Persist,
+    tmux_phase: TmuxPhase,
+    /// Connessione in corso solo per terminare la sessione tmux (poi la scheda si chiude).
+    tmux_kill: bool,
+    /// Fine dei tentativi automatici dopo una caduta.
+    retry_until: Option<std::time::Instant>,
+    retry_pending: bool,
+    /// Messaggi di fine sessione: si scrivono quando la ConPTY ha finito di mandare output,
+    /// altrimenti il suo ultimo ridisegno li cancella.
+    exit_msg: String,
+    /// Generazione la cui pty ha già finito di mandare output.
+    drained_gen: u32,
+    /// Dimensione attuale della ConPTY (può restare indietro rispetto alla griglia).
+    pty_size: (usize, usize),
+    /// Avvio dell'ultima connessione e momento dell'aggancio a tmux.
+    started_at: Option<std::time::Instant>,
+    attached_at: Option<std::time::Instant>,
 }
 
 const CLASS: PCWSTR = windows::core::w!("OmnixTerminal");
@@ -478,6 +630,17 @@ impl TermSession {
             gw: None,
             running: false,
             exit_code: None,
+            tmux: None,
+            tool: Persist::None,
+            tmux_phase: TmuxPhase::Waiting,
+            tmux_kill: false,
+            retry_until: None,
+            retry_pending: false,
+            exit_msg: String::new(),
+            drained_gen: 0,
+            pty_size: (0, 0),
+            started_at: None,
+            attached_at: None,
             font: HFONT::default(),
             font_bold: HFONT::default(),
             font_dpi: 0,
@@ -629,8 +792,120 @@ impl TermSession {
         self.gw = gw;
     }
 
+    /// Sessione persistente: programma e nome della sessione da usare (None = shell normale).
+    pub fn set_persist(&mut self, p: Option<(Persist, String)>) {
+        match p.filter(|(t, _)| !t.is_none() && self.conn.launcher == Launcher::Ssh) {
+            Some((t, name)) => {
+                self.tool = t;
+                self.tmux = Some(name);
+            }
+            None => {
+                self.tool = Persist::None;
+                self.tmux = None;
+            }
+        }
+    }
+
+    /// Nome della sessione persistente, se la connessione ne usa una.
+    pub fn persist_name(&self) -> Option<&str> {
+        self.tmux.as_deref()
+    }
+
+    /// Testo per la barra di stato: persistenza attiva, programma e sessione (None se la
+    /// connessione non è OpenSSH, dove la persistenza non si applica).
+    pub fn persist_status(&self) -> Option<String> {
+        if self.conn.launcher != Launcher::Ssh {
+            return None;
+        }
+        let Some(name) = &self.tmux else { return Some(t!("Persistenza: no", "Persistence: off").to_string()) };
+        let tool = self.tool.tool();
+        Some(match self.tmux_phase {
+            TmuxPhase::Missing => tf!("Persistenza: {tool} non presente sul server", "Persistence: {tool} not found on the server"),
+            TmuxPhase::New => tf!("Persistenza: {tool} «{name}» (nuova)", "Persistence: {tool} \"{name}\" (new)"),
+            TmuxPhase::Resumed => tf!("Persistenza: {tool} «{name}» (ripresa)", "Persistence: {tool} \"{name}\" (resumed)"),
+            TmuxPhase::Waiting => tf!("Persistenza: {tool} «{name}»", "Persistence: {tool} \"{name}\""),
+        })
+    }
+
+    /// Programma della sessione persistente ("tmux" o "herdr").
+    pub fn persist_tool(&self) -> Persist {
+        self.tool
+    }
+
+    /// Caduta la connessione, in attesa del prossimo tentativo automatico.
+    pub fn is_retrying(&self) -> bool {
+        self.retry_pending && !self.running
+    }
+
+    /// Termina la sessione tmux sul server (stessa autenticazione e gateway della scheda),
+    /// poi la scheda si chiude. Se non riesce resta aperta con l'errore.
+    pub fn kill_persist(&mut self) {
+        if self.tmux.is_none() {
+            return;
+        }
+        self.tmux_kill = true;
+        self.retry_until = None;
+        self.start();
+    }
+
+    /// Dentro tmux lo schermo è sempre quello alternativo: i programmi a schermo intero
+    /// (vim, htop) non si distinguono dalla shell.
+    fn full_screen_app(&self) -> bool {
+        self.mode().contains(TermMode::ALT_SCREEN) && !matches!(self.tmux_phase, TmuxPhase::New | TmuxPhase::Resumed)
+    }
+
+    /// Cerca nell'output iniziale le righe stampate prima di tmux.
+    fn check_tmux_phase(&mut self) {
+        if self.tmux_phase != TmuxPhase::Waiting || self.tmux_kill {
+            return;
+        }
+        let Some(name) = &self.tmux else { return };
+        let [new, resumed, missing] = persist_markers(self.tool, name);
+        let text = String::from_utf8_lossy(&self.early_output.lock().unwrap()).into_owned();
+        let phase = if text.contains(&resumed) {
+            TmuxPhase::Resumed
+        } else if text.contains(&new) {
+            TmuxPhase::New
+        } else if text.contains(&missing) {
+            TmuxPhase::Missing
+        } else if self.mode().contains(TermMode::ALT_SCREEN) {
+            // Riga persa ma tmux è partito: agganciata (senza rieseguire i comandi).
+            TmuxPhase::Resumed
+        } else {
+            return;
+        };
+        self.tmux_phase = phase;
+        self.attached_at = Some(std::time::Instant::now());
+        if phase == TmuxPhase::Resumed {
+            // La sessione ripresa ha già eseguito i comandi dopo la connessione.
+            self.post_queue.clear();
+        } else if !self.post_queue.is_empty() {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_POSTCMD, 200, None);
+            }
+        }
+        notify_main(self.hwnd, self.id, SessionEvent::StateChanged);
+    }
+
+    fn retry_tick(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
+        }
+        if self.retry_pending && !self.running && self.pty.is_none() {
+            self.start();
+        }
+    }
+
     pub fn start(&mut self) {
         self.stop_pty();
+        self.retry_pending = false;
+        self.tmux_phase = TmuxPhase::Waiting;
+        self.exit_msg.clear();
+        self.started_at = Some(std::time::Instant::now());
+        self.attached_at = None;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
+        }
         self.ensure_font();
         self.compute_grid();
         self.generation += 1;
@@ -645,11 +920,12 @@ impl TermSession {
             Ok(()) => {
                 self.running = true;
                 self.exit_code = None;
-                // Comandi dopo la connessione (anche a ogni "Riconnetti").
-                self.post_queue = post_command_lines(&self.conn.post_commands).into();
+                // Comandi dopo la connessione (anche a ogni "Riconnetti"). Con tmux partono
+                // solo in una sessione nuova (vedi `check_tmux_phase`).
+                self.post_queue = if self.tmux_kill { Default::default() } else { post_command_lines(&self.conn.post_commands).into() };
                 self.last_out = None;
                 self.post_mark = None;
-                if !self.post_queue.is_empty() {
+                if !self.post_queue.is_empty() && self.tmux.is_none() {
                     unsafe {
                         SetTimer(Some(self.hwnd), TIMER_POSTCMD, 200, None);
                     }
@@ -696,6 +972,7 @@ impl TermSession {
             CreatePipe(&mut in_r, &mut in_w, None, 0)?;
             CreatePipe(&mut out_r, &mut out_w, None, 0)?;
             let size = COORD { X: self.cols as i16, Y: self.rows as i16 };
+            self.pty_size = (self.cols, self.rows);
             let hpc = CreatePseudoConsole(size, in_r, out_w, 0);
             let _ = CloseHandle(in_r);
             let _ = CloseHandle(out_w);
@@ -761,9 +1038,16 @@ impl TermSession {
             }
             std::env::set_var("TERM", "xterm-256color");
 
-            let line = match &gw_conf {
-                Some((conf, alias)) => ssh_command_line_via(&self.conn, conf, alias),
-                None => ssh_command_line(&self.conn),
+            let line = match (&self.tmux, &gw_conf) {
+                (Some(name), via) => ssh_command_line_persist(
+                    &self.conn,
+                    via.as_ref().map(|(c, a)| (c.as_str(), a.as_str())),
+                    self.tool,
+                    name,
+                    if self.tmux_kill { PersistCmd::Kill } else { PersistCmd::Attach },
+                ),
+                (None, Some((conf, alias))) => ssh_command_line_via(&self.conn, conf, alias),
+                (None, None) => ssh_command_line(&self.conn),
             };
             let mut cmd = w(&line);
             let mut pi = PROCESS_INFORMATION::default();
@@ -824,6 +1108,7 @@ impl TermSession {
                     }
                 }
                 let _ = CloseHandle(out.h());
+                post(hwnd, WM_TERM_DRAINED, gen as usize);
             });
 
             // Thread che attende la fine del processo.
@@ -861,6 +1146,34 @@ impl TermSession {
         self.running = false;
     }
 
+    /// Testo locale di fine sessione (vedi `exit_msg`).
+    fn exit_note(&mut self, text: &str) {
+        self.exit_msg.push_str(text);
+        if self.drained_gen == self.generation {
+            self.flush_exit_note();
+        }
+    }
+
+    fn flush_exit_note(&mut self) {
+        if self.exit_msg.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.exit_msg);
+        self.feed_local(&text);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn on_drained(&mut self, gen: u32) {
+        if gen == self.generation {
+            self.drained_gen = gen;
+            if !self.running {
+                self.flush_exit_note();
+            }
+        }
+    }
+
     fn on_exit(&mut self, gen: u32) {
         let Some(p) = &self.pty else { return };
         if p.generation != gen {
@@ -872,9 +1185,63 @@ impl TermSession {
         }
         self.stop_pty();
         self.exit_code = Some(code);
-        self.feed_local(&tf!(
-            "\r\n\x1b[0;90m[sessione terminata, codice {code}. Premi Invio per riconnetterti]\x1b[0m\r\n",
-            "\r\n\x1b[0;90m[session ended, exit code {code}. Press Enter to reconnect]\x1b[0m\r\n"
+        // Ultimo output arrivato insieme alla fine del processo.
+        self.check_tmux_phase();
+        // ssh esce con 255 quando cade la connessione (o non si collega); ssh.exe di Windows
+        // anche con -1.
+        let ssh_error = code == 255 || code == u32::MAX;
+        if self.tmux_kill {
+            self.tmux_kill = false;
+            if !ssh_error {
+                // Terminata (o già inesistente): la scheda si chiude.
+                notify_main(self.hwnd, self.id, SessionEvent::Ended);
+                return;
+            }
+            let tool = self.tool.tool();
+            self.exit_note(&tf!(
+                "\r\n\x1b[31m[impossibile terminare la sessione {tool}: connessione non riuscita]\x1b[0m\r\n",
+                "\r\n\x1b[31m[could not end the {tool} session: connection failed]\x1b[0m\r\n"
+            ));
+        } else if self.tmux.is_some() && ssh_error && crate::rdp::auto_reconnect() && self.tmux_phase != TmuxPhase::Missing {
+            let now = std::time::Instant::now();
+            let attached = matches!(self.tmux_phase, TmuxPhase::New | TmuxPhase::Resumed);
+            // Sessione agganciata e poi caduta: nuova finestra di tentativi. Un tentativo
+            // fallito (rete ancora giù) continua quella in corso.
+            if attached {
+                self.retry_until = Some(now + std::time::Duration::from_secs(RETRY_FOR_SECS));
+            }
+            match self.retry_until {
+                Some(until) if now < until => {
+                    let secs = if attached { RETRY_FIRST_SECS } else { RETRY_EVERY_SECS };
+                    self.retry_pending = true;
+                    let tool = self.tool.tool();
+                    self.exit_note(&tf!(
+                        "\r\n\x1b[0;33m[connessione persa: nuovo tentativo tra {secs} s, la sessione {tool} resta attiva sul server. Invio per riprovare subito]\x1b[0m\r\n",
+                        "\r\n\x1b[0;33m[connection lost: retrying in {secs} s, the {tool} session stays alive on the server. Press Enter to retry now]\x1b[0m\r\n"
+                    ));
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_RETRY, secs * 1000, None);
+                        let _ = InvalidateRect(Some(self.hwnd), None, false);
+                    }
+                    notify_main(self.hwnd, self.id, SessionEvent::StateChanged);
+                    return;
+                }
+                Some(_) => {
+                    self.retry_until = None;
+                    self.exit_note(t!(
+                        "\r\n\x1b[0;90m[riconnessione automatica interrotta dopo 15 minuti]\x1b[0m",
+                        "\r\n\x1b[0;90m[automatic reconnection stopped after 15 minutes]\x1b[0m"
+                    ));
+                }
+                None => {}
+            }
+        } else {
+            self.retry_until = None;
+        }
+        self.exit_note(&tf!(
+            "\r\n\x1b[0;90m[sessione terminata, codice {}. Premi Invio per riconnetterti]\x1b[0m\r\n",
+            "\r\n\x1b[0;90m[session ended, exit code {}. Press Enter to reconnect]\x1b[0m\r\n",
+            code as i32
         ));
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -976,9 +1343,11 @@ impl TermSession {
             if let Some(st) = &self.state {
                 st.lock().unwrap().term.resize(TermSize::new(self.cols, self.rows));
             }
-            if let Some(p) = &self.pty {
+            // La ConPTY segue con un attimo di ritardo: una raffica di cambi (layout, pannello
+            // che si chiude, trascinamento del bordo) diventa un solo ridimensionamento.
+            if self.pty.is_some() {
                 unsafe {
-                    let _ = ResizePseudoConsole(p.hpc, COORD { X: self.cols as i16, Y: self.rows as i16 });
+                    SetTimer(Some(self.hwnd), TIMER_RESIZE, RESIZE_DELAY_MS, None);
                 }
             }
         }
@@ -986,6 +1355,33 @@ impl TermSession {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
+    }
+
+    /// Applica alla ConPTY la dimensione della griglia, se non si sta agganciando tmux.
+    fn resize_tick(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_RESIZE);
+        }
+        let Some(p) = &self.pty else { return };
+        if (self.cols, self.rows) == self.pty_size {
+            return;
+        }
+        let holding = self.tmux.is_some()
+            && match (self.attached_at, self.started_at) {
+                (Some(a), _) => a.elapsed().as_millis() < RESIZE_HOLD_AFTER_MS,
+                (None, Some(s)) => self.tmux_phase == TmuxPhase::Waiting && s.elapsed().as_secs() < RESIZE_HOLD_MAX_SECS,
+                (None, None) => false,
+            };
+        if holding {
+            unsafe {
+                SetTimer(Some(self.hwnd), TIMER_RESIZE, 250, None);
+            }
+            return;
+        }
+        unsafe {
+            let _ = ResizePseudoConsole(p.hpc, COORD { X: self.cols as i16, Y: self.rows as i16 });
+        }
+        self.pty_size = (self.cols, self.rows);
     }
 
     fn write(&self, data: &[u8]) {
@@ -1001,7 +1397,7 @@ impl TermSession {
     /// `typed`: il comando inviato da Omnix (comandi dopo la connessione); se manca, è quello
     /// digitato, letto dalla riga del cursore.
     fn command_started(&mut self, typed: Option<&str>) {
-        if self.mode().contains(TermMode::ALT_SCREEN) {
+        if self.full_screen_app() {
             return;
         }
         let line = self.cursor_line();
@@ -1031,7 +1427,7 @@ impl TermSession {
             return;
         }
         let Some(last) = self.last_out else { return };
-        if last < start || last.elapsed().as_millis() < CMD_QUIET_MS || self.mode().contains(TermMode::ALT_SCREEN) {
+        if last < start || last.elapsed().as_millis() < CMD_QUIET_MS || self.full_screen_app() {
             return;
         }
         if !looks_like_prompt(&self.cursor_line()) {
@@ -1742,6 +2138,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.dirty.store(false, Ordering::Release);
                 s.last_out = Some(std::time::Instant::now());
                 s.out_events += 1;
+                s.check_tmux_phase();
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
@@ -1749,10 +2146,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 s.on_exit(wp.0 as u32);
                 LRESULT(0)
             }
+            WM_TERM_DRAINED => {
+                s.on_drained(wp.0 as u32);
+                LRESULT(0)
+            }
             WM_TERM_TITLE => LRESULT(0),
             WM_DROPFILES => {
                 let files = crate::transfer::dropped_files(wp);
                 s.on_drop(files);
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_RESIZE => {
+                s.resize_tick();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_RETRY => {
+                s.retry_tick();
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_CMD => {
@@ -2029,4 +2438,42 @@ Host key verification failed.\r\n";
         let p = SAMPLE.replace("Host key for 192.168.1.10 has", "Host key for [10.0.0.5]:2222 has");
         assert_eq!(parse_host_key_changed(&p).unwrap().host, "[10.0.0.5]:2222");
     }
+
+    #[test]
+    fn persist_command() {
+        let mut c = Connection::new(crate::store::Protocol::Ssh);
+        c.id = 42;
+        c.host = "10.0.0.5".into();
+        c.username = "admin".into();
+        assert_eq!(persist_session_name(&c, 1), "omnix-42");
+        assert_eq!(persist_session_name(&c, 2), "omnix-42-2");
+        c.id = 0;
+        assert_eq!(persist_session_name(&c, 1), "omnix-10.0.0.5");
+        c.id = 42;
+        for tool in [Persist::Tmux, Persist::Screen, Persist::Herdr] {
+            let r = persist_remote_command(tool, "omnix-42", PersistCmd::Attach);
+            assert!(r.starts_with("sh -c '") && r.ends_with('\''));
+            // Dentro sh -c '...' non ci devono essere altri apici.
+            assert_eq!(r.matches('\'').count(), 2);
+            for m in persist_markers(tool, "omnix-42") {
+                assert!(!m.contains(['\'', '"', '$', '`', '\\']));
+            }
+        }
+        let r = persist_remote_command(Persist::Tmux, "omnix-42", PersistCmd::Attach);
+        assert!(r.contains("has-session -t =omnix-42") && r.contains("exec tmux new-session -A -s omnix-42"));
+        assert!(persist_remote_command(Persist::Tmux, "omnix-42", PersistCmd::Kill).contains("tmux kill-session -t =omnix-42"));
+        let r = persist_remote_command(Persist::Herdr, "omnix-42", PersistCmd::Attach);
+        assert!(r.contains("command -v herdr") && r.contains("exec herdr --session omnix-42") && r.contains("$HOME/.local/bin"));
+        assert!(persist_remote_command(Persist::Herdr, "omnix-42", PersistCmd::Kill).ends_with("herdr session stop omnix-42'"));
+        let r = persist_remote_command(Persist::Screen, "omnix-42", PersistCmd::Attach);
+        assert!(r.contains(r#"exec screen -D -r "$s""#) && r.contains("exec screen -S omnix-42"));
+        assert!(persist_remote_command(Persist::Screen, "omnix-42", PersistCmd::Kill).contains(r#"screen -S "$s" -X quit"#));
+        let line = ssh_command_line_persist(&c, None, Persist::Tmux, "omnix-42", PersistCmd::Attach);
+        assert!(line.contains(" -t admin@10.0.0.5 \"sh -c '"));
+        let via = ssh_command_line_persist(&c, Some(("C:\\x\\gw.conf", "omnix-gw-1")), Persist::Herdr, "omnix-42", PersistCmd::Kill);
+        assert!(via.contains(" -F C:\\x\\gw.conf -J omnix-gw-1 "));
+    }
 }
+
+
+

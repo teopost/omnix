@@ -96,6 +96,8 @@ impl Session {
             Session::Ssh(s) => {
                 if s.is_running() {
                     Status::Connected
+                } else if s.is_retrying() {
+                    Status::Connecting
                 } else {
                     Status::Disconnected
                 }
@@ -124,6 +126,13 @@ impl Session {
                 rc.bottom - rc.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | if visible { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW },
             );
+        }
+    }
+    /// Persistenza della sessione SSH per la barra di stato (None per RDP e VNC).
+    pub fn persist_status(&self) -> Option<String> {
+        match self {
+            Session::Ssh(s) => s.persist_status(),
+            _ => None,
         }
     }
     /// Testo della notifica in sospeso (comando terminato, campanella).

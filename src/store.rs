@@ -91,6 +91,14 @@ pub struct Connection {
     /// Solo SSH: comandi digitati nel terminale dopo il collegamento, uno per riga.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub post_commands: String,
+    /// Solo SSH (ssh.exe): sessione persistente sul server (tmux, screen o herdr). Se la connessione
+    /// cade ci si riaggancia alla stessa sessione, come con RDP; se il programma manca si apre
+    /// la shell normale.
+    #[serde(skip_serializing_if = "Persist::is_none")]
+    pub persist: Persist,
+    /// Vecchio campo "tmux": true (versione di prova), letto e convertito in `persist`.
+    #[serde(rename = "tmux", skip_serializing)]
+    pub tmux_legacy: bool,
     pub notes: String,
     /// Profilo credenziali (0 = utente/password propri della connessione).
     pub credential: u64,
@@ -119,6 +127,41 @@ pub struct Connection {
     /// Elemento 1Password con le credenziali di questa connessione.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub op_link: Option<crate::onepass::OpLink>,
+}
+
+/// Programma sul server che tiene viva la sessione SSH tra una connessione e l'altra.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Persist {
+    #[default]
+    None,
+    Tmux,
+    Screen,
+    Herdr,
+}
+
+impl Persist {
+    pub const ALL: [Persist; 4] = [Persist::None, Persist::Tmux, Persist::Screen, Persist::Herdr];
+    pub fn label(self) -> &'static str {
+        match self {
+            Persist::None => t!("No", "No"),
+            Persist::Tmux => "tmux",
+            Persist::Screen => "screen",
+            Persist::Herdr => "herdr",
+        }
+    }
+    /// Nome del programma (per i messaggi).
+    pub fn tool(self) -> &'static str {
+        match self {
+            Persist::None => "",
+            Persist::Tmux => "tmux",
+            Persist::Screen => "screen",
+            Persist::Herdr => "herdr",
+        }
+    }
+    pub fn is_none(&self) -> bool {
+        *self == Persist::None
+    }
 }
 
 /// Con che cosa si apre una connessione SSH nel terminale integrato.
@@ -477,6 +520,11 @@ impl Store {
         if s.next_id <= max {
             s.next_id = max + 1;
         }
+        for c in &mut s.connections {
+            if std::mem::take(&mut c.tmux_legacy) && c.persist.is_none() {
+                c.persist = Persist::Tmux;
+            }
+        }
         if s.upgrade() {
             let _ = s.save();
         }
@@ -736,5 +784,22 @@ mod date_tests {
         assert_eq!(super::civil_from_days(0), (1970, 1, 1));
         assert_eq!(super::civil_from_days(20_787), (2026, 11, 30));
         assert_eq!(super::civil_from_days(11_016), (2000, 2, 29));
+    }
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    /// Il vecchio "tmux": true diventa "persist": "tmux" e non viene più salvato.
+    #[test]
+    fn legacy_tmux_flag() {
+        let json = format!(r#"{{"data_version": {DATA_VERSION}, "connections": [{{"id": 7, "tmux": true}}, {{"id": 8, "persist": "herdr"}}, {{"id": 9}}, {{"id": 10, "persist": "screen"}}]}}"#);
+        let mut s: Store = serde_json::from_str(&json).unwrap();
+        s.fixup();
+        let p: Vec<Persist> = s.connections.iter().map(|c| c.persist).collect();
+        assert_eq!(p, [Persist::Tmux, Persist::Herdr, Persist::None, Persist::Screen]);
+        let out = serde_json::to_string(&s.connections).unwrap();
+        assert!(out.contains(r#""persist":"tmux""#) && !out.contains(r#""tmux":"#));
     }
 }

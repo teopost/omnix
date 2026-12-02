@@ -42,10 +42,14 @@ const ID_LAUNCH: i32 = 124;
 const ID_POSTCMD: i32 = 125;
 const ID_VNC_CLIP: i32 = 128;
 const ID_VNC_FAST: i32 = 129;
+const ID_TMUX: i32 = 137;
 
 /// Campi delle opzioni SSH secondo il programma di avvio.
 fn apply_launcher(f: &Form, l: Launcher) {
     f.enable(ID_LAUNCH, l != Launcher::Ssh);
+    // La sessione persistente la gestisce Omnix solo con ssh.exe (herdr remoto e i comandi
+    // personalizzati fanno da sé).
+    f.enable(ID_TMUX, l == Launcher::Ssh);
     // herdr usa la propria connessione SSH (~/.ssh/config): chiave e argomenti non servono.
     for id in [ID_KEY, ID_KEYBTN, ID_EXTRA] {
         f.enable(id, l != Launcher::Herdr);
@@ -295,6 +299,13 @@ pub fn edit_connection(
         "herdr: herdr interface on this PC, sessions on the server (herdr installed on both; uses keys or ssh-agent and ~/.ssh/config). Custom: {}.",
         crate::term::template_help()
     ));
+    let persists: Vec<String> = crate::store::Persist::ALL.iter().map(|p| p.label().to_string()).collect();
+    f.row_combo_s(
+        t!("Sessione persistente", "Persistent session"),
+        ID_TMUX,
+        &persists,
+        crate::store::Persist::ALL.iter().position(|p| *p == conn.persist).unwrap_or(0),
+    );
     let key = f.row_edit_button(t!("Chiave privata", "Private key"), ID_KEY, &conn.identity_file, ID_KEYBTN);
     set_cue(key, t!("predefinita / ssh-agent", "default / ssh-agent"));
     let extra = f.row_edit(t!("Argomenti ssh", "ssh arguments"), ID_EXTRA, &conn.extra_args, 0);
@@ -421,6 +432,7 @@ pub fn edit_connection(
     c.extra_args = f.text(ID_EXTRA).trim().to_string();
     c.launcher = Launcher::ALL[f.combo_sel(ID_LAUNCHER).min(2)];
     c.launch = f.text(ID_LAUNCH).trim().to_string();
+    c.persist = crate::store::Persist::ALL.get(f.combo_sel(ID_TMUX)).copied().unwrap_or_default();
     c.post_commands = f.text(ID_POSTCMD).replace("\r\n", "\n").trim().to_string();
     c.term = crate::termdlg::read_override(&f, TERM_IDS);
     c.notes = f.text(ID_NOTES).replace("\r\n", "\n");

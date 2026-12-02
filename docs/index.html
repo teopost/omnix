@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Omnix - RDP & SSH per Windows</title>
-<meta name="description" content="Omnix: gestore di connessioni remote RDP e SSH per Windows. Nativo, veloce, un solo eseguibile da 2 MB.">
+<meta name="description" content="Omnix: gestore di connessioni remote RDP, SSH e VNC per Windows. Nativo, veloce, un solo eseguibile da 3 MB.">
 <meta property="og:title" content="Omnix - RDP & SSH per Windows">
 <meta property="og:description" content="Tutte le tue connessioni RDP e SSH in un'unica finestra. Nativo, veloce, leggero.">
 <meta property="og:image" content="img/og.png">
@@ -157,7 +157,7 @@ footer a{color:var(--dim)}
       <a class="btn primary" href="https://github.com/teopost/omnix/releases"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0 5-5m-5 5-5-5M4 19h16"/></svg><span class="it">Scarica per Windows</span><span class="en">Download for Windows</span></a>
       <a class="btn" href="https://github.com/teopost/omnix"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>GitHub</a>
     </div>
-    <div class="note"><span class="it">Windows 10 / 11 · un solo file da 2 MB · nessuna installazione richiesta</span><span class="en">Windows 10 / 11 · a single 2 MB file · no install required</span></div>
+    <div class="note"><span class="it">Windows 10 / 11 · un solo eseguibile da 3 MB · aggiornamento automatico</span><span class="en">Windows 10 / 11 · a single 3 MB executable · automatic updates</span></div>
 
     <div class="shot-hero reveal">
       <img class="it" src="img/it/hero.png" alt="Omnix con una sessione SSH e il pannello delle connessioni">
@@ -165,9 +165,9 @@ footer a{color:var(--dim)}
     </div>
 
     <div class="stats reveal">
-      <div class="stat"><b>2 MB</b><span class="it">un solo eseguibile</span><span class="en">single executable</span></div>
+      <div class="stat"><b>3 MB</b><span class="it">un solo eseguibile</span><span class="en">single executable</span></div>
       <div class="stat"><b>&lt; 1 s</b><span class="it">all'avvio</span><span class="en">to start</span></div>
-      <div class="stat"><b>RDP + SSH</b><span class="it">nella stessa finestra</span><span class="en">in the same window</span></div>
+      <div class="stat"><b>RDP + SSH + VNC</b><span class="it">nella stessa finestra</span><span class="en">in the same window</span></div>
       <div class="stat"><b>0</b><span class="it">password su disco</span><span class="en">passwords on disk</span></div>
     </div>
   </div>
@@ -183,7 +183,7 @@ footer a{color:var(--dim)}
     <div class="grid">
       <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></div>
         <h3><span class="it">RDP integrato</span><span class="en">Built-in RDP</span></h3>
-        <p><span class="it">Il motore di Desktop remoto di Microsoft dentro le schede: NLA, RD Gateway, appunti, dischi, risoluzione che si adatta alla finestra.</span><span class="en">Microsoft's Remote Desktop engine inside tabs: NLA, RD Gateway, clipboard, drives and a resolution that follows the window.</span></p></div>
+        <p><span class="it">Il motore di Desktop remoto di Microsoft dentro le schede: NLA, RD Gateway, appunti, dischi, file trascinati nella sessione, risoluzione che si adatta alla finestra. E VNC integrato.</span><span class="en">Microsoft's Remote Desktop engine inside tabs: NLA, RD Gateway, clipboard, drives, files dragged into the session and a resolution that follows the window. Plus built-in VNC.</span></p></div>
       <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="m5 8 4 4-4 4M12 16h7"/></svg></div>
         <h3><span class="it">Terminale SSH vero</span><span class="en">A real SSH terminal</span></h3>
         <p><span class="it">OpenSSH di Windows in un terminale GPU-friendly: 256 colori, mouse, vim e htop, 13 temi, font a scelta, drag & drop per caricare file.</span><span class="en">Windows OpenSSH in a fast terminal: 256 colors, mouse, vim and htop, 13 themes, any font, drag & drop to upload files.</span></p></div>
@@ -207,7 +207,16 @@ footer a{color:var(--dim)}
         <p><span class="it">Lanci un aggiornamento lungo e riduci la finestra: Omnix ti avvisa quando torna il prompt e ti riporta alla sessione con un clic.</span><span class="en">Start a long upgrade and minimize: Omnix tells you when the prompt comes back and takes you to the session in one click.</span></p></div>
       <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="M14 3h7v7M21 3l-9 9M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg></div>
         <h3><span class="it">Avvio su misura</span><span class="en">Custom launch</span></h3>
-        <p><span class="it">Comandi automatici dopo la connessione (<code>sudo su -</code>, <code>cd /opt/app</code>), herdr remoto o qualsiasi comando: tmux, mosh, kubectl.</span><span class="en">Automatic commands after connecting (<code>sudo su -</code>, <code>cd /opt/app</code>), remote herdr or any command: tmux, mosh, kubectl.</span></p></div>
+        <p><span class="it">Comandi automatici dopo la connessione (<code>sudo su -</code>, <code>cd /opt/app</code>), herdr remoto o qualsiasi comando: mosh, kubectl.</span><span class="en">Automatic commands after connecting (<code>sudo su -</code>, <code>cd /opt/app</code>), remote herdr or any command: mosh, kubectl.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3"/><path d="M18 3v4h-4M6 21v-4h4"/></svg></div>
+        <h3><span class="it">Sessioni SSH persistenti</span><span class="en">Persistent SSH sessions</span></h3>
+        <p><span class="it">Con tmux, screen o herdr sul server la sessione sopravvive alle disconnessioni: se la rete cade Omnix si riconnette da solo e ritrovi tutto com'era, come con RDP.</span><span class="en">With tmux, screen or herdr on the server the session survives disconnections: if the network drops Omnix reconnects on its own and everything is just as you left it, like RDP.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1.5"/><rect x="13" y="3" width="8" height="8" rx="1.5"/><rect x="3" y="13" width="8" height="8" rx="1.5"/><rect x="13" y="13" width="8" height="8" rx="1.5"/></svg></div>
+        <h3><span class="it">Spazi di lavoro</span><span class="en">Workspaces</span></h3>
+        <p><span class="it">Un gruppo di connessioni che si apre con un clic, finestre separate comprese. «Ultima sessione» riapre quello che avevi aperto, anche all'avvio.</span><span class="en">A group of connections that opens with one click, separate windows included. "Last session" reopens what you had open, even at startup.</span></p></div>
+      <div class="card reveal"><div class="ico"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/><path d="M7 12h3M14 12h3"/></svg></div>
+        <h3><span class="it">Gateway SSH</span><span class="en">SSH gateways</span></h3>
+        <p><span class="it">Raggiungi le reti non dirette passando da un jump host, anche in catena: SSH con ProxyJump, RDP e VNC con un tunnel aperto in automatico.</span><span class="en">Reach networks that are not directly reachable through a jump host, even chained: SSH with ProxyJump, RDP and VNC through an automatic tunnel.</span></p></div>
     </div>
   </div>
 </section>
@@ -300,7 +309,7 @@ footer a{color:var(--dim)}
     <div class="dl reveal">
       <img src="img/logo.png" alt="" style="width:76px;height:76px;margin:0 auto 18px">
       <h2><span class="it">Prova Omnix</span><span class="en">Try Omnix</span></h2>
-      <p class="sub" style="margin:0 auto"><span class="it">Scarica l'eseguibile, avvialo, aggiungi il tuo vCenter. Le connessioni di Remote Desktop Manager si importano da CSV.</span><span class="en">Download the executable, run it, add your vCenter. Remote Desktop Manager connections import from CSV.</span></p>
+      <p class="sub" style="margin:0 auto"><span class="it">Scarica il setup, avvialo, aggiungi il tuo vCenter. Le connessioni di Remote Desktop Manager si importano direttamente. Gli aggiornamenti arrivano da soli.</span><span class="en">Download the setup, run it, add your vCenter. Remote Desktop Manager connections import directly. Updates arrive on their own.</span></p>
       <div class="cta"><a class="btn primary" href="https://github.com/teopost/omnix/releases"><span class="it">Scarica per Windows</span><span class="en">Download for Windows</span></a><a class="btn" href="https://github.com/teopost/omnix#readme"><span class="it">Documentazione</span><span class="en">Documentation</span></a></div>
       <div class="req"><span>Windows 10 / 11 x64</span><span>OpenSSH (<span class="it">incluso in Windows</span><span class="en">built into Windows</span>)</span><span class="it">Italiano e inglese</span><span class="en">English and Italian</span></div>
     </div>

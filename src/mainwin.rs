@@ -126,6 +126,7 @@ const M_DESC: u16 = 1963;
 const M_NEW_FOLDER: u16 = 1964;
 const M_RENAME_FOLDER: u16 = 1965;
 const M_DEL_FOLDER: u16 = 1966;
+const M_TMUX_KILL: u16 = 1967;
 const M_LANG_IT: u16 = 1515;
 const M_LANG_EN: u16 = 1516;
 /// Clic sul fumetto della notifica (lParam di WM_TRAY).
@@ -756,6 +757,7 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_ADD_VC => glyph::CLOUD,
         M_IMPORT | M_IMPORT_RDM => glyph::IMPORT,
         M_RECONNECT => glyph::REFRESH,
+        M_TMUX_KILL => glyph::DELETE,
         M_FULLSCREEN => glyph::FULLSCREEN,
         M_DETACH => glyph::NEW_WINDOW,
         M_CLOSE_TAB => glyph::CLOSE,
@@ -2474,7 +2476,8 @@ impl App {
             p.circle(r.x + 16.0, r.y + r.h / 2.0, 4.0, status_color(st));
             let user = if cn.username.is_empty() { String::new() } else { format!("{}@", cn.username) };
             let desc = self.store.get(cn.id).map(|c| c.description.trim().to_string()).filter(|d| !d.is_empty()).map(|d| format!("{d}  ·  ")).unwrap_or_default();
-            let txt = format!("{}  ·  {desc}{}  ·  {}{}:{}", status_label(st), cn.protocol.label(), user, cn.host, cn.effective_port());
+            let persist = s.persist_status().map(|p| format!("  ·  {p}")).unwrap_or_default();
+            let txt = format!("{}  ·  {desc}{}  ·  {}{}:{}{persist}", status_label(st), cn.protocol.label(), user, cn.host, cn.effective_port());
             p.text(&txt, R::new(r.x + 28.0, r.y, r.w - rw - 36.0, r.h), Font::Small, c.text_dim, Align::Left);
         } else if let Some((msg, color)) = &self.status {
             p.circle(r.x + 16.0, r.y + r.h / 2.0, 4.0, *color);
@@ -4357,7 +4360,7 @@ impl App {
                 }, true, false),
             (M_NAV_AUTOHIDE, t!("Nascondi automaticamente il pannello", "Auto-hide panel"), true, self.store.ui.nav_autohide),
             (M_AUTOSTART, t!("Avvia con Windows", "Start with Windows"), true, autostart_get().is_some()),
-            (M_RDP_RETRY, t!("Riconnetti da solo le sessioni RDP cadute", "Automatically reconnect dropped RDP sessions"), true, !self.store.ui.rdp_no_retry),
+            (M_RDP_RETRY, t!("Riconnetti da solo le sessioni cadute (RDP, SSH persistenti)", "Automatically reconnect dropped sessions (RDP, persistent SSH)"), true, !self.store.ui.rdp_no_retry),
             (M_RDP_DROP, t!("RDP: incolla subito i file trascinati", "RDP: paste dragged files right away"), true, !self.store.ui.rdp_drop_manual),
             (M_WS_REOPEN, t!("Riapri le sessioni all'avvio", "Reopen sessions at startup"), true, self.store.ui.reopen_last),
             (M_WS_SAVE, t!("Salva le sessioni aperte come spazio di lavoro…", "Save open sessions as a workspace…"), self.has_open_sessions(), false),
@@ -4730,6 +4733,10 @@ impl App {
         use crate::menu::Item;
         let is_rdp = self.active > 0 && matches!(self.sessions[self.active - 1], Session::Rdp(_));
         let is_vnc = self.active > 0 && matches!(self.sessions[self.active - 1], Session::Vnc(_));
+        let persist = match self.sessions.get(self.active.wrapping_sub(1)) {
+            Some(Session::Ssh(t)) if t.persist_name().is_some() => Some(t.persist_tool()),
+            _ => None,
+        };
         let sid = if self.active > 0 { self.sessions[self.active - 1].id() } else { 0 };
         let cur = self.tab_colors.get(&sid).cloned().unwrap_or_default();
         // Colore della connessione (o della cartella), mostrato accanto a "Come la connessione".
@@ -4760,6 +4767,11 @@ impl App {
             (0, "", true, false),
             (M_CLOSE_TAB, t!("Chiudi scheda\tCtrl+F4", "Close tab\tCtrl+F4"), true, false),
         ]));
+        if let Some(tool) = persist {
+            // Chiudere la scheda lascia la sessione sul server; questa la termina.
+            let label = tf!("Termina la sessione {} e chiudi", "End the {} session and close", tool.tool());
+            items.push(Item::new(M_TMUX_KILL, &label, true, false).with_glyph(glyph::DELETE));
+        }
         self.popup_items(items);
     }
 
@@ -5130,9 +5142,13 @@ impl App {
                 Session::Vnc(crate::vnc::VncSession::new(self.hwnd, sid, c, pw))
             }
         };
+        let persist = self.persist_for(session.conn());
         match &mut session {
             Session::Rdp(s) => s.set_gateway(gw),
-            Session::Ssh(s) => s.set_gateway(gw),
+            Session::Ssh(s) => {
+                s.set_gateway(gw);
+                s.set_persist(persist);
+            }
             Session::Vnc(s) => s.set_gateway(gw),
         }
         self.sessions.push(session);
@@ -5143,6 +5159,24 @@ impl App {
         self.sessions[idx].reconnect();
         self.sessions[idx].focus();
         self.invalidate();
+    }
+
+    /// Sessione persistente: programma e primo nome libero per la connessione (la seconda
+    /// scheda sulla stessa connessione ne ha uno suo, invece di vedere la prima a specchio).
+    fn persist_for(&self, c: &Connection) -> Option<(crate::store::Persist, String)> {
+        if c.persist.is_none() || c.protocol != Protocol::Ssh || c.launcher != crate::store::Launcher::Ssh {
+            return None;
+        }
+        let used: Vec<String> = self
+            .sessions
+            .iter()
+            .chain(self.external.iter().map(|e| &e.session))
+            .filter_map(|s| match s {
+                Session::Ssh(t) => t.persist_name().map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        (1..).map(|i| crate::term::persist_session_name(c, i)).find(|n| !used.contains(n)).map(|n| (c.persist, n))
     }
 
     // ---------------------------------------------------------------- spazi di lavoro
@@ -7196,6 +7230,23 @@ impl App {
             }
             M_DELETE => self.delete_selected(),
             M_EXTERNAL => self.connect_external(),
+            M_TMUX_KILL => {
+                if self.active > 0 {
+                    let i = self.active - 1;
+                    let owner = self.hwnd;
+                    if let Session::Ssh(t) = &mut self.sessions[i] {
+                        let name = t.persist_name().unwrap_or_default().to_string();
+                        let tool = t.persist_tool().tool();
+                        let msg = tf!(
+                            "Terminare la sessione {tool} «{name}» sul server?\n\nI programmi che ci girano dentro vengono chiusi.",
+                            "End the {tool} session \"{name}\" on the server?\n\nPrograms running in it will be closed.",
+                        );
+                        if message_box(owner, &msg, "Omnix", MB_YESNO | MB_ICONQUESTION) == IDYES {
+                            t.kill_persist();
+                        }
+                    }
+                }
+            }
             M_RECONNECT => {
                 if self.active > 0 {
                     let i = self.active - 1;
@@ -7383,9 +7434,9 @@ impl App {
                 self.save();
                 self.set_status(
                     if self.store.ui.rdp_no_retry {
-                        t!("Riconnessione automatica RDP disattivata.", "Automatic RDP reconnection turned off.")
+                        t!("Riconnessione automatica disattivata (RDP e SSH persistenti).", "Automatic reconnection turned off (RDP and persistent SSH).")
                     } else {
-                        t!("Le sessioni RDP cadute (es. riavvio della VM) si riconnettono da sole ogni 15 secondi, per 15 minuti.", "Dropped RDP sessions (e.g. a VM reboot) reconnect on their own every 15 seconds, for 15 minutes.")
+                        t!("Le sessioni RDP e SSH persistenti (tmux, herdr) cadute si riconnettono da sole ogni 15 secondi, per 15 minuti.", "Dropped RDP sessions and persistent SSH sessions (tmux, herdr) reconnect on their own every 15 seconds, for 15 minutes.")
                     },
                     pal().ok,
                 );

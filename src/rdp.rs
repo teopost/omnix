@@ -122,6 +122,11 @@ pub fn set_auto_reconnect(on: bool) {
     AUTO_RECONNECT.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Riconnessione automatica attiva (vale anche per le sessioni SSH con tmux).
+pub fn auto_reconnect() -> bool {
+    AUTO_RECONNECT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tentativi automatici in corso.
 struct Retry {
     attempt: u32,

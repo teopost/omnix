@@ -187,12 +187,13 @@ clic e Ctrl+V nella sessione. Rilasciali su una cartella aperta o sul desktop re
 pulsante. Con Impostazioni › «RDP: incolla subito i file trascinati» disattivato restano solo
 negli appunti: li incolli tu con Ctrl+V nella cartella remota.
 
-## Riconnessione automatica RDP
+## Riconnessione automatica
 
 Se una sessione RDP cade senza che tu l'abbia chiusa (es. riavvio della VM), Omnix riprova da
 solo ogni 15 secondi per 15 minuti, con il conto alla rovescia e il pulsante «Annulla tentativi».
-Si disattiva da Impostazioni › Riconnetti da solo le sessioni RDP cadute. «Riconnetti» resta
-anche nel tasto destro sulla scheda.
+Lo stesso vale per le sessioni SSH persistenti con tmux, screen o herdr (vedi [Sessioni SSH persistenti](#sessioni-ssh-persistenti-tmux-screen-o-herdr)).
+Si disattiva da Impostazioni › Riconnetti da solo le sessioni cadute. «Riconnetti» resta anche
+nel tasto destro sulla scheda.
 
 ## vCenter
 
@@ -321,6 +322,40 @@ Omnix li digita nel terminale uno alla volta, quando l'output si ferma (shell pr
 schermo c'è una richiesta all'utente (password di `sudo`, passphrase, domande sì/no) aspetta che
 tu risponda prima di inviare il comando successivo; le password non vengono mai inserite in
 automatico. I comandi ripartono anche con «Riconnetti».
+
+### Sessioni SSH persistenti (tmux, screen o herdr)
+
+Con RDP, se la connessione cade, rientrando ritrovi le finestre aperte; con SSH di solito la shell
+muore insieme alla connessione. Modifica › Opzioni › **Sessione persistente** (**tmux**,
+**screen** o **herdr**) fa lo stesso per SSH: Omnix apre (o riaggancia) sul server la sessione `omnix-<id>`
+della connessione, quindi comandi lunghi, editor e cronologia sopravvivono alle disconnessioni.
+Con herdr Omnix esegue sul server `herdr --session omnix-<id>` (herdr va installato sul server,
+di solito in `~/.local/bin`); è diverso da «Avvia con: herdr remoto», dove l'interfaccia di herdr
+gira su questo PC.
+
+- **Caduta della connessione** (rete, sospensione del PC, VPN): Omnix si riconnette da solo dopo 3
+  secondi e poi ogni 15 secondi per 15 minuti (Invio = riprova subito), e ritrovi la sessione
+  com'era. Se esci dalla shell (`exit`) o ti stacchi (tmux: Ctrl+B D, screen: Ctrl+A D, herdr: Ctrl+B Q) non riprova.
+- **Chiudere la scheda** stacca soltanto: la sessione resta attiva sul server e la ritrovi alla
+  prossima apertura (anche con gli spazi di lavoro e «Ultima sessione»). Per chiuderla davvero:
+  tasto destro sulla scheda › **Termina la sessione tmux (o screen, herdr) e chiudi**
+  (`tmux kill-session`, `screen -X quit`, `herdr session stop`).
+- **Seconda scheda** sulla stessa connessione: usa una sessione sua (`omnix-<id>-2`), non una copia
+  della prima.
+- **Comandi dopo la connessione**: partono solo quando la sessione viene creata, non quando viene
+  ripresa.
+- **Senza il programma scelto sul server** si apre la shell normale, con un avviso nel terminale. Su Debian e
+  Ubuntu si installa con `sudo apt install tmux`, su RHEL e derivate con `sudo dnf install tmux`.
+- Vale solo con «Avvia con: OpenSSH» (herdr e i comandi personalizzati gestiscono le sessioni da
+  sé). Funziona anche attraverso i gateway SSH. Non attivarla per apparati di rete o server
+  Windows, che non hanno una shell POSIX.
+- **Caratteri strani come `1;0c` all'avvio di tmux**: è un difetto di `ssh.exe` 9.5 incluso in
+  Windows (Win32-OpenSSH #2275). Omnix lo rende raro, ma la correzione vera è installare
+  Win32-OpenSSH 10.4 o successivo (MSI da github.com/PowerShell/Win32-OpenSSH/releases):
+  Omnix usa da solo `C:\Program Files\OpenSSH\ssh.exe` se c'è, al posto di quello di sistema.
+- Lo storico dello schermo lo tiene tmux: per scorrerlo con la rotellina attiva il mouse di tmux
+  (`set -g mouse on` in `~/.tmux.conf`). Con il mouse di tmux attivo, Maiusc+trascina seleziona
+  il testo come al solito.
 
 **Notifica della fine dei comandi**: se un comando SSH dura almeno 10 secondi e intanto non stai
 guardando quella sessione (finestra ridotta, altra scheda o altra applicazione), alla sua fine -
