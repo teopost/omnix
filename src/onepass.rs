@@ -44,8 +44,11 @@ pub struct Vault {
 #[serde(default)]
 pub struct OpSettings {
     pub mode: OpMode,
-    /// Vault da indicizzare (vuoto = nessuno).
+    /// Vault da indicizzare (vuoto = nessuno, salvo `all_vaults`).
     pub vaults: Vec<Vault>,
+    /// Si indicizzano tutti i vault accessibili (letti a ogni aggiornamento dell'indice).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_vaults: bool,
     /// Connessioni senza collegamento: usa l'elemento se la corrispondenza è esatta e unica.
     pub auto_match: bool,
     /// 1Password Connect: indirizzo del server (es. https://op-connect.example.com:8080).
@@ -56,7 +59,16 @@ pub struct OpSettings {
 
 impl OpSettings {
     pub fn is_configured(&self) -> bool {
-        !self.vaults.is_empty()
+        self.all_vaults || !self.vaults.is_empty()
+    }
+
+    /// Vault da indicizzare: quelli scelti, oppure tutti quelli accessibili adesso.
+    pub fn vaults_to_index(&self) -> Result<Vec<Vault>, String> {
+        if self.all_vaults {
+            list_vaults(None)
+        } else {
+            Ok(self.vaults.clone())
+        }
     }
 }
 

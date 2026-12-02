@@ -172,6 +172,11 @@ pub fn ssh_command_line(c: &Connection) -> String {
     }
 }
 
+/// Riga di comando SSH passando dal gateway (`-F` configurazione generata, `-J` alias).
+pub fn ssh_command_line_via(c: &Connection, conf: &str, alias: &str) -> String {
+    format!("{} -F {} -J {} {} {}", quote_arg(&find_ssh()), quote_arg(conf), alias, ssh_options(c), quote_arg(&ssh_target(c)))
+}
+
 /// "utente@host" (o solo "host").
 fn ssh_target(c: &Connection) -> String {
     if c.username.trim().is_empty() {
@@ -357,6 +362,8 @@ pub struct TermSession {
     early_output: Arc<Mutex<Vec<u8>>>,
     pty: Option<Pty>,
     generation: u32,
+    /// Gateway SSH da cui passare (ProxyJump).
+    gw: Option<crate::gateway::Spec>,
     running: bool,
     exit_code: Option<u32>,
     /// Aspetto (globale + override della connessione) e zoom temporaneo (Ctrl+rotellina).
@@ -468,6 +475,7 @@ impl TermSession {
             early_output: Arc::new(Mutex::new(Vec::new())),
             pty: None,
             generation: 0,
+            gw: None,
             running: false,
             exit_code: None,
             font: HFONT::default(),
@@ -617,6 +625,10 @@ impl TermSession {
     }
 
     /// Avvia (o riavvia) ssh.exe in una nuova ConPTY.
+    pub fn set_gateway(&mut self, gw: Option<crate::gateway::Spec>) {
+        self.gw = gw;
+    }
+
     pub fn start(&mut self) {
         self.stop_pty();
         self.ensure_font();
@@ -725,15 +737,23 @@ impl TermSession {
                 AskPass::Target(t) => Some(("OMNIX_ASKPASS_TARGET", t.clone())),
                 AskPass::Op(r) => Some(("OMNIX_ASKPASS_OP", r.clone())),
             };
-            if let Some(source) = source {
+            // Gateway SSH: file di configurazione generato e password dei salti.
+            let gw = self.gw.as_ref().filter(|_| self.conn.launcher == Launcher::Ssh);
+            let gw_conf = gw.and_then(|g| g.write_conf().ok().map(|conf| (conf, g.alias.clone())));
+            let hops = gw.filter(|g| g.has_saved_passwords()).map(|g| g.hops_env());
+            if source.is_some() || hops.is_some() {
                 if let Ok(exe) = std::env::current_exe() {
                     let nonce = format!("{}-{}", std::process::id(), ASKPASS_NONCE.fetch_add(1, Ordering::Relaxed));
-                    for (k, v) in [
+                    let mut vars = vec![
                         ("SSH_ASKPASS", exe.display().to_string()),
                         ("SSH_ASKPASS_REQUIRE", "force".to_string()),
-                        source,
                         ("OMNIX_ASKPASS_NONCE", nonce),
-                    ] {
+                    ];
+                    vars.extend(source);
+                    if let Some(h) = hops {
+                        vars.push(("OMNIX_ASKPASS_HOPS", h));
+                    }
+                    for (k, v) in vars {
                         std::env::set_var(k, v);
                         env_set.push(k);
                     }
@@ -741,7 +761,11 @@ impl TermSession {
             }
             std::env::set_var("TERM", "xterm-256color");
 
-            let mut cmd = w(&ssh_command_line(&self.conn));
+            let line = match &gw_conf {
+                Some((conf, alias)) => ssh_command_line_via(&self.conn, conf, alias),
+                None => ssh_command_line(&self.conn),
+            };
+            let mut cmd = w(&line);
             let mut pi = PROCESS_INFORMATION::default();
             let r = CreateProcessW(
                 PCWSTR::null(),
@@ -918,7 +942,7 @@ impl TermSession {
             return;
         }
         let Some(dir) = crate::transfer::ask_remote_dir(owner, &self.conn, &files) else { return };
-        crate::transfer::scp_upload(self.hwnd, self.conn.clone(), self.askpass.clone(), files, dir);
+        crate::transfer::scp_upload(self.hwnd, self.conn.clone(), self.askpass.clone(), files, dir, self.gw.clone());
         self.focus();
     }
 
@@ -1833,6 +1857,40 @@ pub fn askpass_main() -> i32 {
         let ans = if r == IDYES { "yes" } else { "no" };
         let _ = writeln!(std::io::stdout(), "{ans}");
         return 0;
+    }
+    // Password dei gateway SSH: si riconosce il salto dal testo "utente@host's password:".
+    let hops = std::env::var("OMNIX_ASKPASS_HOPS").unwrap_or_default();
+    if !hops.is_empty() && lower.contains("password") {
+        let nonce = std::env::var("OMNIX_ASKPASS_NONCE").unwrap_or_default();
+        for (i, line) in hops.lines().enumerate() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 5 {
+                continue;
+            }
+            let (user, host, alias, kind, value) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
+            // "utente@host's password:" (ssh scrive l'host reale); con l'utente si distinguono due
+            // gateway sullo stesso host.
+            let hit = |h: &str| if user.is_empty() { lower.contains(&format!("@{h}'s")) } else { lower.contains(&format!("{user}@{h}'s")) };
+            if !(hit(host) || hit(alias)) {
+                continue;
+            }
+            let marker = std::env::temp_dir().join(format!("omnix-askpass-{nonce}-h{i}"));
+            // Nessuna password salvata, oppure quella salvata è stata rifiutata: la si chiede.
+            let saved = if kind == "-" || marker.exists() {
+                let _ = std::fs::remove_file(&marker);
+                None
+            } else {
+                let _ = std::fs::write(&marker, b"");
+                if kind == "O" { crate::creds::op_read(value).ok() } else { crate::store::cred_read(value) }
+            };
+            return match saved.or_else(|| crate::transfer::askpass_dialog(&prompt)) {
+                Some(pw) => {
+                    let _ = writeln!(std::io::stdout(), "{pw}");
+                    0
+                }
+                None => 1,
+            };
+        }
     }
     let target = std::env::var("OMNIX_ASKPASS_TARGET").unwrap_or_default();
     let op_ref = std::env::var("OMNIX_ASKPASS_OP").unwrap_or_default();

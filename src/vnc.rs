@@ -79,6 +79,9 @@ pub struct VncSession {
     last_cut: String,
     /// Il WM_CHAR che segue un tasto speciale già inviato (Invio, Tab, Ctrl+Invio…) si ignora.
     skip_char: bool,
+    /// Gateway SSH e tunnel locale (aperto dal thread di rete, riusato alle riconnessioni).
+    gw: Option<crate::gateway::Spec>,
+    tunnel: Arc<Mutex<Option<crate::gateway::Tunnel>>>,
 }
 
 const CLASS: PCWSTR = windows::core::w!("OmnixVncHost");
@@ -117,6 +120,8 @@ impl VncSession {
             mods: Vec::new(),
             last_cut: String::new(),
             skip_char: false,
+            gw: None,
+            tunnel: Arc::new(Mutex::new(None)),
         });
         unsafe {
             s.hwnd = CreateWindowExW(
@@ -142,6 +147,10 @@ impl VncSession {
         &self.conn
     }
 
+    pub fn set_gateway(&mut self, gw: Option<crate::gateway::Spec>) {
+        self.gw = gw;
+    }
+
     /// Avvia (o riavvia) la connessione in un thread.
     pub fn connect(&mut self) {
         self.disconnect();
@@ -163,7 +172,26 @@ impl VncSession {
         let user = self.conn.username.clone();
         let fast = self.conn.vnc_fast;
         let hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || run(hwnd, host, port, user, password, fast, shared));
+        let gw = self.gw.clone();
+        let tunnel = self.tunnel.clone();
+        std::thread::spawn(move || {
+            // Gateway SSH: ci si collega al capo locale del tunnel (aperto se serve).
+            let (host, port) = match gw {
+                Some(spec) => {
+                    let mut t = tunnel.lock().unwrap();
+                    if !t.as_mut().is_some_and(|t| t.alive()) {
+                        *t = None;
+                        match crate::gateway::open_tunnel(&spec, &host, port) {
+                            Ok(tn) => *t = Some(tn),
+                            Err(e) => return post(hwnd, EV_CLOSED, e),
+                        }
+                    }
+                    ("127.0.0.1".to_string(), t.as_ref().map(|t| t.port).unwrap_or(port))
+                }
+                None => (host, port),
+            };
+            run(hwnd, host, port, user, password, fast, shared)
+        });
         self.invalidate();
         notify_main(self.hwnd, self.id, SessionEvent::StateChanged);
     }
@@ -532,7 +560,10 @@ impl VncSession {
         let mut button = R::default();
         let disconnected = self.state == VncState::Disconnected;
         let msg = match self.state {
-            VncState::Connecting => tf!("Connessione a {} in corso…", "Connecting to {}…", self.conn.host),
+            VncState::Connecting => match &self.gw {
+                Some(g) => tf!("Connessione a {} via «{}» in corso…", "Connecting to {} via \"{}\"…", self.conn.host, g.label),
+                None => tf!("Connessione a {} in corso…", "Connecting to {}…", self.conn.host),
+            },
             _ if self.message.is_empty() => t!("Non connesso.", "Not connected.").to_string(),
             _ => self.message.clone(),
         };

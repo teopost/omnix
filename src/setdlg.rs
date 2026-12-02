@@ -43,6 +43,12 @@ const ID_ONSTART: i32 = 238;
 const ID_ATTRS: i32 = 241;
 const ID_ATTRBTN: i32 = 242;
 const ID_MISSING: i32 = 243;
+const ID_GHOST: i32 = 250;
+const ID_GPORT: i32 = 251;
+const ID_GCRED: i32 = 252;
+const ID_GKEY: i32 = 253;
+const ID_GKEYBTN: i32 = 254;
+const ID_GVIA: i32 = 255;
 
 fn set_cue(h: HWND, text: &str) {
     let t = w(text);
@@ -111,51 +117,20 @@ pub fn manage_credentials(owner: HWND, store: &mut Store) -> bool {
         sel = s;
         match act {
             ID_NEW => {
-                let c = Credential { name: t!("Nuovo profilo", "New profile").into(), ..Default::default() };
-                if let Some((mut c, pw)) = edit_credential(owner, &c, true) {
-                    c.id = store.alloc_id();
-                    if let PasswordChange::Set(p) = &pw {
-                        c.set_local_password(Some(p));
-                    }
-                    store.credentials.push(c);
+                if new_credential(owner, store).is_some() {
                     changed = true;
                 }
             }
             ID_EDIT => {
                 if let Some(c) = s.and_then(|i| list.get(i)) {
-                    if let Some((c2, pw)) = edit_credential(owner, c, false) {
-                        match pw {
-                            PasswordChange::Set(p) => c2.set_local_password(Some(&p)),
-                            PasswordChange::Clear => c2.set_local_password(None),
-                            PasswordChange::Keep => {}
-                        }
-                        if c2.source == CredSource::OnePassword {
-                            c2.set_local_password(None);
-                        }
-                        if let Some(e) = store.credentials.iter_mut().find(|e| e.id == c2.id) {
-                            *e = c2;
-                        }
+                    if edit_credential_id(owner, store, c.id) {
                         changed = true;
                     }
                 }
             }
             ID_DEL => {
                 if let Some(c) = s.and_then(|i| list.get(i)) {
-                    let used = store.connections.iter().filter(|x| store.effective_credential(x).0 == c.id).count();
-                    let rules = store.rules.iter().filter(|r| r.credential == c.id).count();
-                    let mut msg = tf!("Eliminare il profilo \"{}\"?", "Delete the profile \"{}\"?", c.name);
-                    if used == 1 {
-                        msg.push_str(t!("\n\nÈ usato da 1 connessione, che tornerà a credenziali proprie.", "\n\nIt is used by 1 connection, which will go back to its own credentials."));
-                    } else if used > 1 {
-                        msg.push_str(&tf!("\n\nÈ usato da {used} connessioni, che torneranno a credenziali proprie.", "\n\nIt is used by {used} connections, which will go back to their own credentials."));
-                    }
-                    if rules == 1 {
-                        msg.push_str(t!("\n1 regola smetterà di assegnare una credenziale.", "\n1 rule will stop assigning a credential."));
-                    } else if rules > 1 {
-                        msg.push_str(&tf!("\n{rules} regole smetteranno di assegnare una credenziale.", "\n{rules} rules will stop assigning a credential."));
-                    }
-                    if message_box(owner, &msg, "Omnix", MB_YESNO | MB_ICONQUESTION) == IDYES {
-                        store.remove_credential(c.id);
+                    if delete_credential(owner, store, c.id) {
                         sel = None;
                         changed = true;
                     }
@@ -164,6 +139,204 @@ pub fn manage_credentials(owner: HWND, store: &mut Store) -> bool {
             _ => return changed,
         }
     }
+}
+
+// ------------------------------------------------------------------ gateway SSH
+
+/// Il gateway `cand` passa (direttamente o no) da `id`: sceglierlo come "Passa da" di `id`
+/// creerebbe un anello.
+fn passes_through(store: &Store, cand: u64, id: u64) -> bool {
+    let mut cur = cand;
+    for _ in 0..16 {
+        if cur == 0 {
+            return false;
+        }
+        if cur == id {
+            return true;
+        }
+        cur = store.gateway(cur).map(|g| g.via).unwrap_or(0);
+    }
+    true
+}
+
+/// Editor di un gateway SSH.
+pub fn edit_gateway(owner: HWND, store: &Store, g: &crate::store::Gateway, is_new: bool) -> Option<(crate::store::Gateway, PasswordChange)> {
+    const W: i32 = 540;
+    let title = if is_new { t!("Nuovo gateway SSH", "New SSH gateway").to_string() } else { tf!("Gateway SSH - {}", "SSH gateway - {}", g.name) };
+    let mut f = Form::new(owner, &title, W, 480);
+    let has_pw = !is_new && g.password().is_some();
+    f.section("Gateway");
+    let name = f.row_edit(t!("Nome", "Name"), ID_NAME, &g.name, 0);
+    set_cue(name, t!("es. bastion-01", "e.g. bastion-01"));
+    let h = f.row_edit("Host", ID_GHOST, &g.host, 0);
+    set_cue(h, t!("server SSH raggiungibile da qui", "SSH server reachable from here"));
+    f.row_edit(t!("Porta", "Port"), ID_GPORT, &g.effective_port().to_string(), ES_NUMBER as u32);
+    f.section(t!("Accesso", "Sign-in"));
+    let creds = cred_choices(store, t!("Utente e password qui sotto", "Username and password below"));
+    f.row_combo_s(t!("Credenziale", "Credential"), ID_GCRED, &creds.0, index_of(&creds.1, g.credential));
+    let u = f.row_edit(t!("Utente", "Username"), ID_USER, &g.username, 0);
+    set_cue(u, t!("vuoto = quello della credenziale", "empty = the credential's"));
+    let pw = f.row_edit("Password", ID_PASS, "", ES_PASSWORD as u32);
+    set_cue(pw, if has_pw { t!("•••••• salvata (vuoto = invariata)", "•••••• saved (empty = unchanged)") } else { t!("vuoto = chiesta alla connessione", "empty = asked when connecting") });
+    let k = f.row_edit_button(t!("Chiave privata", "Private key"), ID_GKEY, &g.identity_file, ID_GKEYBTN);
+    set_cue(k, t!("vuoto = chiavi predefinite / ssh-agent", "empty = default keys / ssh-agent"));
+    f.section(t!("Catena", "Chain"));
+    let mut via_names = vec![t!("Nessuno (collegamento diretto)", "None (direct connection)").to_string()];
+    let mut via_ids = vec![0u64];
+    let mut others: Vec<&crate::store::Gateway> = store.gateways.iter().filter(|o| o.id != g.id && (is_new || !passes_through(store, o.id, g.id))).collect();
+    others.sort_by_key(|o| o.name.to_lowercase());
+    for o in others {
+        via_names.push(format!("{}  ({})", o.name, o.address()));
+        via_ids.push(o.id);
+    }
+    f.row_combo_s(t!("Passa da", "Go through"), ID_GVIA, &via_names, index_of(&via_ids, g.via));
+    f.note_line(t!(
+        "Le connessioni che usano questo gateway passano da qui: SSH con ProxyJump, RDP e VNC con un tunnel locale aperto in automatico. «Passa da» serve se anche il gateway si raggiunge solo da un altro gateway.",
+        "Connections that use this gateway go through it: SSH with ProxyJump, RDP and VNC with a local tunnel opened automatically. \"Go through\" is for when the gateway itself is only reachable from another gateway."
+    ));
+    f.buttons(t!("Salva", "Save"), W);
+    f.fit_height(W);
+    f.set_command(Box::new(move |f: &Form, id, _code| match id {
+        IDOK_ => {
+            if f.text(ID_NAME).trim().is_empty() || f.text(ID_GHOST).trim().is_empty() {
+                message_box(f.hwnd, t!("Servono un nome e un host.", "A name and a host are required."), "Omnix", MB_ICONWARNING);
+                return;
+            }
+            f.close(IDOK_);
+        }
+        IDCANCEL_ => f.close(IDCANCEL_),
+        ID_GKEYBTN => {
+            if let Some(p) = crate::dialogs::browse_key(f.hwnd) {
+                set_text(f.item(ID_GKEY), &p);
+            }
+        }
+        _ => {}
+    }));
+    if f.run_modal(owner, name) != IDOK_ {
+        return None;
+    }
+    let mut out = g.clone();
+    out.name = f.text(ID_NAME).trim().to_string();
+    out.host = f.text(ID_GHOST).trim().to_string();
+    out.port = f.text(ID_GPORT).trim().parse().unwrap_or(22);
+    out.credential = creds.1.get(f.combo_sel(ID_GCRED)).copied().unwrap_or(0);
+    out.username = f.text(ID_USER).trim().to_string();
+    out.identity_file = f.text(ID_GKEY).trim().to_string();
+    out.via = via_ids.get(f.combo_sel(ID_GVIA)).copied().unwrap_or(0);
+    let typed = f.text(ID_PASS);
+    let pw = if typed.is_empty() { PasswordChange::Keep } else { PasswordChange::Set(typed) };
+    Some((out, pw))
+}
+
+/// Nuovo gateway SSH: id creato.
+pub fn new_gateway(owner: HWND, store: &mut Store) -> Option<u64> {
+    let g = crate::store::Gateway { name: t!("Nuovo gateway", "New gateway").into(), port: 22, ..Default::default() };
+    let (mut g, pw) = edit_gateway(owner, store, &g, true)?;
+    g.id = store.alloc_id();
+    if let PasswordChange::Set(p) = &pw {
+        g.set_password(Some(p));
+    }
+    let id = g.id;
+    store.gateways.push(g);
+    Some(id)
+}
+
+pub fn edit_gateway_id(owner: HWND, store: &mut Store, id: u64) -> bool {
+    let Some(g) = store.gateway(id).cloned() else { return false };
+    let Some((g2, pw)) = edit_gateway(owner, store, &g, false) else { return false };
+    if let PasswordChange::Set(p) = &pw {
+        g2.set_password(Some(p));
+    }
+    if let Some(e) = store.gateways.iter_mut().find(|e| e.id == id) {
+        *e = g2;
+    }
+    true
+}
+
+pub fn delete_gateway(owner: HWND, store: &mut Store, id: u64) -> bool {
+    let Some(g) = store.gateway(id).cloned() else { return false };
+    let used = store.connections.iter().filter(|c| c.ssh_gateway == id).count();
+    let chained = store.gateways.iter().filter(|o| o.via == id).count();
+    let mut msg = tf!("Eliminare il gateway SSH «{}»?", "Delete the SSH gateway \"{}\"?", g.name);
+    if used > 0 {
+        msg.push_str(&tf!("\n\n{used} connessioni torneranno a collegarsi direttamente.", "\n\n{used} connections will go back to connecting directly."));
+    }
+    if chained > 0 {
+        msg.push_str(&tf!("\n{chained} gateway smetteranno di passare da questo.", "\n{chained} gateways will stop going through this one."));
+    }
+    if message_box(owner, &msg, "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return false;
+    }
+    store.remove_gateway(id);
+    true
+}
+
+/// Nuovo profilo di credenziali (editor): id del profilo creato.
+pub fn new_credential(owner: HWND, store: &mut Store) -> Option<u64> {
+    let c = Credential { name: t!("Nuovo profilo", "New profile").into(), ..Default::default() };
+    let (mut c, pw) = edit_credential(owner, &c, true)?;
+    c.id = store.alloc_id();
+    if let PasswordChange::Set(p) = &pw {
+        c.set_local_password(Some(p));
+    }
+    let id = c.id;
+    store.credentials.push(c);
+    Some(id)
+}
+
+/// Modifica il profilo `id`: true se è cambiato.
+pub fn edit_credential_id(owner: HWND, store: &mut Store, id: u64) -> bool {
+    let Some(c) = store.credential(id).cloned() else { return false };
+    let Some((c2, pw)) = edit_credential(owner, &c, false) else { return false };
+    match pw {
+        PasswordChange::Set(p) => c2.set_local_password(Some(&p)),
+        PasswordChange::Clear => c2.set_local_password(None),
+        PasswordChange::Keep => {}
+    }
+    if c2.source == CredSource::OnePassword {
+        c2.set_local_password(None);
+    }
+    if let Some(e) = store.credentials.iter_mut().find(|e| e.id == c2.id) {
+        *e = c2;
+    }
+    true
+}
+
+/// Elimina il profilo `id` dopo la conferma: true se eliminato.
+pub fn delete_credential(owner: HWND, store: &mut Store, id: u64) -> bool {
+    let Some(c) = store.credential(id).cloned() else { return false };
+    let used = store.connections.iter().filter(|x| store.effective_credential(x).0 == c.id).count();
+    let rules = store.rules.iter().filter(|r| r.credential == c.id).count();
+    let mut msg = tf!("Eliminare il profilo \"{}\"?", "Delete the profile \"{}\"?", c.name);
+    if used == 1 {
+        msg.push_str(t!("\n\nÈ usato da 1 connessione, che tornerà a credenziali proprie.", "\n\nIt is used by 1 connection, which will go back to its own credentials."));
+    } else if used > 1 {
+        msg.push_str(&tf!("\n\nÈ usato da {used} connessioni, che torneranno a credenziali proprie.", "\n\nIt is used by {used} connections, which will go back to their own credentials."));
+    }
+    if rules == 1 {
+        msg.push_str(t!("\n1 regola smetterà di assegnare una credenziale.", "\n1 rule will stop assigning a credential."));
+    } else if rules > 1 {
+        msg.push_str(&tf!("\n{rules} regole smetteranno di assegnare una credenziale.", "\n{rules} rules will stop assigning a credential."));
+    }
+    // Accesso API delle sorgenti vCenter: senza credenziale la sincronizzazione si ferma.
+    let vcs: Vec<String> = store.vcenters.iter().filter(|v| v.credential == c.id).map(|v| v.name.clone()).collect();
+    if !vcs.is_empty() {
+        msg.push_str(&tf!(
+            "\n\nATTENZIONE: è l'accesso API di vCenter «{}». Senza credenziale la sincronizzazione smetterà di funzionare finché non ne scegli un'altra (Sorgenti vCenter).",
+            "\n\nWARNING: it is the API access of vCenter \"{}\". Without a credential the sync will stop working until you choose another one (vCenter sources).",
+            vcs.join("», «")
+        ));
+    }
+    let gws = store.gateways.iter().filter(|g| g.credential == c.id).count();
+    if gws > 0 {
+        msg.push_str(&tf!("\n{gws} gateway SSH passeranno a utente e password propri.", "\n{gws} SSH gateways will switch to their own username and password."));
+    }
+    let flags = if vcs.is_empty() { MB_YESNO | MB_ICONQUESTION } else { MB_YESNO | MB_ICONWARNING };
+    if message_box(owner, &msg, "Omnix", flags) != IDYES {
+        return false;
+    }
+    store.remove_credential(c.id);
+    true
 }
 
 /// Editor di un profilo credenziali.

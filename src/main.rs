@@ -36,6 +36,7 @@ mod vnc;
 mod traypeek;
 mod util;
 mod vcenter;
+mod gateway;
 
 use windows::Win32::System::Ole::OleInitialize;
 use windows::Win32::UI::Controls::{InitCommonControlsEx, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX};
@@ -87,7 +88,58 @@ fn check_data() -> bool {
     }
 }
 
+/// Errori interni: messaggio, punto del codice e stack in `crash.log` (cartella locale dei dati),
+/// poi un avviso. Senza questo Windows registra solo "0xc0000409" e la causa si perde.
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let place = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let text = format!(
+            "---- {now} Omnix {} (thread {:?})
+{msg}
+  in {place}
+{bt}
+",
+            env!("CARGO_PKG_VERSION"),
+            std::thread::current().name().unwrap_or("?")
+        );
+        let path = store::Store::local_dir().join("crash.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let _ = f.write_all(text.as_bytes());
+        }
+        util::native_message_box(
+            windows::Win32::Foundation::HWND::default(),
+            &tf!(
+                "Omnix si è chiuso per un errore interno:
+
+{msg}
+({place})
+
+I dettagli sono in {}.",
+                "Omnix closed because of an internal error:
+
+{msg}
+({place})
+
+Details are in {}.",
+                path.display()
+            ),
+            "Omnix",
+            windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR | windows::Win32::UI::WindowsAndMessaging::MB_TOPMOST,
+        );
+    }));
+}
+
 fn main() {
+    install_panic_hook();
     // Modalità SSH_ASKPASS: ssh.exe rilancia questo stesso eseguibile per chiedere la password.
     if std::env::var_os("OMNIX_ASKPASS_NONCE").is_some() {
         std::process::exit(term::askpass_main());

@@ -1441,6 +1441,35 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
     m(16) | m(8) | m(0)
 }
 
+/// Domanda con pulsanti scelti dal chiamante (il primo è il principale). Esc o chiusura
+/// della finestra: IDCANCEL se tra i pulsanti, altrimenti l'ultimo.
+pub fn choice(owner: HWND, text: &str, title: &str, icon_flag: MESSAGEBOX_STYLE, buttons: &[(i32, &str)]) -> i32 {
+    const W: i32 = 520;
+    let c = pal();
+    let icon = if icon_flag == MB_ICONWARNING {
+        Some((glyph::WARNING, c.warn))
+    } else if icon_flag == MB_ICONERROR {
+        Some((glyph::ERROR, c.err))
+    } else {
+        Some((glyph::QUESTION, c.accent))
+    };
+    let cancel_id = if buttons.iter().any(|b| b.0 == IDCANCEL.0) { IDCANCEL.0 } else { buttons.last().map(|b| b.0).unwrap_or(IDCANCEL.0) };
+    let mut f = Form::new(owner, title, W, 200);
+    f.y = 24.0;
+    f.paragraph(text, icon);
+    f.buttons_custom(buttons, W);
+    f.fit_height(W);
+    f.set_command(Box::new(move |f: &Form, id, _code| {
+        f.close(if id == IDCANCEL_ { cancel_id } else { id });
+    }));
+    if let Some(first) = buttons.first() {
+        if let Some(i) = f.widgets.iter().position(|w| matches!(w.kind, Kind::Button { .. }) && w.id == first.0) {
+            f.focus.set(Some(i));
+        }
+    }
+    f.run_modal(owner, f.hwnd)
+}
+
 /// Finestra di messaggio nello stile dell'applicazione (sostituisce MessageBox).
 pub fn message(owner: HWND, text: &str, title: &str, flags: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     const W: i32 = 460;

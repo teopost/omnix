@@ -62,6 +62,13 @@ pub struct Connection {
     pub domain: String,
     /// Solo RDP: host del Remote Desktop Gateway (vuoto = nessuno).
     pub gateway: String,
+    /// Descrizione leggibile mostrata accanto al nome (es. "Datacenter Milano"). La
+    /// sincronizzazione vCenter non la tocca.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Gateway SSH da cui passare (0 = collegamento diretto).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub ssh_gateway: u64,
     /// Solo RDP: sessione console/admin.
     pub admin: bool,
     /// Solo RDP: redireziona i dischi locali.
@@ -200,6 +207,77 @@ impl Connection {
     }
 }
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Gateway SSH (jump host): server SSH da cui passare per raggiungere reti non dirette.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Gateway {
+    pub id: u64,
+    pub name: String,
+    pub host: String,
+    /// 0 = 22.
+    pub port: u16,
+    pub username: String,
+    /// Profilo di credenziali (0 = utente e password propri).
+    pub credential: u64,
+    /// File della chiave privata (vuoto = chiavi predefinite / ssh-agent).
+    pub identity_file: String,
+    /// Gateway da cui passare per raggiungere questo (0 = diretto).
+    pub via: u64,
+}
+
+impl Gateway {
+    pub fn effective_port(&self) -> u16 {
+        if self.port == 0 { 22 } else { self.port }
+    }
+    pub fn target(&self) -> String {
+        format!("omnix:gw:{}", self.id)
+    }
+    pub fn password(&self) -> Option<String> {
+        cred_read(&self.target())
+    }
+    pub fn set_password(&self, pw: Option<&str>) {
+        match pw {
+            Some(p) if !p.is_empty() => cred_write(&self.target(), &self.username, p),
+            _ => cred_delete(&self.target()),
+        }
+    }
+    /// "utente@host:porta".
+    pub fn address(&self) -> String {
+        let user = if self.username.trim().is_empty() { String::new() } else { format!("{}@", self.username.trim()) };
+        let port = if self.effective_port() == 22 { String::new() } else { format!(":{}", self.effective_port()) };
+        format!("{user}{}{port}", self.host.trim())
+    }
+}
+
+/// Connessione di uno spazio di lavoro.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct WorkspaceItem {
+    pub conn: u64,
+    /// Aperta in una finestra separata: posizione e dimensione (x, y, larghezza, altezza) in pixel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window: Option<[i32; 4]>,
+}
+
+/// Spazio di lavoro: connessioni da aprire tutte insieme.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Workspace {
+    pub id: u64,
+    pub name: String,
+    pub items: Vec<WorkspaceItem>,
+    /// Connessione della scheda attiva (0 = nessuna).
+    pub active: u64,
+    pub last_used: u64,
+    /// Compare anche nei Preferiti.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub favorite: bool,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Store {
@@ -216,12 +294,32 @@ pub struct Store {
     pub rules: Vec<crate::rules::Rule>,
     /// Accesso a 1Password (app desktop o Service Account) e vault da indicizzare.
     pub onepassword: crate::onepass::OpSettings,
+    /// Spazi di lavoro.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<Workspace>,
+    /// Gateway SSH.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<Gateway>,
+    /// Ordine scelto a mano nell'albero: per cartella ("" = radice) le voci nell'ordine voluto
+    /// ("f:<nome cartella>" o "c:<id connessione>"). Le voci non elencate seguono in ordine
+    /// alfabetico.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub order: std::collections::BTreeMap<String, Vec<String>>,
+    /// Cartelle create a mano: restano anche vuote (le altre esistono finché contengono
+    /// connessioni).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folder_list: Vec<String>,
+    /// Ordine dei Preferiti ("c:<id>" connessione, "w:<id>" spazio di lavoro).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fav_order: Vec<String>,
     /// Versione dei dati, per le migrazioni una tantum.
     pub data_version: u32,
 }
 
 /// 1 = regole automatiche (prima: credenziali per dominio nelle sorgenti vCenter).
-const DATA_VERSION: u32 = 1;
+/// 2 = credenziali, gateway e spazi di lavoro si mostrano nell'ordine salvato (riordinabile):
+///     una volta si mettono in ordine alfabetico, com'erano mostrati prima.
+const DATA_VERSION: u32 = 2;
 
 /// Stato della finestra salvato tra un avvio e l'altro.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -246,6 +344,14 @@ pub struct UiState {
     pub notify_off: bool,
     /// Niente riconnessione automatica delle sessioni RDP cadute.
     pub rdp_no_retry: bool,
+    /// File trascinati su una sessione RDP: niente incolla automatico (solo negli appunti).
+    pub rdp_drop_manual: bool,
+    /// All'avvio si riaprono le sessioni aperte alla chiusura.
+    pub reopen_last: bool,
+    /// Sessioni aperte all'ultima chiusura di Omnix ("Ultima sessione").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub last_session: Vec<WorkspaceItem>,
+    pub last_active: u64,
     /// Lingua dell'interfaccia: "it", "en" oppure "" (come Windows).
     pub lang: String,
     /// Niente controllo automatico degli aggiornamenti.
@@ -384,6 +490,11 @@ impl Store {
         if self.data_version < 1 {
             self.migrate_domain_rules();
         }
+        if self.data_version < 2 {
+            self.credentials.sort_by_key(|c| c.name.to_lowercase());
+            self.gateways.sort_by_key(|g| g.name.to_lowercase());
+            self.workspaces.sort_by_key(|w| w.name.to_lowercase());
+        }
         self.data_version = DATA_VERSION;
         true
     }
@@ -510,6 +621,27 @@ impl Store {
         self.credentials.iter().find(|c| c.id == id)
     }
 
+    pub fn gateway(&self, id: u64) -> Option<&Gateway> {
+        if id == 0 {
+            return None;
+        }
+        self.gateways.iter().find(|g| g.id == id)
+    }
+
+    /// Elimina un gateway: le connessioni e i gateway che lo usavano tornano diretti.
+    pub fn remove_gateway(&mut self, id: u64) {
+        if let Some(g) = self.gateway(id) {
+            g.set_password(None);
+        }
+        self.gateways.retain(|g| g.id != id);
+        for g in self.gateways.iter_mut().filter(|g| g.via == id) {
+            g.via = 0;
+        }
+        for c in self.connections.iter_mut().filter(|c| c.ssh_gateway == id) {
+            c.ssh_gateway = 0;
+        }
+    }
+
     pub fn remove_credential(&mut self, id: u64) {
         if let Some(c) = self.credential(id) {
             c.set_local_password(None);
@@ -521,6 +653,9 @@ impl Store {
         for v in self.vcenters.iter_mut().filter(|v| v.credential == id) {
             v.credential = 0;
         }
+        for g in self.gateways.iter_mut().filter(|g| g.credential == id) {
+            g.credential = 0;
+        }
         for r in self.rules.iter_mut().filter(|r| r.credential == id) {
             r.credential = 0;
         }
@@ -531,6 +666,10 @@ impl Store {
             c.set_password(None);
         }
         self.connections.retain(|c| c.id != id);
+        for w in &mut self.workspaces {
+            w.items.retain(|i| i.conn != id);
+        }
+        self.ui.last_session.retain(|i| i.conn != id);
     }
 }
 

@@ -188,7 +188,7 @@ pub fn scp_args(conn: &Connection, files: &[PathBuf], dir: &str) -> Vec<String> 
 }
 
 /// Avvia l'upload in background; esito nella barra di stato.
-pub fn scp_upload(notify: HWND, conn: Connection, askpass: AskPass, files: Vec<PathBuf>, dir: String) {
+pub fn scp_upload(notify: HWND, conn: Connection, askpass: AskPass, files: Vec<PathBuf>, dir: String, gw: Option<crate::gateway::Spec>) {
     let notify = notify.0 as isize;
     std::thread::spawn(move || {
         let size: u64 = files.iter().map(|f| total_size(f)).sum();
@@ -198,7 +198,15 @@ pub fn scp_upload(notify: HWND, conn: Connection, askpass: AskPass, files: Vec<P
         let scp = Path::new(&ssh).with_file_name("scp.exe");
         let scp = if scp.exists() { scp.display().to_string() } else { "scp.exe".to_string() };
         let mut cmd = std::process::Command::new(scp);
-        cmd.creation_flags(0x0800_0000).args(scp_args(&conn, &files, &dir)).stdin(std::process::Stdio::null());
+        cmd.creation_flags(0x0800_0000).stdin(std::process::Stdio::null());
+        if let Some(g) = &gw {
+            // Gateway SSH: stessa configurazione della sessione.
+            if let Ok(conf) = g.write_conf() {
+                cmd.args(["-F", &conf, "-J", &g.alias]);
+                cmd.env("OMNIX_ASKPASS_HOPS", g.hops_env());
+            }
+        }
+        cmd.args(scp_args(&conn, &files, &dir));
         if let Ok(exe) = std::env::current_exe() {
             let nonce = format!("scp-{}-{}", std::process::id(), conn.id);
             cmd.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env("OMNIX_ASKPASS_NONCE", nonce);

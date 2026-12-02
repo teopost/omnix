@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "omnix"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "alacritty_terminal",
  "miniz_oxide",

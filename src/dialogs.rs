@@ -89,6 +89,37 @@ fn apply_proto(f: &Form, p: Protocol, g_rdp: usize, g_ssh: usize, g_rdp_cred: us
 /// Credenziali VNC (il server le chiede e non ce ne sono di salvate, oppure sono state
 /// rifiutate). `login`: servono utente e password dell'account (Condivisione schermo di macOS),
 /// altrimenti solo la password VNC. Restituisce utente, password e se salvarle.
+/// Chiede un nome (es. spazio di lavoro). None = annullato.
+pub fn ask_name(owner: HWND, title: &str, label: &str, initial: &str) -> Option<String> {
+    ask_text(owner, title, label, initial, false, "")
+}
+
+/// Chiede un testo; `allow_empty`: OK anche con il campo vuoto. None = annullato.
+pub fn ask_text(owner: HWND, title: &str, label: &str, initial: &str, allow_empty: bool, note: &str) -> Option<String> {
+    const W: i32 = 480;
+    let mut f = Form::new(owner, title, W, 160);
+    let e = f.row_edit(label, ID_NAME, initial, 0);
+    if !note.is_empty() {
+        f.note_line(note);
+    }
+    f.buttons("OK", W);
+    f.fit_height(W);
+    send(e, EM_SETSEL, 0, -1);
+    f.set_command(Box::new(move |f: &Form, id, _code| match id {
+        IDOK_ => {
+            if allow_empty || !f.text(ID_NAME).trim().is_empty() {
+                f.close(IDOK_)
+            }
+        }
+        IDCANCEL_ => f.close(IDCANCEL_),
+        _ => {}
+    }));
+    if f.run_modal(owner, e) != IDOK_ {
+        return None;
+    }
+    Some(f.text(ID_NAME).trim().to_string())
+}
+
 pub fn ask_vnc_password(owner: HWND, conn: &Connection, allow_save: bool, wrong: bool, login: bool) -> Option<(String, String, bool)> {
     const W: i32 = 460;
     let title = if login { tf!("Accesso al Mac - {}", "Sign in to the Mac - {}", conn.display_name()) } else { tf!("Password VNC - {}", "VNC password - {}", conn.display_name()) };
@@ -128,7 +159,7 @@ pub fn ask_vnc_password(owner: HWND, conn: &Connection, allow_save: bool, wrong:
     Some((user, f.text(ID_PASS), allow_save && f.checked(ID_SAVE)))
 }
 
-fn browse_key(owner: HWND) -> Option<String> {
+pub(crate) fn browse_key(owner: HWND) -> Option<String> {
     use windows::Win32::UI::Controls::Dialogs::*;
     let mut buf = vec![0u16; 1024];
     let filter: Vec<u16> = t!("Chiavi private\0*.*\0\0", "Private keys\0*.*\0\0").encode_utf16().collect();
@@ -165,6 +196,7 @@ pub fn edit_connection(
     auto_hint: &str,
     term: &crate::termstyle::TermStyle,
     op_index: &crate::onepass::OpIndex,
+    gws: &(Vec<String>, Vec<u64>),
 ) -> Option<(Connection, PasswordChange)> {
     const W: i32 = 560;
     let mut f = Form::new(owner, title, W, 480);
@@ -177,6 +209,8 @@ pub fn edit_connection(
     // --- Generale
     let p_gen = f.begin_group();
     let name = f.row_edit(t!("Nome", "Name"), ID_NAME, &conn.name, 0);
+    let de = f.row_edit(t!("Descrizione", "Description"), ID_DESC, &conn.description, 0);
+    set_cue(de, t!("es. Datacenter Milano (mostrata accanto al nome)", "e.g. Milan datacenter (shown next to the name)"));
     let group_refs: Vec<&str> = groups.iter().map(|s| s.as_str()).collect();
     let g = f.row_combo(t!("Cartella", "Folder"), ID_GROUP, &group_refs, 0, true);
     set_text(g, &conn.group);
@@ -185,6 +219,7 @@ pub fn edit_connection(
     let h = f.row_edit("Host", ID_HOST, &conn.host, 0);
     set_cue(h, t!("nome DNS o indirizzo IP", "DNS name or IP address"));
     f.row_edit(t!("Porta", "Port"), ID_PORT, &conn.effective_port().to_string(), ES_NUMBER as u32);
+    f.row_combo_s(t!("Gateway SSH", "SSH gateway"), ID_SSHGW, &gws.0, gws.1.iter().position(|&i| i == conn.ssh_gateway).unwrap_or(0));
     if conn.vm.is_some() {
         f.note_line(t!(
             "Importata da vCenter: nome, cartella, protocollo e host li decide la sincronizzazione (Sorgenti vCenter › Raggruppa per).",
@@ -373,9 +408,11 @@ pub fn edit_connection(
         c.host = f.text(ID_HOST).trim().to_string();
     }
     c.port = f.text(ID_PORT).trim().parse().unwrap_or(c.protocol.default_port());
+    c.description = f.text(ID_DESC).trim().to_string();
     c.username = f.text(ID_USER).trim().to_string();
     c.domain = f.text(ID_DOMAIN).trim().to_string();
     c.gateway = f.text(ID_GATEWAY).trim().to_string();
+    c.ssh_gateway = gws.1.get(f.combo_sel(ID_SSHGW)).copied().unwrap_or(0);
     c.admin = f.checked(ID_ADMIN);
     c.redirect_drives = f.checked(ID_DRIVES);
     c.redirect_clipboard = f.checked(if c.protocol == Protocol::Vnc { ID_VNC_CLIP } else { ID_CLIP });
@@ -420,24 +457,43 @@ pub fn edit_connection(
 /// Esito della richiesta di accesso.
 pub enum Login {
     /// Utente e password inseriti a mano.
-    Manual { user: String, password: String, save: bool },
+    /// `own_default`: la connessione usa da ora utente e password propri (non più le regole).
+    Manual { user: String, password: String, save: bool, own_default: bool },
     /// Profilo di credenziali salvato; `make_default` = associalo alla connessione.
     Profile { id: u64, make_default: bool },
+    /// Elemento 1Password; `make_default` = collegalo alla connessione.
+    OnePassword { link: crate::onepass::OpLink, make_default: bool },
 }
 
 const ID_LOGIN_CRED: i32 = 130;
 const ID_DEFAULT: i32 = 131;
+const ID_SSHGW: i32 = 132;
+const ID_DESC: i32 = 133;
+const ID_OWNDEF: i32 = 135;
 
-/// Chiede come accedere a una connessione RDP senza password: credenziale salvata
-/// (eventualmente da rendere predefinita) oppure utente e password.
+/// Chiede come accedere a una connessione RDP senza password, con lo stesso campo «Profilo»
+/// delle proprietà della connessione: elemento 1Password, utente e password, oppure un profilo
+/// di credenziali (1Password e profili eventualmente da rendere predefiniti).
 /// `creds`: voci e id dei profili (indice 0 = "inserisci utente e password").
-pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<String>, Vec<u64>)) -> Option<Login> {
-    const W: i32 = 480;
-    let mut f = Form::new(owner, &tf!("Accesso a {}", "Sign in to {}", conn.display_name()), W, 260);
-    let has_profiles = creds.1.len() > 1;
-    if has_profiles {
-        f.row_combo_s(t!("Credenziale", "Credential"), ID_LOGIN_CRED, &creds.0, 0);
-    }
+pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<String>, Vec<u64>), op_index: &crate::onepass::OpIndex) -> Option<Login> {
+    const W: i32 = 520;
+    // Voci come nelle proprietà: 0 = automatica (regole), 1 = elemento 1Password,
+    // 2 = utente e password propri, 3.. = profili.
+    const SEL_AUTO: usize = 0;
+    const SEL_OP: usize = 1;
+    const SEL_OWN: usize = 2;
+    let mut f = Form::new(owner, &tf!("Accesso a {}", "Sign in to {}", conn.display_name()), W, 300);
+    let mut items = vec![
+        t!("Automatica (regole)", "Automatic (rules)").to_string(),
+        t!("Elemento 1Password", "1Password item").to_string(),
+        t!("Utente e password propri", "Own username and password").to_string(),
+    ];
+    items.extend(creds.0.iter().skip(1).cloned());
+    f.row_combo_s(t!("Profilo", "Profile"), ID_LOGIN_CRED, &items, SEL_AUTO);
+    let op_label = |l: &Option<crate::onepass::OpLink>| l.as_ref().map(|l| l.label()).unwrap_or_default();
+    let ope = f.row_edit_button("1Password", ID_OPITEM, &op_label(&conn.op_link), ID_OPBTN);
+    send(ope, EM_SETREADONLY, 1, 0);
+    set_cue(ope, t!("nessun elemento: «…» per sceglierlo dal vault", "no item: \"…\" to pick it from the vault"));
     let top = f.y();
     let g_manual = f.begin_group();
     let user = if conn.domain.is_empty() { conn.username.clone() } else { format!("{}\\{}", conn.domain, conn.username) };
@@ -447,29 +503,67 @@ pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<
     if allow_save {
         f.row_check(t!("Salva la password per questa connessione", "Save the password for this connection"), ID_SAVE, false);
     }
+    if conn.id != 0 {
+        f.row_check(t!("Usa sempre utente e password propri (senza regole)", "Always use own username and password (no rules)"), ID_OWNDEF, true);
+    }
     f.end_group();
     let bottom_manual = f.y();
     f.set_y(top);
     let g_profile = f.begin_group();
     if conn.id != 0 {
-        f.row_check(t!("Usa come predefinita per questa connessione", "Use as default for this connection"), ID_DEFAULT, false);
-        f.note_line(t!("La connessione userà sempre questo profilo, anche dopo le sincronizzazioni vCenter.", "The connection will always use this profile, even after vCenter syncs."));
+        f.row_check(t!("Usa come predefinita per questa connessione", "Use as default for this connection"), ID_DEFAULT, true);
+        f.note_line(t!(
+            "La connessione userà sempre questa scelta (come nelle sue proprietà), anche dopo le sincronizzazioni vCenter.",
+            "The connection will always use this choice (as in its properties), even after vCenter syncs."
+        ));
     } else {
-        f.note_line(t!("Connessione rapida: il profilo viene usato solo per questa volta.", "Quick connect: the profile is used only this time."));
+        f.note_line(t!("Connessione rapida: la scelta vale solo per questa volta.", "Quick connect: the choice applies only this time."));
     }
     f.end_group();
     f.set_y(bottom_manual.max(f.y()));
     f.buttons(t!("Connetti", "Connect"), W);
     f.fit_height(W);
-    f.show_group(g_profile, false);
+    let apply = move |f: &Form, sel: usize| {
+        // Automatica e credenziali proprie: utente e password (come nelle proprietà).
+        let manual = sel == SEL_AUTO || sel == SEL_OWN;
+        f.show_group(g_manual, manual);
+        f.show_group(g_profile, !manual);
+        f.enable(ID_OWNDEF, sel == SEL_OWN);
+        f.enable(ID_OPITEM, sel == SEL_OP);
+        f.enable(ID_OPBTN, sel == SEL_OP);
+    };
+    apply(&f, SEL_AUTO);
 
+    let op_sel = std::rc::Rc::new(std::cell::RefCell::new(conn.op_link.clone()));
+    let op2 = op_sel.clone();
+    let idx2 = op_index.clone();
+    let conn2 = conn.clone();
     f.set_command(Box::new(move |f: &Form, id, code| match id {
         ID_LOGIN_CRED if code == CBN_SELCHANGE => {
-            let profile = f.combo_sel(ID_LOGIN_CRED) != 0;
-            f.show_group(g_manual, !profile);
-            f.show_group(g_profile, profile);
+            let sel = f.combo_sel(ID_LOGIN_CRED);
+            apply(f, sel);
+            // "Elemento 1Password" senza elemento: si apre subito la scelta (come nelle proprietà).
+            if sel == SEL_OP && op2.borrow().is_none() {
+                if let Some(Some(l)) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), None) {
+                    set_text(f.item(ID_OPITEM), &l.label());
+                    *op2.borrow_mut() = Some(l);
+                }
+            }
         }
-        IDOK_ => f.close(IDOK_),
+        ID_OPBTN => {
+            let cur = op2.borrow().clone();
+            if let Some(choice) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), cur.as_ref()) {
+                set_text(f.item(ID_OPITEM), &op_label(&choice));
+                *op2.borrow_mut() = choice;
+            }
+        }
+        IDOK_ => {
+            if f.combo_sel(ID_LOGIN_CRED) == SEL_OP && op2.borrow().is_none() {
+                message_box(f.hwnd, t!("Scegli l'elemento 1Password con il pulsante «…», oppure un altro profilo.", "Pick the 1Password item with the \"…\" button, or another profile."), "Omnix", MB_ICONWARNING);
+                return;
+            }
+            f.close(IDOK_);
+        }
         IDCANCEL_ => f.close(IDCANCEL_),
         _ => {}
     }));
@@ -477,9 +571,15 @@ pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<
     if f.run_modal(owner, focus) != IDOK_ {
         return None;
     }
-    let sel = if has_profiles { f.combo_sel(ID_LOGIN_CRED) } else { 0 };
-    if sel != 0 {
-        return Some(Login::Profile { id: creds.1[sel], make_default: conn.id != 0 && f.checked(ID_DEFAULT) });
+    let make_default = conn.id != 0 && f.checked(ID_DEFAULT);
+    match f.combo_sel(ID_LOGIN_CRED) {
+        SEL_OP => op_sel.borrow().clone().map(|link| Login::OnePassword { link, make_default }),
+        sel @ (SEL_AUTO | SEL_OWN) => Some(Login::Manual {
+            user: f.text(ID_USER).trim().to_string(),
+            password: f.text(ID_PASS),
+            save: allow_save && f.checked(ID_SAVE),
+            own_default: sel == SEL_OWN && conn.id != 0 && f.checked(ID_OWNDEF),
+        }),
+        n => creds.1.get(n - 2).map(|&id| Login::Profile { id, make_default }),
     }
-    Some(Login::Manual { user: f.text(ID_USER).trim().to_string(), password: f.text(ID_PASS), save: allow_save && f.checked(ID_SAVE) })
 }

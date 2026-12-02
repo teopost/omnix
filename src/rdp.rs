@@ -22,14 +22,100 @@ use crate::store::Connection;
 use crate::util::*;
 
 const WM_RDP_EVENT: u32 = WM_APP + 1;
+/// Tunnel SSH aperto (o fallito): lParam = Box<Result<Tunnel, String>>.
+const WM_RDP_TUNNEL: u32 = WM_APP + 5;
 const TIMER_RESIZE: usize = 1;
 /// Riconnessione automatica: conto alla rovescia (ogni secondo).
 const TIMER_RETRY: usize = 2;
+/// Incolla automatico dopo un drop di file: clic nel punto di rilascio, poi Ctrl+V.
+const TIMER_PASTE_CLICK: usize = 3;
+const TIMER_PASTE_KEYS: usize = 4;
+/// Ricontrollo periodico delle finestre interne del controllo (ne crea di nuove anche dopo
+/// l'accesso, es. al cambio di risoluzione): devono tutte accettare il drop di file.
+const TIMER_HOOK: usize = 5;
 /// Intervallo tra un tentativo e l'altro e durata massima dei tentativi.
 const RETRY_EVERY_SECS: u64 = 15;
 const RETRY_FOR_SECS: u64 = 15 * 60;
 
 static AUTO_RECONNECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+static DROP_PASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// File trascinati sulla sessione: incollati subito nel punto di rilascio (clic + Ctrl+V),
+/// altrimenti restano negli appunti e l'utente preme Ctrl+V.
+pub fn set_drop_paste(on: bool) {
+    DROP_PASTE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Accetta il drop di file anche se Omnix gira come amministratore (UIPI blocca i messaggi
+/// che arrivano da Esplora file, che non è elevato).
+fn allow_drop(hwnd: HWND) {
+    unsafe {
+        windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+        for m in [WM_DROPFILES, WM_COPYDATA, 0x0049 /* WM_COPYGLOBALDATA */] {
+            let _ = ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, None);
+        }
+    }
+}
+
+/// Registro del drag & drop di file (sempre attivo, piccolo): `rdp-drop.log` nella cartella
+/// locale dei dati. Solo eventi, mai contenuti o password.
+fn drop_log(msg: &str) {
+    use std::io::Write;
+    let p = crate::store::Store::local_dir().join("rdp-drop.log");
+    // Non cresce all'infinito: oltre 256 KB si riparte da capo.
+    if std::fs::metadata(&p).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+        let _ = std::fs::remove_file(&p);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let _ = writeln!(f, "{:02}/{:02} {:02}:{:02}:{:02}.{:03} {msg}", t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    }
+}
+
+/// Porta in primo piano la finestra che contiene `hwnd` (dopo un drop da Esplora file il primo
+/// piano è ancora suo: senza focus la sessione RDP ignora clic e tasti inviati).
+fn bring_to_front(hwnd: HWND) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+    unsafe {
+        let top = GetAncestor(hwnd, GA_ROOT);
+        if GetForegroundWindow() == top {
+            return true;
+        }
+        // Un tasto Alt "vuoto" sblocca SetForegroundWindow (regola del primo piano di Windows).
+        keybd_event(VK_MENU.0 as u8, 0, Default::default(), 0);
+        keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+        let ok = SetForegroundWindow(top).as_bool();
+        ok && GetForegroundWindow() == top
+    }
+}
+
+/// IMsRdpClientNonScriptable: SendKeys manda scancode alla sessione remota.
+const IID_IMSRDP_NONSCRIPTABLE: GUID = GUID::from_u128(0xB3378D90_0728_45C7_8ED7_B6159FB92219);
+
+fn send_keys(ctrl: &IUnknown, keys: &[(u16, bool)]) -> bool {
+    unsafe {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let hr = ctrl.query(&IID_IMSRDP_NONSCRIPTABLE, &mut p);
+        if hr.is_err() || p.is_null() {
+            log(&format!("QI IMsRdpClientNonScriptable: {hr:?}"));
+            return false;
+        }
+        let nonscr = IUnknown::from_raw(p);
+        // vtable: [0..2] IUnknown, [3..12] IMsTscNonScriptable, [13] NotifyRedirectDeviceChange,
+        // [14] SendKeys(long numKeys, VARIANT_BOOL* pbArrayKeyUp, long* plKeyData)
+        type SendFn = unsafe extern "system" fn(*mut c_void, i32, *mut i16, *mut i32) -> HRESULT;
+        let vtbl = *(p as *const *const usize);
+        let f: SendFn = std::mem::transmute(*vtbl.add(14));
+        let mut up: Vec<i16> = keys.iter().map(|k| if k.1 { -1 } else { 0 }).collect();
+        let mut data: Vec<i32> = keys.iter().map(|k| k.0 as i32).collect();
+        let hr = f(nonscr.as_raw(), keys.len() as i32, up.as_mut_ptr(), data.as_mut_ptr());
+        if hr.is_err() {
+            log(&format!("SendKeys: {hr:?}"));
+        }
+        hr.is_ok()
+    }
+}
 
 /// Riconnessione automatica delle sessioni RDP cadute (es. riavvio della VM).
 pub fn set_auto_reconnect(on: bool) {
@@ -458,6 +544,12 @@ pub struct RdpSession {
     /// Riconnessione automatica in corso e pulsante per interromperla.
     retry: Option<Retry>,
     cancel: crate::gfx::R,
+    /// Punto (schermo) dove sono stati rilasciati i file da incollare.
+    paste_at: Option<POINT>,
+    /// Gateway SSH: la connessione passa da un tunnel locale.
+    gw: Option<crate::gateway::Spec>,
+    tunnel: Option<crate::gateway::Tunnel>,
+    tunnel_busy: bool,
 }
 
 const CLASS: PCWSTR = windows::core::w!("OmnixRdpHost");
@@ -495,6 +587,10 @@ impl RdpSession {
             button: crate::gfx::R::default(),
             retry: None,
             cancel: crate::gfx::R::default(),
+            paste_at: None,
+            gw: None,
+            tunnel: None,
+            tunnel_busy: false,
         });
         unsafe {
             let hwnd = CreateWindowExW(
@@ -513,7 +609,7 @@ impl RdpSession {
             )
             .unwrap_or_default();
             s.hwnd = hwnd;
-            windows::Win32::UI::Shell::DragAcceptFiles(hwnd, true);
+            allow_drop(hwnd);
         }
         s
     }
@@ -523,7 +619,41 @@ impl RdpSession {
     }
 
     /// Crea il controllo ActiveX (se serve), lo configura e avvia la connessione.
+    pub fn set_gateway(&mut self, gw: Option<crate::gateway::Spec>) {
+        self.gw = gw;
+    }
+
     pub fn connect(&mut self) {
+        // Gateway SSH: prima il tunnel (in un thread: può chiedere la password), poi si torna qui.
+        if let Some(spec) = self.gw.clone() {
+            if !self.tunnel.as_mut().is_some_and(|t| t.alive()) {
+                self.tunnel = None;
+                if self.tunnel_busy {
+                    return;
+                }
+                self.destroy_control();
+                self.tunnel_busy = true;
+                self.state = RdpState::Connecting;
+                self.message = tf!("Apertura del tunnel SSH via «{}»…", "Opening the SSH tunnel via \"{}\"…", spec.label);
+                let hwnd = self.hwnd.0 as isize;
+                let host = self.conn.host.trim().to_string();
+                let port = self.conn.effective_port();
+                std::thread::spawn(move || {
+                    let r = Box::new(crate::gateway::open_tunnel(&spec, &host, port));
+                    let p = Box::into_raw(r);
+                    unsafe {
+                        if PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_RDP_TUNNEL, WPARAM(0), LPARAM(p as isize)).is_err() {
+                            drop(Box::from_raw(p));
+                        }
+                    }
+                });
+                unsafe {
+                    let _ = InvalidateRect(Some(self.hwnd), None, true);
+                }
+                notify_main(self.hwnd, self.id, SessionEvent::StateChanged);
+                return;
+            }
+        }
         self.destroy_control();
         let Some(atl) = atl() else {
             self.fail(t!("atl.dll non disponibile: impossibile ospitare il controllo RDP.", "atl.dll is not available: cannot host the RDP control."));
@@ -557,9 +687,7 @@ impl RdpSession {
             let Ok(ax) = ax else { continue };
             let mut p: *mut c_void = std::ptr::null_mut();
             let hr = unsafe { (atl.get_control)(ax, &mut p) };
-            unsafe {
-                windows::Win32::UI::Shell::DragAcceptFiles(ax, true);
-            }
+            allow_drop(ax);
             if hr.is_ok() && !p.is_null() {
                 let unk = unsafe { IUnknown::from_raw(p) };
                 // Verifica che l'interfaccia esponga davvero le proprietà che servono.
@@ -610,7 +738,12 @@ impl RdpSession {
             set_password_native(&ctrl, pw);
         }
         let c = &self.conn;
-        put(&d, "Server", Arg::Str(c.host.trim()));
+        // Con il gateway SSH ci si collega al capo locale del tunnel.
+        let (server, port) = match &self.tunnel {
+            Some(t) => ("127.0.0.1".to_string(), t.port),
+            None => (c.host.trim().to_string(), c.effective_port()),
+        };
+        put(&d, "Server", Arg::Str(&server));
         if !c.username.is_empty() {
             put(&d, "UserName", Arg::Str(&c.username));
         }
@@ -620,10 +753,11 @@ impl RdpSession {
         put(&d, "DesktopWidth", Arg::I32(cw));
         put(&d, "DesktopHeight", Arg::I32(ch));
         put(&d, "ColorDepth", Arg::I32(32));
-        put(&d, "ConnectingText", Arg::Str(&tf!("Connessione a {}…", "Connecting to {}…", c.host)));
+        let via = self.gw.as_ref().map(|g| tf!(" via «{}»", " via \"{}\"", g.label)).unwrap_or_default();
+        put(&d, "ConnectingText", Arg::Str(&tf!("Connessione a {}{via}…", "Connecting to {}{via}…", c.host)));
 
         if let Some(adv) = advanced(&d, "AdvancedSettings", 9) {
-            put(&adv, "RDPPort", Arg::I32(c.effective_port() as i32));
+            put(&adv, "RDPPort", Arg::I32(port as i32));
             put(&adv, "EnableCredSspSupport", Arg::Bool(true));
             put(&adv, "AuthenticationLevel", Arg::I32(2));
             put(&adv, "EnableAutoReconnect", Arg::Bool(true));
@@ -740,6 +874,14 @@ impl RdpSession {
     /// (il canale appunti di RDP trasferisce anche i file, come con mstsc).
     pub fn on_drop(&mut self, files: Vec<std::path::PathBuf>) {
         use crate::transfer::{post_status, Kind};
+        drop_log(&format!(
+            "drop: {} file, connessione {} ({:?}), appunti redirezionati={}, incolla automatico={}",
+            files.len(),
+            self.conn.id,
+            self.state,
+            self.conn.redirect_clipboard,
+            DROP_PASTE.load(std::sync::atomic::Ordering::Relaxed)
+        ));
         if files.is_empty() {
             return;
         }
@@ -760,26 +902,119 @@ impl RdpSession {
             post_status(me, t!("Sessione RDP non connessa: impossibile copiare i file.", "The RDP session is not connected: cannot copy files.").into(), Kind::Error);
             return;
         }
-        match crate::transfer::files_to_clipboard(self.hwnd, &files) {
+        let r = crate::transfer::files_to_clipboard(self.hwnd, &files);
+        drop_log(&format!("appunti: {}", match &r { Ok(()) => "ok".to_string(), Err(e) => format!("errore {e}") }));
+        match r {
             Ok(()) => {
-                let what = if files.len() == 1 { t!("1 file pronto", "1 file ready").to_string() } else { tf!("{} file pronti", "{} files ready", files.len()) };
-                post_status(me, tf!(
-                        "{what}: premi Ctrl+V nella sessione remota (Esplora file o desktop) per incollarli.",
-                        "{what}: press Ctrl+V in the remote session (File Explorer or desktop) to paste."
-                    ), Kind::Ok);
+                let what = if files.len() == 1 { t!("1 file", "1 file").to_string() } else { tf!("{} file", "{} files", files.len()) };
+                let front = bring_to_front(self.hwnd);
                 self.focus();
+                drop_log(&format!("primo piano: {front}"));
+                let mut pt = POINT::default();
+                if DROP_PASTE.load(std::sync::atomic::Ordering::Relaxed) && unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    // Si lascia il tempo agli appunti remoti di ricevere l'elenco dei formati.
+                    self.paste_at = Some(pt);
+                    unsafe {
+                        SetTimer(Some(self.hwnd), TIMER_PASTE_CLICK, 400, None);
+                    }
+                    post_status(me, tf!(
+                            "{what}: copia nella sessione remota in corso (incollati dove li hai rilasciati). Se non parte, premi Ctrl+V nella cartella remota.",
+                            "{what}: copying to the remote session (pasted where you dropped them). If it does not start, press Ctrl+V in the remote folder."
+                        ), Kind::Ok);
+                } else {
+                    post_status(me, tf!(
+                            "{what} pronti: premi Ctrl+V nella sessione remota (Esplora file o desktop) per incollarli.",
+                            "{what} ready: press Ctrl+V in the remote session (File Explorer or desktop) to paste."
+                        ), Kind::Ok);
+                }
             }
             Err(e) => post_status(me, tf!("Impossibile preparare i file: {e}", "Could not prepare the files: {e}"), Kind::Error),
         }
     }
 
+    /// Finestra interna del controllo che riceve mouse e tastiera (IHWindowClass).
+    fn input_window(&self) -> Option<HWND> {
+        unsafe extern "system" fn find_ih(child: HWND, lp: LPARAM) -> windows::core::BOOL {
+            unsafe {
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(child, &mut buf) as usize;
+                if String::from_utf16_lossy(&buf[..n]) == "IHWindowClass" && IsWindowVisible(child).as_bool() {
+                    *(lp.0 as *mut HWND) = child;
+                    return FALSE;
+                }
+            }
+            TRUE
+        }
+        if self.ax.is_invalid() {
+            return None;
+        }
+        let mut found = HWND::default();
+        unsafe {
+            let _ = EnumChildWindows(Some(self.ax), Some(find_ih), LPARAM(&mut found as *mut HWND as isize));
+        }
+        (!found.is_invalid()).then_some(found)
+    }
+
+    /// Primo passo dell'incolla automatico: clic remoto nel punto di rilascio (sceglie la
+    /// cartella o il desktop di destinazione).
+    fn paste_click(&mut self) {
+        let (Some(pt), Some(ih)) = (self.paste_at, self.input_window()) else {
+            drop_log(&format!("clic: finestra di input non trovata (punto {:?})", self.paste_at.map(|p| (p.x, p.y))));
+            self.paste_at = None;
+            return;
+        };
+        drop_log(&format!("clic: punto schermo ({}, {})", pt.x, pt.y));
+        let mut p = pt;
+        unsafe {
+            let _ = ScreenToClient(ih, &mut p);
+            let lp = LPARAM(((p.y as u16 as isize) << 16) | (p.x as u16 as isize));
+            let _ = PostMessageW(Some(ih), WM_MOUSEMOVE, WPARAM(0), lp);
+            let _ = PostMessageW(Some(ih), WM_LBUTTONDOWN, WPARAM(0x0001 /* MK_LBUTTON */), lp);
+            let _ = PostMessageW(Some(ih), WM_LBUTTONUP, WPARAM(0), lp);
+            SetTimer(Some(self.hwnd), TIMER_PASTE_KEYS, 250, None);
+        }
+    }
+
+    /// Secondo passo: Ctrl+V nella sessione remota.
+    fn paste_keys(&mut self) {
+        if self.paste_at.take().is_none() || self.state != RdpState::Connected {
+            return;
+        }
+        const CTRL: u16 = 0x1D;
+        const V: u16 = 0x2F;
+        let keys = [(CTRL, false), (V, false), (V, true), (CTRL, true)];
+        let sent = self.disp.as_ref().and_then(|d| d.cast::<IUnknown>().ok()).is_some_and(|u| send_keys(&u, &keys));
+        drop_log(&format!("Ctrl+V: SendKeys={sent}, primo piano={}", unsafe { GetForegroundWindow() == GetAncestor(self.hwnd, GA_ROOT) }));
+        if !sent {
+            // Ripiego: tasti inviati alla finestra di input del controllo.
+            if let Some(ih) = self.input_window() {
+                unsafe {
+                    for (sc, up) in keys {
+                        let vk = if sc == CTRL { 0x11 } else { 0x56 };
+                        let lp = 1 | ((sc as isize) << 16) | if up { 0xC000_0000u32 as isize } else { 0 };
+                        let _ = PostMessageW(Some(ih), if up { WM_KEYUP } else { WM_KEYDOWN }, WPARAM(vk), LPARAM(lp));
+                    }
+                }
+            }
+        }
+    }
+
     /// Il controllo RDP crea finestre interne proprie: si abilita il drop anche su quelle e
-    /// si inoltra WM_DROPFILES al contenitore.
+    /// si inoltra WM_DROPFILES al contenitore. Si ripete dopo riconnessioni e ridimensionamenti
+    /// (il controllo può creare finestre nuove).
     fn hook_drop_targets(&self) {
         unsafe extern "system" fn enum_cb(child: HWND, lp: LPARAM) -> windows::core::BOOL {
             unsafe {
-                windows::Win32::UI::Shell::DragAcceptFiles(child, true);
-                let _ = windows::Win32::UI::Shell::SetWindowSubclass(child, Some(drop_forward), 0xD0, lp.0 as usize);
+                let mine = GetWindowThreadProcessId(child, None) == windows::Win32::System::Threading::GetCurrentThreadId();
+                if mine {
+                    allow_drop(child);
+                    let _ = windows::Win32::UI::Shell::SetWindowSubclass(child, Some(drop_forward), 0xD0, lp.0 as usize);
+                } else {
+                    // Finestre dei thread interni del controllo (schermo remoto, input): non si
+                    // possono agganciare e il file lo ignorerebbero. Senza WS_EX_ACCEPTFILES
+                    // Windows consegna il drop alla prima finestra madre che lo accetta (nostra).
+                    windows::Win32::UI::Shell::DragAcceptFiles(child, false);
+                }
             }
             TRUE
         }
@@ -872,6 +1107,7 @@ impl RdpSession {
                 self.stop_retry();
                 unsafe {
                     SetTimer(Some(self.hwnd), TIMER_RESIZE, 200, None);
+                    SetTimer(Some(self.hwnd), TIMER_HOOK, 2000, None);
                 }
                 self.hook_drop_targets();
             }
@@ -955,6 +1191,7 @@ impl RdpSession {
             let mut msg = match self.state {
                 RdpState::Disconnected if self.message.is_empty() => t!("Non connesso.", "Not connected.").to_string(),
                 RdpState::Disconnected => self.message.clone(),
+                _ if !self.message.is_empty() => self.message.clone(),
                 _ => tf!("Connessione a {} in corso…", "Connecting to {}…", self.conn.host),
             };
             if let Some(r) = &self.retry {
@@ -1052,10 +1289,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_TIMER if wp.0 == TIMER_RESIZE => {
                 let _ = KillTimer(Some(hwnd), TIMER_RESIZE);
                 s.apply_resolution();
+                s.hook_drop_targets();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_PASTE_CLICK => {
+                let _ = KillTimer(Some(hwnd), TIMER_PASTE_CLICK);
+                s.paste_click();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_HOOK => {
+                if s.state == RdpState::Connected {
+                    s.hook_drop_targets();
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_HOOK);
+                }
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_PASTE_KEYS => {
+                let _ = KillTimer(Some(hwnd), TIMER_PASTE_KEYS);
+                s.paste_keys();
                 LRESULT(0)
             }
             WM_RDP_EVENT => {
                 s.on_event(wp.0, lp.0);
+                LRESULT(0)
+            }
+            WM_RDP_TUNNEL => {
+                let r = *Box::from_raw(lp.0 as *mut Result<crate::gateway::Tunnel, String>);
+                s.tunnel_busy = false;
+                match r {
+                    Ok(t) => {
+                        s.tunnel = Some(t);
+                        s.message.clear();
+                        s.connect();
+                    }
+                    Err(e) => s.fail(&e),
+                }
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),

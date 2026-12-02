@@ -24,6 +24,7 @@ const ID_REINDEX: i32 = 606;
 const ID_MATCH: i32 = 607;
 const ID_URL: i32 = 608;
 const ID_INSECURE: i32 = 609;
+const ID_ALLVAULTS: i32 = 610;
 
 const ID_LIST: i32 = 620;
 const ID_FILTER: i32 = 621;
@@ -103,6 +104,7 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
     let ve = f.row_edit_button(t!("Vault", "Vaults"), ID_VAULTS, &names(&cur.vaults), ID_VAULTBTN);
     send(ve, EM_SETREADONLY, 1, 0);
     set_cue(ve, t!("scegli con «…» (es. CORP ITC | Virtual Machines)", "pick with \"…\" (e.g. CORP ITC | Virtual Machines)"));
+    f.row_check(t!("Tutti i vault accessibili (senza sceglierli)", "All accessible vaults (no need to pick them)"), ID_ALLVAULTS, cur.all_vaults);
     f.row_check(t!("Usa da solo l'elemento quando la corrispondenza è esatta e unica", "Use the item automatically when the match is exact and unique"), ID_AUTO, cur.auto_match);
     f.note_line(&index_status(index));
     f.button_bar(&[(ID_REINDEX, t!("Aggiorna indice", "Refresh index"), 150), (ID_MATCH, t!("Abbina connessioni…", "Match connections…"), 190)]);
@@ -115,6 +117,11 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
         f.enable(ID_INSECURE, m == 2);
     };
     apply_mode(&f, mode_idx);
+    let apply_all = |f: &Form, all: bool| {
+        f.enable(ID_VAULTS, !all);
+        f.enable(ID_VAULTBTN, !all);
+    };
+    apply_all(&f, cur.all_vaults);
 
     let vaults = Rc::new(RefCell::new(cur.vaults.clone()));
     let action = Rc::new(Cell::new(0i32));
@@ -150,6 +157,7 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
         };
         match id {
             ID_MODE if code == CBN_SELCHANGE => apply_mode(f, mode),
+            ID_ALLVAULTS => apply_all(f, f.checked(ID_ALLVAULTS)),
             ID_VERIFY => match list() {
                 Ok(v) => {
                     message_box(f.hwnd, &tf!("Token valido: {} vault accessibili.", "Token is valid: {} vaults available.", v.len()), "1Password", MB_ICONINFORMATION);
@@ -216,7 +224,7 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
                 }
             },
             ID_REINDEX | ID_MATCH | IDOK_ => {
-                if v2.borrow().is_empty() && id != IDOK_ {
+                if v2.borrow().is_empty() && !f.checked(ID_ALLVAULTS) && id != IDOK_ {
                     message_box(f.hwnd, t!("Scegli prima almeno un vault (pulsante «…»).", "Pick at least one vault first (\"…\" button)."), "1Password", MB_ICONINFORMATION);
                     return;
                 }
@@ -238,6 +246,7 @@ pub fn settings(owner: HWND, store: &mut Store, index: &OpIndex) -> OpAction {
     }
     store.onepassword.mode = [OpMode::Desktop, OpMode::ServiceAccount, OpMode::Connect][f.combo_sel(ID_MODE).min(2)];
     store.onepassword.vaults = vaults.borrow().clone();
+    store.onepassword.all_vaults = f.checked(ID_ALLVAULTS);
     store.onepassword.auto_match = f.checked(ID_AUTO);
     store.onepassword.connect_url = f.text(ID_URL).trim().to_string();
     store.onepassword.connect_insecure = f.checked(ID_INSECURE);

@@ -71,6 +71,17 @@ connessioni possono usare al posto di utente/password propri.
   CLI* attiva: alla connessione l'app chiede conferma (Windows Hello). Per SSH la password non
   passa mai da Omnix: è `ssh.exe` a chiederla, tramite askpass, direttamente a `op`.
 
+I profili compaiono anche nella sezione **Credenziali** in fondo al pannello, ognuno con il
+numero di connessioni che lo usano (in arancio se non lo usa nessuno, nemmeno una sorgente
+vCenter o un gateway SSH: candidato da eliminare). La pagina del profilo mostra anche questi
+altri usi, e la conferma di eliminazione avvisa se è l'accesso API di un vCenter: clic per vedere in
+quali connessioni sono usati (scelta a mano o regola), doppio clic o F2 per modificarli, Canc per
+eliminarli. **Trascina una credenziale** su una connessione, sulla selezione multipla o su una
+cartella (tutte le connessioni dentro, sottocartelle comprese) per assegnarla; con più
+connessioni Omnix chiede conferma. La scelta a mano vale sulle regole e resta anche dopo le
+sincronizzazioni vCenter. Dal tasto destro su una o più connessioni, **Credenziale** permette di
+sceglierla o di tornare ad «Automatica».
+
 ## 1Password per le singole VM
 
 Impostazioni › **1Password…**:
@@ -81,6 +92,8 @@ Impostazioni › **1Password…**:
   delle connessioni.
 - **Vault** da usare (es. «CORP ITC | Virtual Machines»): Omnix ne indicizza solo titoli, URL e
   utente - mai le password - in `op-index.json`, aggiornato all'avvio e con «Aggiorna indice».
+  Con **Tutti i vault accessibili** non serve sceglierli: a ogni aggiornamento dell'indice Omnix
+  legge l'elenco dei vault che l'account (o il token) può vedere.
 - **Abbina connessioni…**: per ogni connessione propone l'elemento il cui titolo o URL
   corrisponde a nome VM, host, nome DNS o IP. ★ esatto (titolo o URL uguale), ☆ probabile (il
   titolo inizia con il nome o lo contiene, es. «APP-SRV01 administrator»), ⚠ più elementi (es.
@@ -123,6 +136,56 @@ programma da installare): «+» › **Nuova connessione VNC…**, oppure nella r
   UltraVNC (Omnix indica quali tipi offre il server); per queste resta **Client esterno**, che
   apre `vnc://host:porta` con il visualizzatore installato.
 - Importazione da Remote Desktop Manager: anche le voci VNC (con la password dal CSV).
+
+## Gateway SSH (jump host)
+
+Per raggiungere server su reti non dirette passando da un server SSH (bastion), come i "Secure
+Gateway" di Royal TS. Si creano dal pulsante + › Nuovo gateway SSH (o tasto destro sulla sezione
+Gateway SSH) e compaiono in fondo al pannello.
+
+- **Gateway**: host, porta, utente e accesso con password salvata nel Credential Manager, un
+  profilo di credenziali (anche 1Password) o una chiave privata / ssh-agent. «Passa da» permette
+  catene di più gateway (es. dmz › bastion).
+- **Assegnarlo**: trascina il gateway su una connessione, sulla selezione o su una cartella,
+  oppure tasto destro sulle connessioni › Gateway SSH, oppure nell'editor della connessione.
+- **SSH**: `ssh.exe` con ProxyJump. **RDP e VNC**: Omnix apre in background un tunnel
+  `ssh -L` verso una porta locale e collega la sessione lì; il tunnel si chiude con la sessione
+  (e comunque all'uscita di Omnix). Anche l'upload scp passa dal gateway.
+- Le password dei gateway le fornisce l'askpass di Omnix, una per salto, senza passare dalla riga
+  di comando; se mancano o vengono rifiutate, compare una finestra che le chiede. Il file di
+  configurazione OpenSSH generato (`%APPDATA%\Omnix\ssh`) contiene solo host, porta, utente e
+  chiave, e include il tuo `~/.ssh/config`.
+- Il client esterno (mstsc, ecc.) si collega direttamente, senza gateway.
+
+## Spazi di lavoro
+
+Uno spazio di lavoro è un gruppo di connessioni da aprire tutte insieme (es. «Cliente X -
+migrazione»). Compaiono nella sezione «Spazi di lavoro» in cima al pannello.
+
+- **Crearne uno**: Impostazioni (o tasto destro su una scheda) › «Salva le sessioni aperte come
+  spazio di lavoro…»; oppure tasto destro su una connessione › Aggiungi a spazio di lavoro.
+  Vengono ricordati l'ordine delle schede, la scheda attiva e le sessioni in finestra separata
+  (con la loro posizione). Le connessioni rapide non salvate non vengono incluse.
+- **Aprirlo**: doppio clic, Invio, il pulsante ▶ che compare passando con il mouse, oppure dalla
+  ricerca rapida (Alt+Spazio). Le connessioni si aprono una alla volta (le richieste di password,
+  Windows Hello o 1Password arrivano in ordine); quelle già aperte non vengono duplicate.
+  «Chiudi le altre e apri» chiude prima le sessioni che non ne fanno parte.
+- **Nei Preferiti**: tasto destro su uno spazio di lavoro › Aggiungi ai preferiti.
+- **Gestirlo**: selezionandolo, la Dashboard mostra le connessioni (con la ✕ per toglierle) e i
+  pulsanti Aggiorna con le sessioni aperte, Rinomina, Elimina.
+- **Ultima sessione**: alla chiusura Omnix ricorda le sessioni aperte. Si riaprono con un clic,
+  oppure da sole all'avvio con Impostazioni › «Riapri le sessioni all'avvio» (non quando Omnix
+  parte nascosto nell'area di notifica con Windows).
+
+Gli spazi di lavoro sono nel file dati, quindi seguono la cartella dati (es. Dropbox).
+
+## File su RDP
+
+Trascina file o cartelle sulla sessione RDP: Omnix li passa alla sessione tramite gli appunti
+(serve «Redireziona gli appunti», attiva di default) e li incolla dove li hai rilasciati, con un
+clic e Ctrl+V nella sessione. Rilasciali su una cartella aperta o sul desktop remoto, non sopra un
+pulsante. Con Impostazioni › «RDP: incolla subito i file trascinati» disattivato restano solo
+negli appunti: li incolli tu con Ctrl+V nella cartella remota.
 
 ## Riconnessione automatica RDP
 
@@ -171,6 +234,30 @@ regole equivalenti al primo avvio.
 
 ## Interfaccia
 
+- **Pannello a sezioni**: Preferiti, Spazi di lavoro, Connessioni (cartelle e connessioni),
+  Credenziali e Gateway SSH, ognuna apribile e chiudibile; le sezioni vuote non compaiono e la
+  ricerca filtra anche credenziali e gateway.
+- **Cartelle**: tasto destro › «Nuova cartella…» (dentro la cartella selezionata, o nella radice
+  dall'intestazione Connessioni; anche dal pulsante +). Le cartelle create così restano anche
+  vuote; poi ci trascini dentro le connessioni. Sulla cartella: «Rinomina cartella…» (o F2) ed
+  «Elimina cartella»: se contiene connessioni chiede se spostarle nella cartella superiore
+  (predefinito) o eliminare tutto, con una seconda conferma che riporta il numero esatto. Le cartelle delle VM di vCenter le decide la sincronizzazione.
+- **Descrizione**: tasto destro su una o più connessioni › «Descrizione…» (o il campo
+  Descrizione nell'editor) per un testo più parlante mostrato accanto al nome, es.
+  «HO-DC11 - Datacenter Milano». Vale anche per le VM di vCenter: la sincronizzazione aggiorna
+  il nome ma non tocca la descrizione. Compare nella tabella della cartella, nella scheda della
+  connessione e nella barra di stato della sessione, ed è cercata dalla ricerca del pannello,
+  da Alt+Spazio e dal filtro della cartella.
+- **Ordine a piacere**: trascina una voce fra due righe (compare una linea) per metterla lì;
+  sopra il centro di una cartella ci entra dentro. Ogni cartella ricorda il suo ordine, le voci
+  mai spostate seguono in ordine alfabetico. Si riordinano anche Preferiti, Spazi di lavoro,
+  Credenziali e Gateway, ognuno dentro la propria sezione (le sezioni restano fisse). Le VM di
+  vCenter si riordinano dentro la loro cartella. Tasto destro su una cartella o su
+  un'intestazione › «Ordina alfabeticamente» per tornare all'ordine automatico.
+- **Selezione multipla**: Ctrl+clic aggiunge o toglie una connessione, Maiusc+clic (o
+  Maiusc+frecce) seleziona un intervallo, Ctrl+A tutte quelle visibili, Esc annulla. Sulla
+  selezione: Connetti tutte (si aprono una alla volta), Elimina, trascinamento in una cartella,
+  e dal tasto destro credenziale, preferiti, spazio di lavoro, colore e icona.
 - **Pannello connessioni nascondibile**: pulsante in alto a sinistra della barra delle schede o
   **Ctrl+Maiusc+B**; sotto gli 820 px di larghezza si nasconde da solo.
 - **Nascondi automaticamente** (puntina in cima al pannello, o Impostazioni › Nascondi
@@ -197,7 +284,13 @@ regole equivalenti al primo avvio.
   finestra (clic sull'icona o Alt+Spazio) › «Riporta nelle schede» torna nella finestra
   principale; chiudere la finestra chiude la sessione.
 - **Dashboard cartella**: tabella ordinabile (nome, host, stato, utente, credenziale, ultimo
-  uso), filtrata dalla ricerca; doppio clic per connettere.
+  uso); doppio clic per connettere. Cliccando l'intestazione «Connessioni» la tabella mostra
+  tutte le connessioni. Il campo **Filtra** cerca solo dentro il nodo selezionato, su nome, host,
+  IP, sistema operativo, stato della VM (accesa/spenta), campi vCenter, utente, credenziale e
+  sottocartella (più parole = tutte devono comparire); cambiando nodo si svuota.
+  Ctrl+clic e Maiusc+clic selezionano più righe, «Seleziona tutte» prende tutte quelle filtrate;
+  il tasto destro sulla selezione apre il menu delle connessioni (connetti, spazio di lavoro,
+  credenziale, gateway, preferiti, colore…) per tutte.
 - **Overview**: con sessioni aperte, il selettore Dettagli/Overview della Dashboard mostra le
   miniature di tutte le sessioni (zoom con il cursore o Ctrl+rotellina); clic per passarci.
   Le miniature dei terminali sono dal vivo, quelle RDP sono l'ultima immagine visibile.

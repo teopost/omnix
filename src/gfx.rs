@@ -518,6 +518,7 @@ pub mod glyph {
     pub const SORT_UP: char = '\u{E70E}';
     pub const SORT_DOWN: char = '\u{E70D}';
     pub const GRID: char = '\u{F0E2}';
+    pub const HISTORY: char = '\u{E81C}';
     pub const LIST: char = '\u{E8FD}';
     pub const CLOSE_PANE: char = '\u{E89F}';
     pub const ADD: char = '\u{E710}';

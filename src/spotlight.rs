@@ -38,6 +38,10 @@ pub struct Entry {
     /// Sessioni già aperte per questa connessione e se almeno una è connessa.
     pub open: usize,
     pub connected: bool,
+    /// Spazio di lavoro (id = id dello spazio): si aprono tutte le sue connessioni.
+    pub workspace: bool,
+    /// Descrizione della connessione (mostrata e cercata).
+    pub desc: String,
 }
 
 const W: f32 = 640.0;
@@ -89,7 +93,7 @@ fn score(e: &Entry, q: &str) -> u32 {
     let name = e.name.to_lowercase();
     let host = e.host.to_lowercase();
     let group = e.group.to_lowercase();
-    let extra = e.extra.to_lowercase();
+    let extra = format!("{} {}", e.extra, e.desc).to_lowercase();
     let mut total = 0;
     for word in q.split_whitespace() {
         let s = if name.starts_with(word) {
@@ -163,8 +167,9 @@ impl State {
         let res = self.results.borrow();
         if let Some(&i) = res.get(self.sel.get()) {
             let id = self.all[i].id;
+            let kind = if self.all[i].workspace { 2 } else { new_session as isize };
             unsafe {
-                let _ = PostMessageW(Some(self.main), WM_SPOTLIGHT_PICK, WPARAM(id as usize), LPARAM(new_session as isize));
+                let _ = PostMessageW(Some(self.main), WM_SPOTLIGHT_PICK, WPARAM(id as usize), LPARAM(kind));
             }
         }
         drop(res);
@@ -212,7 +217,9 @@ impl State {
                 } else if self.hover.get() == Some(n) {
                     p.round(r, 8.0, c.hover);
                 }
-                let col = if e.dim {
+                let col = if e.workspace {
+                    c.accent
+                } else if e.dim {
                     c.text_faint
                 } else {
                     match e.protocol {
@@ -224,15 +231,19 @@ impl State {
                 let b = R::new(r.x + 12.0, r.y + 8.0, 32.0, 32.0);
                 p.round_a(b, 9.0, col, 0.16);
                 let g = match e.protocol {
+                    _ if e.workspace => glyph::GRID,
                     Protocol::Rdp => glyph::MONITOR,
                     Protocol::Ssh => glyph::TERMINAL,
                     Protocol::Vnc => glyph::VNC,
                 };
                 p.icon(g, b, Font::Icon, col);
                 p.text(&e.name, R::new(r.x + 56.0, r.y + 5.0, r.w - 200.0, 22.0), Font::BodyBold, if e.dim { c.text_dim } else { c.text }, Align::Left);
-                let sub = if e.group.is_empty() { e.host.clone() } else { format!("{}  ·  {}", e.host, e.group.replace('/', " › ")) };
+                let mut sub = if e.group.is_empty() { e.host.clone() } else { format!("{}  ·  {}", e.host, e.group.replace('/', " › ")) };
+                if !e.desc.is_empty() {
+                    sub = format!("{}  ·  {sub}", e.desc);
+                }
                 p.text(&sub, R::new(r.x + 56.0, r.y + 25.0, r.w - 120.0, 18.0), Font::Small, c.text_dim, Align::Left);
-                let tag = e.protocol.label();
+                let tag = if e.workspace { t!("Spazio", "Space") } else { e.protocol.label() };
                 p.text(tag, R::new(r.right() - 60.0, r.y, 48.0, r.h), Font::SmallBold, c.text_faint, Align::Right);
                 if e.open > 0 {
                     // Già aperta: pastiglia con pallino di stato accanto al nome.
