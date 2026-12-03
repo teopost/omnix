@@ -24,6 +24,68 @@ use crate::util::*;
 const WM_RDP_EVENT: u32 = WM_APP + 1;
 /// Tunnel SSH aperto (o fallito): lParam = Box<Result<Tunnel, String>>.
 const WM_RDP_TUNNEL: u32 = WM_APP + 5;
+/// Ctrl+Maiusc+Invio premuto con il focus nella sessione: schermo intero.
+const WM_RDP_FULLSCREEN: u32 = WM_APP + 7;
+
+static KB_HOOK: std::sync::Once = std::sync::Once::new();
+
+/// Con il focus nel controllo RDP i tasti li riceve un thread interno del controllo, non il
+/// ciclo dei messaggi di Omnix: le scorciatoie non arrivano. Un hook di tastiera di basso
+/// livello riconosce Ctrl+Maiusc+Invio quando il focus è dentro una sessione RDP di Omnix
+/// e lo trasforma nel comando "Schermo intero" (il tasto non arriva al computer remoto).
+fn install_key_hook() {
+    KB_HOOK.call_once(|| unsafe {
+        let _ = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), GetModuleHandleW(None).ok().map(|h| h.into()), 0);
+    });
+}
+
+/// Contenitore della sessione RDP che ha il focus della tastiera (finestra in primo piano di
+/// Omnix), se c'è.
+fn focused_rdp_host() -> Option<HWND> {
+    unsafe {
+        let mut gi = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        if GetGUIThreadInfo(0, &mut gi).is_err() || gi.hwndFocus.is_invalid() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(gi.hwndFocus, Some(&mut pid));
+        if pid != windows::Win32::System::Threading::GetCurrentProcessId() {
+            return None;
+        }
+        let mut h = gi.hwndFocus;
+        let mut buf = [0u16; 32];
+        for _ in 0..12 {
+            let n = GetClassNameW(h, &mut buf) as usize;
+            if String::from_utf16_lossy(&buf[..n]) == "OmnixRdpHost" {
+                return Some(h);
+            }
+            h = GetAncestor(h, GA_PARENT);
+            if h.is_invalid() {
+                break;
+            }
+        }
+        None
+    }
+}
+
+unsafe extern "system" fn key_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_RETURN, VK_SHIFT};
+        if code == HC_ACTION as i32 {
+            let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+            if k.vkCode == VK_RETURN.0 as u32 && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 && GetAsyncKeyState(VK_SHIFT.0 as i32) < 0 {
+                if let Some(host) = focused_rdp_host() {
+                    let m = wp.0 as u32;
+                    if m == WM_KEYDOWN || m == WM_SYSKEYDOWN {
+                        let _ = PostMessageW(Some(host), WM_RDP_FULLSCREEN, WPARAM(0), LPARAM(0));
+                    }
+                    return LRESULT(1);
+                }
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
+}
 const TIMER_RESIZE: usize = 1;
 /// Riconnessione automatica: conto alla rovescia (ogni secondo).
 const TIMER_RETRY: usize = 2;
@@ -139,6 +201,8 @@ const EV_CONNECTED: usize = 2;
 const EV_LOGIN: usize = 3;
 const EV_DISCONNECTED: usize = 4;
 const EV_FATAL: usize = 5;
+const EV_FS_ENTER: usize = 6;
+const EV_FS_LEAVE: usize = 7;
 
 /// Versioni del controllo dalla più recente alla più vecchia (MsRdpClient*NotSafeForScripting
 /// e affini). Si usa la prima che il sistema riesce a istanziare.
@@ -357,6 +421,8 @@ struct EventIds {
     login: i32,
     disconnected: i32,
     fatal: i32,
+    fs_enter: i32,
+    fs_leave: i32,
 }
 
 #[repr(C)]
@@ -467,6 +533,10 @@ unsafe extern "system" fn sink_invoke(
         Some((EV_CONNECTING, 0))
     } else if id == s.ids.fatal {
         Some((EV_FATAL, first_i32()))
+    } else if id == s.ids.fs_enter {
+        Some((EV_FS_ENTER, 0))
+    } else if id == s.ids.fs_leave {
+        Some((EV_FS_LEAVE, 0))
     } else {
         None
     };
@@ -515,6 +585,8 @@ fn find_events(ctrl: &IUnknown) -> Option<(IConnectionPoint, GUID, EventIds)> {
                 login: id_of("OnLoginComplete"),
                 disconnected: id_of("OnDisconnected"),
                 fatal: id_of("OnFatalError"),
+                fs_enter: id_of("OnEnterFullScreenMode"),
+                fs_leave: id_of("OnLeaveFullScreenMode"),
             };
             if ids.disconnected != i32::MIN {
                 return Some((cp, iid, ids));
@@ -555,6 +627,8 @@ pub struct RdpSession {
     gw: Option<crate::gateway::Spec>,
     tunnel: Option<crate::gateway::Tunnel>,
     tunnel_busy: bool,
+    /// Schermo intero del controllo: la risoluzione remota segue il monitor, non la scheda.
+    full_screen: bool,
 }
 
 const CLASS: PCWSTR = windows::core::w!("OmnixRdpHost");
@@ -596,6 +670,7 @@ impl RdpSession {
             gw: None,
             tunnel: None,
             tunnel_busy: false,
+            full_screen: false,
         });
         unsafe {
             let hwnd = CreateWindowExW(
@@ -616,6 +691,7 @@ impl RdpSession {
             s.hwnd = hwnd;
             allow_drop(hwnd);
         }
+        install_key_hook();
         s
     }
 
@@ -799,6 +875,7 @@ impl RdpSession {
         self.disp = Some(d);
         self.state = RdpState::Connecting;
         self.logged_in = false;
+        self.full_screen = false;
         self.message.clear();
         if let Some(d) = self.disp.clone() {
             if let Err(e) = invoke(&d, "Connect", DISPATCH_METHOD, &[]) {
@@ -1076,7 +1153,17 @@ impl RdpSession {
         let Some(d) = &self.disp else { return };
         let mut rc = RECT::default();
         unsafe {
-            let _ = GetClientRect(self.hwnd, &mut rc);
+            if self.full_screen {
+                // Il controllo va a schermo intero sul monitor che contiene la scheda.
+                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    rc = mi.rcMonitor;
+                }
+            }
+            if rc.right - rc.left <= 0 {
+                let _ = GetClientRect(self.hwnd, &mut rc);
+            }
         }
         let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
         if cw < 200 || ch < 200 {
@@ -1106,6 +1193,12 @@ impl RdpSession {
         match kind {
             EV_CONNECTING => self.state = RdpState::Connecting,
             EV_CONNECTED => self.state = RdpState::Connected,
+            EV_FS_ENTER | EV_FS_LEAVE => {
+                self.full_screen = kind == EV_FS_ENTER;
+                unsafe {
+                    SetTimer(Some(self.hwnd), TIMER_RESIZE, 300, None);
+                }
+            }
             EV_LOGIN => {
                 self.state = RdpState::Connected;
                 self.logged_in = true;
@@ -1145,6 +1238,7 @@ impl RdpSession {
                 }
                 self.state = RdpState::Disconnected;
                 self.logged_in = false;
+                self.full_screen = false;
                 self.message = msg;
                 self.destroy_control();
                 // Sessione caduta (non chiusa dall'utente: 1 = disconnessione locale, 2 = logoff):
@@ -1317,6 +1411,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_RDP_EVENT => {
                 s.on_event(wp.0, lp.0);
+                LRESULT(0)
+            }
+            WM_RDP_FULLSCREEN => {
+                s.fullscreen();
                 LRESULT(0)
             }
             WM_RDP_TUNNEL => {

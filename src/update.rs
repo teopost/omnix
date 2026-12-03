@@ -18,12 +18,15 @@ pub fn current() -> &'static str {
 #[derive(Clone, Debug)]
 pub struct Release {
     pub version: String,
+    #[allow(dead_code)]
     pub notes: String,
     pub asset_name: String,
     pub asset_url: String,
     pub size: u64,
     /// SHA-256 esadecimale del setup, se GitHub lo fornisce.
     pub sha256: Option<String>,
+    /// Pagina della release su GitHub (note di rilascio).
+    pub page: String,
 }
 
 /// "v1.2.3" / "1.2.3" -> (1, 2, 3); parti mancanti = 0.
@@ -79,12 +82,14 @@ pub fn check() -> Result<Option<Release>, String> {
         asset_url: asset["browser_download_url"].as_str().unwrap_or_default().to_string(),
         size: asset["size"].as_u64().unwrap_or(0),
         sha256,
+        page: v["html_url"].as_str().filter(|u| u.starts_with("https://github.com/")).map(str::to_string).unwrap_or_else(|| format!("https://github.com/{REPO}/releases/tag/{tag}")),
     }))
 }
 
 /// Note della release ridotte a poche righe di testo semplice (per la finestra di domanda).
 /// Le note sono bilingui: "- testo italiano" seguito dalla riga rientrata con l'inglese; con
 /// `english` si tiene la traduzione, altrimenti l'italiano.
+#[allow(dead_code)]
 pub fn short_notes(body: &str, max_lines: usize, english: bool) -> String {
     let mut items: Vec<String> = Vec::new();
     for raw in body.lines() {
@@ -141,24 +146,48 @@ pub fn download(rel: &Release) -> Result<std::path::PathBuf, String> {
     Ok(path)
 }
 
-/// Avvia il setup scaricato in modalità silenziosa: nella stessa modalità dell'installazione
-/// in uso (per tutti gli utenti se Omnix sta in Program Files) e con la riapertura di Omnix.
-pub fn run_installer(setup: &std::path::Path) -> Result<(), String> {
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+/// Installazione per tutti gli utenti (Omnix in Program Files): il setup richiede l'elevazione.
+pub fn installed_for_all_users() -> bool {
     let exe = std::env::current_exe().map(|p| p.display().to_string().to_lowercase()).unwrap_or_default();
-    let all_users = ["programfiles", "programfiles(x86)", "programw6432"]
+    ["programfiles", "programfiles(x86)", "programw6432"]
         .iter()
         .filter_map(|v| std::env::var(v).ok())
-        .any(|d| !d.is_empty() && exe.starts_with(&d.to_lowercase()));
+        .any(|d| !d.is_empty() && exe.starts_with(&d.to_lowercase()))
+}
+
+/// Avvia il setup scaricato in modalità silenziosa: nella stessa modalità dell'installazione
+/// in uso (per tutti gli utenti se Omnix sta in Program Files) e con la riapertura di Omnix.
+/// Per tutti gli utenti l'elevazione (UAC) la chiede Omnix, con la propria finestra ancora
+/// aperta: chiesta dal setup in background, la richiesta di Windows finiva nella barra delle
+/// applicazioni e l'aggiornamento sembrava perdersi. Se l'utente la rifiuta Omnix resta aperto.
+pub fn run_installer(owner: windows::Win32::Foundation::HWND, setup: &std::path::Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let all_users = installed_for_all_users();
+    // Registro del setup in %TEMP%\Omnix-update.log: se l'aggiornamento non va a buon fine
+    // si capisce perché. /FORCECLOSEAPPLICATIONS: altre copie di Omnix ancora aperte (es.
+    // nell'area di notifica) bloccherebbero la sostituzione dell'eseguibile.
+    let log = std::env::temp_dir().join("Omnix-update.log");
     let args = format!(
-        "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS {} /relaunch=1",
-        if all_users { "/ALLUSERS" } else { "/CURRENTUSER" }
+        "/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS {} /relaunch={} /LOG=\"{}\"",
+        if all_users { "/ALLUSERS" } else { "/CURRENTUSER" },
+        // 2: setup già elevato, Omnix si riapre tramite Esplora risorse (non elevato).
+        if all_users { 2 } else { 1 },
+        log.display()
     );
     let f = crate::util::w(&setup.display().to_string());
     let a = crate::util::w(&args);
-    // ShellExecute: chiede l'elevazione (UAC) se il setup per tutti gli utenti la richiede.
-    let h = unsafe { ShellExecuteW(None, windows::core::w!("open"), f.pcwstr(), a.pcwstr(), windows::core::PCWSTR::null(), SW_SHOWNORMAL) };
+    let verb = if all_users { windows::core::w!("runas") } else { windows::core::w!("open") };
+    let owner = (!owner.is_invalid()).then_some(owner);
+    let h = unsafe { ShellExecuteW(owner, verb, f.pcwstr(), a.pcwstr(), windows::core::PCWSTR::null(), SW_SHOWNORMAL) };
+    // 5 = accesso negato: richiesta UAC rifiutata.
+    if all_users && h.0 as isize == 5 {
+        return Err(t!(
+            "Omnix è installato per tutti gli utenti (Programmi): per aggiornarlo serve la conferma di un amministratore, che è stata annullata. Se non hai un account amministratore, chiedi a chi gestisce il PC oppure reinstalla Omnix solo per il tuo utente: gli aggiornamenti successivi non chiederanno più nulla.",
+            "Omnix is installed for all users (Program Files): updating it needs an administrator's confirmation, which was cancelled. If you do not have an administrator account, ask whoever manages the PC or reinstall Omnix for your user only: later updates will not ask anything."
+        )
+        .into());
+    }
     if h.0 as isize <= 32 {
         return Err(tf!("impossibile avviare il setup (codice {})", "could not start the setup (code {})", h.0 as isize));
     }

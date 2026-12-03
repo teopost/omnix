@@ -1444,6 +1444,12 @@ fn mix(a: u32, b: u32, t: f32) -> u32 {
 /// Domanda con pulsanti scelti dal chiamante (il primo è il principale). Esc o chiusura
 /// della finestra: IDCANCEL se tra i pulsanti, altrimenti l'ultimo.
 pub fn choice(owner: HWND, text: &str, title: &str, icon_flag: MESSAGEBOX_STYLE, buttons: &[(i32, &str)]) -> i32 {
+    choice_action(owner, text, title, icon_flag, buttons, i32::MIN, Box::new(|| {}))
+}
+
+/// Come `choice`, ma il pulsante `action_id` non chiude la finestra: esegue `action`
+/// (es. "Novità" apre le note di rilascio nel browser).
+pub fn choice_action(owner: HWND, text: &str, title: &str, icon_flag: MESSAGEBOX_STYLE, buttons: &[(i32, &str)], action_id: i32, action: Box<dyn Fn()>) -> i32 {
     const W: i32 = 520;
     let c = pal();
     let icon = if icon_flag == MB_ICONWARNING {
@@ -1460,6 +1466,10 @@ pub fn choice(owner: HWND, text: &str, title: &str, icon_flag: MESSAGEBOX_STYLE,
     f.buttons_custom(buttons, W);
     f.fit_height(W);
     f.set_command(Box::new(move |f: &Form, id, _code| {
+        if id == action_id {
+            action();
+            return;
+        }
         f.close(if id == IDCANCEL_ { cancel_id } else { id });
     }));
     if let Some(first) = buttons.first() {

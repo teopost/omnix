@@ -406,16 +406,19 @@ scrollback.
 ## Aggiornamenti
 
 All'avvio e poi ogni 12 ore Omnix controlla su GitHub l'ultima release pubblicata (tag `vX.Y.Z`).
-Se è più recente della versione in uso chiede se aggiornare, mostrando le novità. Con **Sì**:
+Se è più recente della versione in uso lo segnala in una piccola finestra: **Novità** apre le
+note di rilascio su GitHub, **Aggiorna**:
 
 1. scarica `Omnix-Setup-X.Y.Z.exe` e ne verifica lo SHA-256 pubblicato da GitHub (se non
    corrisponde l'aggiornamento viene annullato);
 2. avvia il setup in modalità silenziosa, per l'utente corrente o per tutti gli utenti come
-   l'installazione in uso (in questo caso Windows chiede la conferma dell'amministratore);
-3. si chiude (con le sessioni aperte, già indicate nella domanda); il setup aggiorna e riapre
-   Omnix. Connessioni e impostazioni restano.
+   l'installazione in uso. Solo nel secondo caso (Omnix in Programmi) Windows chiede la conferma
+   di un amministratore, mentre Omnix è ancora aperto; se viene annullata Omnix resta aperto;
+3. si chiude (con le sessioni aperte, già indicate nella domanda); il setup aspetta che Omnix
+   liberi l'eseguibile, lo aggiorna e lo riapre. Connessioni e impostazioni restano. Il registro
+   del setup è in `%TEMP%\Omnix-update.log`.
 
-Con **No** quella versione non viene più proposta in automatico. Da Impostazioni:
+Con **Più tardi** quella versione non viene più proposta in automatico. Da Impostazioni:
 **Controlla aggiornamenti…** (subito, mostra sempre l'esito) e **Controlla gli aggiornamenti da
 solo** (attiva/disattiva il controllo automatico). Il controllo legge solo l'API pubblica delle
 release di GitHub: non invia dati su di te o sulle tue connessioni.

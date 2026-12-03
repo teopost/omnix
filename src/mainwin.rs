@@ -6440,21 +6440,27 @@ impl App {
             return;
         }
         self.update_asked = rel.version.clone();
-        let notes = crate::update::short_notes(&rel.notes, 8, crate::i18n::en());
         let open = self.sessions.len() + self.external.len();
         let mut q = tf!(
-            "È disponibile un aggiornamento: Omnix {} (in uso: {cur}).",
-            "An update is available: Omnix {} (installed: {cur}).",
+            "È disponibile Omnix {} (in uso: {cur}).\nAggiornando, Omnix viene chiuso e riaperto.",
+            "Omnix {} is available (installed: {cur}).\nUpdating closes and reopens Omnix.",
             rel.version
         );
-        if !notes.is_empty() {
-            q += &tf!("\n\nNovità:\n{notes}", "\n\nWhat's new:\n{notes}");
-        }
-        q += t!("\n\nAggiornare adesso? Omnix verrà chiuso, aggiornato e riaperto.", "\n\nUpdate now? Omnix will be closed, updated and reopened.");
         if open > 0 {
             q += &tf!(" Le {open} sessioni aperte verranno chiuse.", " The {open} open sessions will be closed.");
         }
-        if message_box(self.hwnd, &q, "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES {
+        const ID_NOTES: i32 = 3001;
+        let page = rel.page.clone();
+        let r = crate::form::choice_action(
+            self.hwnd,
+            &q,
+            t!("Aggiornamento disponibile", "Update available"),
+            MB_ICONINFORMATION,
+            &[(IDYES.0, t!("Aggiorna", "Update")), (ID_NOTES, t!("Novità", "What's new")), (IDNO.0, t!("Più tardi", "Later"))],
+            ID_NOTES,
+            Box::new(move || shell_open(&page, "")),
+        );
+        if r != IDYES.0 {
             self.store.ui.update_skip = rel.version.clone();
             self.save();
             self.set_status(
@@ -6477,7 +6483,13 @@ impl App {
     /// Setup scaricato: lo si avvia e Omnix si chiude (il setup lo riapre a fine installazione).
     fn update_ready(&mut self, r: Result<std::path::PathBuf, String>) {
         self.update_busy = false;
-        let started = r.and_then(|p| crate::update::run_installer(&p));
+        if r.is_ok() && crate::update::installed_for_all_users() {
+            self.set_status(t!("Conferma la richiesta di Windows per installare l'aggiornamento…", "Confirm the Windows prompt to install the update…"), pal().warn);
+            unsafe {
+                let _ = SetForegroundWindow(self.hwnd);
+            }
+        }
+        let started = r.and_then(|p| crate::update::run_installer(self.hwnd, &p));
         match started {
             Ok(()) => {
                 self.quitting_update = true;
