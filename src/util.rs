@@ -150,6 +150,137 @@ fn clipboard_set_ex(hwnd: HWND, text: &str, secret: bool) {
     }
 }
 
+/// Tabella della Dashboard da copiare negli appunti: HTML (incollata come tabella in Outlook,
+/// Teams, Word, Excel) e testo con tabulazioni per tutto il resto.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CopyTable {
+    pub title: String,
+    /// Intestazioni di colonna (vuoto = tabella "etichetta - valore").
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+fn html_esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+impl CopyTable {
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        if !self.title.is_empty() {
+            out.push_str(&self.title);
+            out.push_str("\r\n");
+        }
+        for row in std::iter::once(&self.header).filter(|h| !h.is_empty()).chain(self.rows.iter()) {
+            let cells: Vec<String> = row.iter().map(|c| c.replace(['\t', '\r', '\n'], " ")).collect();
+            out.push_str(&cells.join("\t"));
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    pub fn to_html(&self) -> String {
+        const FONT: &str = "font-family:'Segoe UI',Arial,sans-serif;font-size:10pt";
+        const CELL: &str = "border:1px solid #c8c8c8;padding:4px 8px;text-align:left;vertical-align:top";
+        let mut h = String::new();
+        if !self.title.is_empty() {
+            h.push_str(&format!("<p style=\"{FONT};font-weight:bold;margin:0 0 6px 0\">{}</p>", html_esc(&self.title)));
+        }
+        h.push_str(&format!("<table style=\"border-collapse:collapse;{FONT}\">"));
+        if !self.header.is_empty() {
+            h.push_str("<tr>");
+            for c in &self.header {
+                h.push_str(&format!("<th style=\"{CELL};background:#f0f0f0;font-weight:bold\">{}</th>", html_esc(c)));
+            }
+            h.push_str("</tr>");
+        }
+        for row in &self.rows {
+            h.push_str("<tr>");
+            for (i, c) in row.iter().enumerate() {
+                // Tabella etichetta - valore: la prima colonna fa da intestazione.
+                let extra = if self.header.is_empty() && i == 0 { ";background:#f5f5f5;white-space:nowrap" } else { "" };
+                h.push_str(&format!("<td style=\"{CELL}{extra}\">{}</td>", html_esc(c)));
+            }
+            h.push_str("</tr>");
+        }
+        h.push_str("</table>");
+        h
+    }
+}
+
+/// Busta "HTML Format" degli appunti: intestazione con gli offset in byte del documento e
+/// del frammento (numeri a 10 cifre, così la lunghezza dell'intestazione è fissa).
+fn cf_html(fragment: &str) -> String {
+    let head = |a: usize, b: usize, c: usize, d: usize| format!("Version:0.9\r\nStartHTML:{a:010}\r\nEndHTML:{b:010}\r\nStartFragment:{c:010}\r\nEndFragment:{d:010}\r\n");
+    let pre = "<html><body>\r\n<!--StartFragment-->";
+    let post = "<!--EndFragment-->\r\n</body></html>";
+    let start_html = head(0, 0, 0, 0).len();
+    let start_frag = start_html + pre.len();
+    let end_frag = start_frag + fragment.len();
+    let end_html = end_frag + post.len();
+    format!("{}{pre}{fragment}{post}", head(start_html, end_html, start_frag, end_frag))
+}
+
+/// Copia una tabella negli appunti (HTML + testo).
+pub fn clipboard_set_table(hwnd: HWND, t: &CopyTable) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::System::Memory::*;
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe fn put(fmt: u32, bytes: &[u8]) {
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+            let p = GlobalLock(h) as *mut u8;
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                let _ = GlobalUnlock(h);
+                let _ = SetClipboardData(fmt, Some(HANDLE(h.0)));
+            }
+        }
+    }
+    let text: Vec<u8> = t.to_text().encode_utf16().chain(std::iter::once(0)).flat_map(|u| u.to_le_bytes()).collect();
+    let mut html = cf_html(&t.to_html()).into_bytes();
+    html.push(0);
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        put(RegisterClipboardFormatW(windows::core::w!("HTML Format")), &html);
+        put(CF_UNICODETEXT, &text);
+        let _ = CloseClipboard();
+    }
+}
+
+#[cfg(test)]
+mod copy_table_tests {
+    use super::*;
+
+    #[test]
+    fn table_formats() {
+        let t = CopyTable {
+            title: "DC01 - vCenter".into(),
+            header: Vec::new(),
+            rows: vec![vec!["Sistema".into(), "Windows <2019>".into()], vec!["Rete".into(), "a\tb".into()]],
+        };
+        assert_eq!(t.to_text(), "DC01 - vCenter\r\nSistema\tWindows <2019>\r\nRete\ta b\r\n");
+        let h = t.to_html();
+        assert!(h.contains("Windows &lt;2019&gt;"));
+        assert!(!h.contains("<th"));
+        let env = cf_html(&h);
+        let num = |k: &str| -> usize {
+            let i = env.find(k).unwrap() + k.len();
+            env[i..i + 10].parse().unwrap()
+        };
+        assert_eq!(&env[num("StartFragment:")..num("EndFragment:")], h);
+        assert!(env[num("StartHTML:")..].starts_with("<html>"));
+        assert_eq!(num("EndHTML:"), env.len());
+        // Tabella con intestazione: riga <th> e testo con la riga dei titoli.
+        let t = CopyTable { title: String::new(), header: vec!["Nome".into(), "Host".into()], rows: vec![vec!["DC01".into(), "10.0.0.1".into()]] };
+        assert_eq!(t.to_text(), "Nome\tHost\r\nDC01\t10.0.0.1\r\n");
+        assert!(t.to_html().contains("<th"));
+    }
+}
+
 /// Legge testo dagli appunti.
 pub fn clipboard_get(hwnd: HWND) -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;

@@ -50,6 +50,7 @@ const M_OPEN_DATA: u16 = 1011;
 const M_IMPORT_RDM: u16 = 1012;
 const M_DATA_DIR: u16 = 1013;
 const M_DATA_DEFAULT: u16 = 1014;
+const M_BACKUP: u16 = 1015;
 const M_CONNECT: u16 = 1101;
 const M_EDIT: u16 = 1102;
 const M_DUPLICATE: u16 = 1103;
@@ -406,6 +407,8 @@ enum Act {
     GoConn(u64),
     /// Svuota il filtro della pagina cartella.
     ClearFFilter,
+    /// Copia negli appunti una tabella della Dashboard (indice in `copy_tables`).
+    CopyTable(usize),
 }
 
 pub struct App {
@@ -528,6 +531,10 @@ pub struct App {
     ffilter_rect: Cell<Option<R>>,
     ffilter_key: RefCell<Option<Key>>,
     table_ids: RefCell<Vec<u64>>,
+    /// Tabelle della Dashboard copiabili (riempite a ogni disegno) e soggetto della pagina,
+    /// usato nel titolo della tabella copiata.
+    copy_tables: RefCell<Vec<CopyTable>>,
+    copy_ctx: RefCell<String>,
 }
 
 pub fn register_class() {
@@ -710,6 +717,8 @@ pub fn create(tray: bool) -> HWND {
         ffilter_rect: Cell::new(None),
         ffilter_key: RefCell::new(None),
         table_ids: RefCell::new(Vec::new()),
+        copy_tables: RefCell::new(Vec::new()),
+        copy_ctx: RefCell::new(String::new()),
     });
     let app = Box::into_raw(app);
     unsafe {
@@ -829,6 +838,7 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_SYNC => glyph::SYNC,
         M_OPEN_DATA => glyph::FOLDER_OPEN,
         M_DATA_DIR => glyph::CLOUD,
+        M_BACKUP => glyph::HISTORY,
         M_ABOUT => glyph::INFO,
         M_ONEPASS | M_OP_LINK => glyph::KEY,
         M_RDP_RETRY => glyph::REFRESH,
@@ -2877,6 +2887,8 @@ impl App {
             return;
         }
         self.draw_view_switch(p, area);
+        self.copy_tables.borrow_mut().clear();
+        self.copy_ctx.borrow_mut().clear();
         p.clip(area, || {
             let cw = (area.w - 72.0).min(1100.0);
             let x = area.x + 36.0;
@@ -2994,12 +3006,35 @@ impl App {
         self.hit(tr, Act::Zoom);
     }
 
+    /// Icona "copia tabella" nell'angolo in alto a destra di una scheda larga `w`.
+    fn copy_button(&self, p: &Painter, x: f32, y: f32, w: f32, title: &str, header: Vec<String>, rows: Vec<Vec<String>>) {
+        let c = pal();
+        let ctx = self.copy_ctx.borrow().clone();
+        let title = match (ctx.is_empty(), title.is_empty()) {
+            (true, _) => title.to_string(),
+            (false, true) => ctx,
+            (false, false) => format!("{ctx} - {title}"),
+        };
+        let mut tables = self.copy_tables.borrow_mut();
+        let act = Act::CopyTable(tables.len());
+        tables.push(CopyTable { title, header, rows });
+        drop(tables);
+        let r = R::new(x + w - 40.0, y + 8.0, 28.0, 26.0);
+        let hov = self.is_hover(&act);
+        if hov {
+            p.round(r, 6.0, c.hover);
+        }
+        p.icon(glyph::COPY, r, Font::IconSmall, if hov { c.text } else { c.text_faint });
+        self.hit(r, act);
+    }
+
     fn card(&self, p: &Painter, x: f32, y: f32, w: f32, title: &str, rows: &[(char, String, String)]) -> f32 {
         let c = pal();
         let card = R::new(x, y, w, 44.0 + rows.len() as f32 * 38.0);
         p.round(card, 10.0, c.card);
         p.round_stroke(card, 10.0, c.border, 1.0);
-        p.text(title, R::new(x + 20.0, y + 12.0, w - 40.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+        p.text(title, R::new(x + 20.0, y + 12.0, w - 70.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+        self.copy_button(p, x, y, w, &nice_title(title), Vec::new(), rows.iter().map(|(_, l, v)| vec![l.clone(), v.clone()]).collect());
         let lw = (w * 0.32).clamp(100.0, 150.0);
         let mut ry = y + 40.0;
         for (i, (g, label, value)) in rows.iter().enumerate() {
@@ -3017,6 +3052,7 @@ impl App {
     fn draw_conn_page(&self, p: &Painter, conn: &Connection, x: f32, mut y: f32, cw: f32) -> f32 {
         let c = pal();
         let pc = proto_color(conn.protocol);
+        *self.copy_ctx.borrow_mut() = conn.display_name();
         let badge = R::new(x, y, 60.0, 60.0);
         p.round_a(badge, 16.0, pc, 0.16);
         p.icon(proto_glyph(conn.protocol), badge, Font::IconLarge, pc);
@@ -3216,6 +3252,7 @@ impl App {
     fn draw_cred_page(&self, p: &Painter, id: u64, x: f32, mut y: f32, cw: f32) -> f32 {
         let Some(cr) = self.store.credential(id) else { return y };
         let c = pal();
+        *self.copy_ctx.borrow_mut() = cr.name.clone();
         let badge = R::new(x, y, 60.0, 60.0);
         p.round_a(badge, 16.0, c.accent, 0.16);
         p.icon(glyph::KEY, badge, Font::IconLarge, c.accent);
@@ -3262,7 +3299,11 @@ impl App {
         let card = R::new(x, y, cw, 48.0 + (used.len().max(1) as f32) * LH);
         p.round(card, 10.0, c.card);
         p.round_stroke(card, 10.0, c.border, 1.0);
-        p.text(&tf!("USATA DA {} CONNESSIONI", "USED BY {} CONNECTIONS", used.len()), R::new(x + 20.0, y + 12.0, cw - 40.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+        p.text(&tf!("USATA DA {} CONNESSIONI", "USED BY {} CONNECTIONS", used.len()), R::new(x + 20.0, y + 12.0, cw - 70.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+        if !used.is_empty() {
+            let rows = used.iter().map(|(cn, how)| vec![cn.display_name(), cn.host.clone(), cn.protocol.label().to_string(), how.clone()]).collect();
+            self.copy_button(p, x, y, cw, t!("Connessioni", "Connections"), vec![t!("Nome", "Name").into(), "Host".into(), t!("Tipo", "Type").into(), t!("Assegnata", "Assigned").into()], rows);
+        }
         if used.is_empty() {
             p.text(t!("Nessuna connessione usa questa credenziale.", "No connection uses this credential."), R::new(x + 20.0, y + 40.0, cw - 40.0, LH), Font::Body, c.text_faint, Align::Left);
         }
@@ -3276,6 +3317,7 @@ impl App {
     fn draw_gw_page(&self, p: &Painter, id: u64, x: f32, mut y: f32, cw: f32) -> f32 {
         let Some(g) = self.store.gateway(id) else { return y };
         let c = pal();
+        *self.copy_ctx.borrow_mut() = g.name.clone();
         let badge = R::new(x, y, 60.0, 60.0);
         p.round_a(badge, 16.0, c.ssh, 0.16);
         p.icon(glyph::NETWORK, badge, Font::IconLarge, c.ssh);
@@ -3320,7 +3362,11 @@ impl App {
         let card = R::new(x, y, cw, 48.0 + (used.len().max(1) as f32) * LH);
         p.round(card, 10.0, c.card);
         p.round_stroke(card, 10.0, c.border, 1.0);
-        p.text(&tf!("USATO DA {} CONNESSIONI", "USED BY {} CONNECTIONS", used.len()), R::new(x + 20.0, y + 12.0, cw - 40.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+        p.text(&tf!("USATO DA {} CONNESSIONI", "USED BY {} CONNECTIONS", used.len()), R::new(x + 20.0, y + 12.0, cw - 70.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+        if !used.is_empty() {
+            let rows = used.iter().map(|cn| vec![cn.display_name(), cn.host.clone(), cn.protocol.label().to_string()]).collect();
+            self.copy_button(p, x, y, cw, t!("Connessioni", "Connections"), vec![t!("Nome", "Name").into(), "Host".into(), t!("Tipo", "Type").into()], rows);
+        }
         if used.is_empty() {
             p.text(t!("Nessuna connessione passa da questo gateway.", "No connection goes through this gateway."), R::new(x + 20.0, y + 40.0, cw - 40.0, LH), Font::Body, c.text_faint, Align::Left);
         }
@@ -3376,6 +3422,7 @@ impl App {
     fn draw_ws_page(&self, p: &Painter, wid: u64, x: f32, mut y: f32, cw: f32) -> f32 {
         let Some(ws) = self.ws_get(wid) else { return y };
         let c = pal();
+        *self.copy_ctx.borrow_mut() = ws.name.clone();
         let last = wid == LAST_WS;
         let badge = R::new(x, y, 60.0, 60.0);
         p.round_a(badge, 16.0, c.accent, 0.16);
@@ -3421,6 +3468,18 @@ impl App {
         p.round(card, 10.0, c.card);
         p.round_stroke(card, 10.0, c.border, 1.0);
         p.text(t!("CONNESSIONI", "CONNECTIONS"), R::new(x + 20.0, y + 12.0, 300.0, 20.0), Font::SmallBold, c.text_faint, Align::Left);
+        if n > 0 {
+            let rows = ws
+                .items
+                .iter()
+                .filter_map(|it| self.store.get(it.conn))
+                .map(|cn| {
+                    let st = self.conn_status(cn.id).map(|s| status_label(s).to_string()).unwrap_or_else(|| "-".into());
+                    vec![cn.display_name(), cn.host.clone(), cn.protocol.label().to_string(), st]
+                })
+                .collect();
+            self.copy_button(p, x, y, cw, t!("Connessioni", "Connections"), vec![t!("Nome", "Name").into(), "Host".into(), t!("Tipo", "Type").into(), t!("Stato", "Status").into()], rows);
+        }
         if n == 0 {
             p.text(
                 t!("Nessuna connessione: aggiungile dal menu di una connessione (Aggiungi a spazio di lavoro).", "No connections: add them from a connection's menu (Add to workspace)."),
@@ -3613,6 +3672,36 @@ impl App {
         let bw = crate::gfx::measure(&all_label, Font::BodyBold) + 54.0;
         if conns.len() > 1 {
             self.button(p, R::new(fr.right() + 10.0, y, bw, 34.0), glyph::CHECK, &all_label, false, Act::Cmd(M_TABLE_ALL));
+        }
+        if !conns.is_empty() {
+            *self.copy_ctx.borrow_mut() = title.to_string();
+            let with_vm = conns.iter().any(|cn| cn.vm.is_some());
+            let mut header: Vec<String> = [t!("Nome", "Name"), "Host", t!("Tipo", "Type"), t!("Stato", "Status"), t!("Utente", "User"), t!("Credenziale", "Credential"), t!("Sottocartella", "Subfolder"), t!("Ultimo uso", "Last used")]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            if with_vm {
+                header.insert(2, t!("Sistema operativo", "Operating system").into());
+            }
+            let today = now_secs() / 86_400;
+            let rows = conns
+                .iter()
+                .map(|cn| {
+                    let off = cn.vm.as_ref().map(|v| !v.powered_on()).unwrap_or(false);
+                    let st = match self.conn_status(cn.id) {
+                        Some(st) => status_label(st).to_string(),
+                        None if off => t!("VM spenta", "VM powered off").to_string(),
+                        None => "-".to_string(),
+                    };
+                    let mut r = vec![cn.display_name(), cn.host.clone(), cn.protocol.label().to_string(), st, or_dash(self.user_of(cn)), or_dash(self.credential_of(cn)), or_dash(rel(cn)), days_ago(cn.last_used, today)];
+                    if with_vm {
+                        r.insert(2, or_dash(cn.vm.as_ref().map(|v| v.guest_os.clone()).unwrap_or_default()));
+                    }
+                    r
+                })
+                .collect();
+            // Allineata alla riga del filtro, sul bordo destro della tabella.
+            self.copy_button(p, x, y - 5.0, cw + 12.0, "", header, rows);
         }
         y += 44.0;
         *self.table_ids.borrow_mut() = conns.iter().map(|c| c.id).collect();
@@ -4565,6 +4654,15 @@ impl App {
                     self.ensure_visible(i);
                 }
             }
+            Act::CopyTable(i) => {
+                let t = self.copy_tables.borrow().get(i).cloned();
+                if let Some(t) = t {
+                    clipboard_set_table(self.hwnd, &t);
+                    self.clip_secret = None;
+                    let what = if t.title.is_empty() { t!("Tabella", "Table").to_string() } else { tf!("Tabella «{}»", "Table \"{}\"", t.title) };
+                    self.set_status(&tf!("{what} copiata negli appunti ({} righe).", "{what} copied to the clipboard ({} rows).", t.rows.len()), pal().ok);
+                }
+            }
             Act::WsRemove(conn) => {
                 if let Some(Key::Work(id) | Key::FavWork(id)) = self.sel {
                     if let Some(w) = self.store.workspaces.iter_mut().find(|w| w.id == id) {
@@ -4855,6 +4953,7 @@ impl App {
             (M_DATA_DIR, t!("Cartella dati (es. Dropbox, Google Drive)…", "Data folder (e.g. Dropbox, Google Drive)…"), Store::portable_path().is_none(), false),
             (M_DATA_DEFAULT, t!("Riporta i dati nella cartella predefinita", "Move data back to the default folder"), Store::custom_dir().is_some() && Store::portable_path().is_none(), false),
             (M_OPEN_DATA, t!("Apri cartella dati", "Open data folder"), true, false),
+            (M_BACKUP, t!("Backup delle connessioni…", "Connections backup…"), true, false),
         ])
     }
 
@@ -7906,6 +8005,15 @@ shell working directory:s:{}
                 }
             }
             M_DATA_DEFAULT => self.move_data(None),
+            M_BACKUP => {
+                if let Some(written) = setdlg::backup_settings(self.hwnd) {
+                    let msg = match written {
+                        Some(f) => tf!("Backup salvato in {}", "Backup saved to {}", f.display()),
+                        None => tf!("Backup delle connessioni in {}", "Connections backup in {}", Store::backup_dir().display()),
+                    };
+                    self.set_status(&msg, pal().ok);
+                }
+            }
             M_UPDATE_AUTO => {
                 self.store.ui.update_off = !self.store.ui.update_off;
                 self.save();
@@ -8197,7 +8305,7 @@ impl Drop for App {
     }
 }
 
-fn shell_open(file: &str, params: &str) {
+pub fn shell_open(file: &str, params: &str) {
     let f = w(file);
     let p = w(params);
     unsafe {
@@ -8206,6 +8314,19 @@ fn shell_open(file: &str, params: &str) {
 }
 
 // ---------------------------------------------------------------- subclass ricerca
+
+/// Titolo di una scheda per la tabella copiata: "VCENTER" -> "vCenter", "DETTAGLI" -> "Dettagli".
+fn nice_title(s: &str) -> String {
+    let low = s.to_lowercase();
+    if low == "vcenter" {
+        return "vCenter".into();
+    }
+    let mut ch = low.chars();
+    match ch.next() {
+        Some(f) => f.to_uppercase().chain(ch).collect(),
+        None => String::new(),
+    }
+}
 
 fn or_dash(s: String) -> String {
     if s.is_empty() { "-".into() } else { s }

@@ -23,16 +23,24 @@ pub enum GroupBy {
     /// Datacenter › cartelle vCenter.
     #[default]
     Folder,
+    /// Famiglia › sistema operativo guest (es. Windows › Windows Server 2019).
+    Os,
 }
 
 impl GroupBy {
-    pub const ALL: [GroupBy; 3] = [GroupBy::Folder, GroupBy::Datacenter, GroupBy::Attribute];
+    pub const ALL: [GroupBy; 4] = [GroupBy::Folder, GroupBy::Datacenter, GroupBy::Attribute, GroupBy::Os];
     pub fn label(self) -> &'static str {
         match self {
             GroupBy::Attribute => "Custom attribute",
             GroupBy::Datacenter => "Datacenter",
             GroupBy::Folder => t!("Datacenter › cartelle vCenter", "Datacenter › vCenter folders"),
+            GroupBy::Os => t!("Sistema operativo", "Operating system"),
         }
+    }
+
+    /// Voce scelta nella combo (indice fuori intervallo = ultima voce).
+    pub fn from_index(i: usize) -> GroupBy {
+        GroupBy::ALL[i.min(GroupBy::ALL.len() - 1)]
     }
 }
 
@@ -232,9 +240,39 @@ pub fn group_parts(src: &VcenterSource, vm: &Vm) -> Vec<String> {
             }
         }
         GroupBy::Datacenter => parts.push(clean_folder(&vm.datacenter)),
+        GroupBy::Os => parts.extend(os_parts(vm)),
         GroupBy::Folder | GroupBy::Attribute => folders(&mut parts),
     }
     parts
+}
+
+/// Famiglia e nome breve del sistema operativo guest:
+/// "Microsoft Windows Server 2019 (64-bit)" -> ["Windows", "Windows Server 2019"].
+/// I nomi delle cartelle sono percorsi salvati: restano uguali in entrambe le lingue.
+fn os_parts(vm: &Vm) -> Vec<String> {
+    let full = vm.guest_os.trim();
+    if full.is_empty() {
+        return vec!["SO non rilevato".into()];
+    }
+    let mut name = full.strip_prefix("Microsoft ").unwrap_or(full).to_string();
+    for suffix in [" (64-bit)", " (32-bit)"] {
+        if let Some(n) = name.strip_suffix(suffix) {
+            name = n.to_string();
+        }
+    }
+    let low = full.to_lowercase();
+    let family = if vm.is_windows() {
+        "Windows"
+    } else if vm.guest_family == "linuxGuest"
+        || ["linux", "ubuntu", "debian", "centos", "red hat", "suse", "photon", "rocky", "alma"].iter().any(|k| low.contains(k))
+    {
+        "Linux"
+    } else if low.contains("bsd") {
+        "BSD"
+    } else {
+        "Altro"
+    };
+    vec![family.into(), clean_folder(&name)]
 }
 
 impl Vm {
@@ -860,6 +898,21 @@ mod tests {
         assert_eq!(group_parts(&s, &v), ["DC_MAIN", "Server", "Produzione"]);
         s.group_by = GroupBy::Datacenter;
         assert_eq!(group_parts(&s, &v), ["DC_MAIN"]);
+        // Sistema operativo: famiglia › nome senza "Microsoft" e senza "(64-bit)".
+        s.group_by = GroupBy::Os;
+        v.guest_os = "Microsoft Windows Server 2019 (64-bit)".into();
+        assert_eq!(group_parts(&s, &v), ["Windows", "Windows Server 2019"]);
+        // VM spenta: famiglia non riportata, la si ricava dal nome.
+        v.guest_family.clear();
+        v.guest_os = "Ubuntu Linux (64-bit)".into();
+        assert_eq!(group_parts(&s, &v), ["Linux", "Ubuntu Linux"]);
+        v.guest_os = "FreeBSD 11 (64-bit)".into();
+        assert_eq!(group_parts(&s, &v), ["BSD", "FreeBSD 11"]);
+        v.guest_os = "FortiAnalyzer-VM64 v7.0.16".into();
+        assert_eq!(group_parts(&s, &v), ["Altro", "FortiAnalyzer-VM64 v7.0.16"]);
+        v.guest_os.clear();
+        assert_eq!(group_parts(&s, &v), ["SO non rilevato"]);
+        assert_eq!(serde_json::to_value(GroupBy::Os).unwrap(), "os");
         assert_eq!(parse_attr_list(" company,  business unit ,"), ["company", "business unit"]);
     }
 

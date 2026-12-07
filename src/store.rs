@@ -432,11 +432,45 @@ static LAST_DISK: std::sync::Mutex<Option<(std::time::SystemTime, u64)>> = std::
 /// Cartella dati scelta non raggiungibile all'avvio: per questa volta si usano i dati locali.
 static FORCE_LOCAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[derive(Serialize, Deserialize, Default)]
+/// Impostazioni di questo PC (location.json in %APPDATA%\Omnix, mai sincronizzato).
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
 #[serde(default)]
 struct Location {
     /// Cartella con connections.json scelta dall'utente (es. dentro Dropbox o Google Drive).
+    #[serde(skip_serializing_if = "String::is_empty")]
     data_dir: String,
+    /// Cartella dei backup giornalieri scelta dall'utente (es. dentro OneDrive).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    backup_dir: String,
+    /// Backup giornalieri da tenere (0 = `BACKUP_KEEP`).
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    backup_keep: usize,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Backup giornalieri tenuti se l'utente non sceglie un altro numero.
+pub const BACKUP_KEEP: usize = 10;
+
+/// Tiene solo gli ultimi `keep` backup con questo suffisso (i nomi con la data si ordinano
+/// da soli; i backup degli altri PC nella stessa cartella non si toccano).
+fn prune_backups(dir: &std::path::Path, suffix: &str, keep: usize) {
+    let date_len = "connections-AAAA-MM-GG".len();
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|f| {
+            f.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("connections-") && n.len() == date_len + suffix.len() + ".json".len() && n.ends_with(&format!("{suffix}.json"))
+            })
+        })
+        .collect();
+    files.sort();
+    while files.len() > keep {
+        let _ = std::fs::remove_file(files.remove(0));
+    }
 }
 
 impl Store {
@@ -452,27 +486,53 @@ impl Store {
         p.exists().then_some(p)
     }
 
+    fn read_location() -> Location {
+        std::fs::read(Self::local_dir().join("location.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Scrive location.json (e lo toglie se non resta nessuna scelta).
+    fn write_location(l: &Location) -> std::io::Result<()> {
+        let f = Self::local_dir().join("location.json");
+        if *l == Location::default() {
+            return match std::fs::remove_file(f) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            };
+        }
+        std::fs::create_dir_all(Self::local_dir())?;
+        std::fs::write(f, serde_json::to_vec_pretty(l)?)
+    }
+
     /// Cartella dati scelta dall'utente (vuota = quella predefinita in %APPDATA%).
     pub fn custom_dir() -> Option<PathBuf> {
-        let b = std::fs::read(Self::local_dir().join("location.json")).ok()?;
-        let l: Location = serde_json::from_slice(&b).ok()?;
-        Some(PathBuf::from(l.data_dir.trim())).filter(|p| !p.as_os_str().is_empty())
+        Some(PathBuf::from(Self::read_location().data_dir.trim())).filter(|p| !p.as_os_str().is_empty())
     }
 
     /// Imposta (o, con None, toglie) la cartella dati scelta dall'utente.
     pub fn set_custom_dir(dir: Option<&std::path::Path>) -> std::io::Result<()> {
-        let f = Self::local_dir().join("location.json");
-        match dir {
-            Some(d) => {
-                std::fs::create_dir_all(Self::local_dir())?;
-                let l = Location { data_dir: d.display().to_string() };
-                std::fs::write(f, serde_json::to_vec_pretty(&l)?)
-            }
-            None => match std::fs::remove_file(f) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
-        }
+        let mut l = Self::read_location();
+        l.data_dir = dir.map(|d| d.display().to_string()).unwrap_or_default();
+        Self::write_location(&l)
+    }
+
+    /// Cartella dei backup scelta dall'utente (None = sottocartella "backup" accanto ai dati)
+    /// e numero di backup giornalieri da tenere.
+    pub fn backup_settings() -> (Option<PathBuf>, usize) {
+        let l = Self::read_location();
+        let dir = Some(PathBuf::from(l.backup_dir.trim())).filter(|p| !p.as_os_str().is_empty());
+        (dir, if l.backup_keep == 0 { BACKUP_KEEP } else { l.backup_keep })
+    }
+
+    pub fn set_backup_settings(dir: Option<&std::path::Path>, keep: usize) -> std::io::Result<()> {
+        let mut l = Self::read_location();
+        l.backup_dir = dir.map(|d| d.display().to_string()).unwrap_or_default();
+        l.backup_keep = if keep == BACKUP_KEEP { 0 } else { keep };
+        Self::write_location(&l)
+    }
+
+    /// Cartella in cui finiscono i backup giornalieri.
+    pub fn backup_dir() -> PathBuf {
+        Self::backup_settings().0.unwrap_or_else(|| Self::path().parent().map(|d| d.join("backup")).unwrap_or_else(|| PathBuf::from("backup")))
     }
 
     /// Per questa sessione si usano i dati locali (cartella scelta non raggiungibile).
@@ -645,7 +705,7 @@ impl Store {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        Self::daily_backup(&p);
+        Self::daily_backup(&p, false);
         let tmp = p.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(&tmp, &p)?;
@@ -653,30 +713,39 @@ impl Store {
         Ok(())
     }
 
-    /// Prima del primo salvataggio di ogni giorno copia il file attuale in
-    /// `backup\connections-AAAA-MM-GG.json` (accanto ai dati) e tiene gli ultimi 10.
-    fn daily_backup(p: &std::path::Path) {
-        let Some(dir) = p.parent().map(|d| d.join("backup")) else { return };
+    /// Prima del primo salvataggio di ogni giorno copia il file attuale nella cartella dei
+    /// backup (`backup` accanto ai dati, o quella scelta dall'utente) come
+    /// `connections-AAAA-MM-GG.json` e tiene solo gli ultimi. In una cartella scelta
+    /// dall'utente (es. OneDrive, magari condivisa da più PC) il nome porta anche il PC:
+    /// `connections-AAAA-MM-GG-PC.json`. Se quella cartella non è raggiungibile il backup va
+    /// comunque nella cartella predefinita. Con `force` sostituisce quello di oggi.
+    /// Restituisce il file scritto.
+    pub fn daily_backup(p: &std::path::Path, force: bool) -> Option<PathBuf> {
         if !p.exists() {
-            return;
+            return None;
         }
+        let (custom, keep) = Self::backup_settings();
+        let default = p.parent()?.join("backup");
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let (y, m, d) = civil_from_days((secs / 86_400) as i64);
-        let dest = dir.join(format!("connections-{y:04}-{m:02}-{d:02}.json"));
-        if dest.exists() || std::fs::create_dir_all(&dir).is_err() || std::fs::copy(p, &dest).is_err() {
-            return;
+        let pc = std::env::var("COMPUTERNAME").unwrap_or_default().replace(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_', "");
+        let mut targets: Vec<(PathBuf, String)> = Vec::new();
+        if let Some(c) = custom {
+            targets.push((c, if pc.is_empty() { String::new() } else { format!("-{pc}") }));
         }
-        // Solo gli ultimi 10 (i nomi con la data si ordinano da soli).
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            let mut files: Vec<PathBuf> = rd
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|f| f.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("connections-") && n.ends_with(".json")))
-                .collect();
-            files.sort();
-            while files.len() > 10 {
-                let _ = std::fs::remove_file(files.remove(0));
+        targets.push((default, String::new()));
+        for (dir, suffix) in targets {
+            let dest = dir.join(format!("connections-{y:04}-{m:02}-{d:02}{suffix}.json"));
+            if dest.exists() && !force {
+                return None;
             }
+            if std::fs::create_dir_all(&dir).is_err() || std::fs::copy(p, &dest).is_err() {
+                continue;
+            }
+            prune_backups(&dir, &suffix, keep.max(1));
+            return Some(dest);
         }
+        None
     }
 
     pub fn alloc_id(&mut self) -> u64 {
@@ -819,6 +888,36 @@ mod date_tests {
         assert_eq!(super::civil_from_days(0), (1970, 1, 1));
         assert_eq!(super::civil_from_days(20_787), (2026, 11, 30));
         assert_eq!(super::civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn prune_keeps_latest_per_pc() {
+        let dir = std::env::temp_dir().join(format!("omnix-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "connections-2026-12-01-PC1.json",
+            "connections-2026-12-02-PC1.json",
+            "connections-2026-12-03-PC1.json",
+            "connections-2026-12-01-PC2.json",
+            "connections-2026-12-01.json",
+            "altro.json",
+        ];
+        for n in names {
+            std::fs::write(dir.join(n), "{}").unwrap();
+        }
+        super::prune_backups(&dir, "-PC1", 2);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(
+            left,
+            ["altro.json", "connections-2026-12-01-PC2.json", "connections-2026-12-01.json", "connections-2026-12-02-PC1.json", "connections-2026-12-03-PC1.json"]
+        );
+        // Senza suffisso: solo i backup "senza PC" (ne resta 1 su 1).
+        super::prune_backups(&dir, "", 0);
+        assert!(!dir.join("connections-2026-12-01.json").exists());
+        assert!(dir.join("connections-2026-12-01-PC2.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

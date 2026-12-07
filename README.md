@@ -242,7 +242,9 @@ Impostazioni › **Sorgenti vCenter…** (o "Aggiungi vCenter" nella Dashboard):
   **Custom attribute**: uno o più attributi in ordine, un livello di cartelle ciascuno
   (es. `Company, Business Unit`), scelti dall'elenco letto dal vCenter con il pulsante «…».
   Le VM senza il primo attributo vanno in «Senza <attributo>» o nelle cartelle vCenter;
-  se manca un livello successivo ci si ferma al precedente;
+  se manca un livello successivo ci si ferma al precedente; oppure **Sistema operativo**:
+  famiglia › versione (es. `Windows › Windows Server 2019`, `Linux › Ubuntu Linux`), con le VM
+  senza SO riportato in «SO non rilevato»;
 - Windows → RDP, Linux/altro → SSH; host = IP del guest (predefinito) o nome DNS;
 - VM con più schede di rete: nella connessione il campo **Host** propone tutti gli IP della VM
   e il suo nome DNS, oppure si scrive a mano un altro indirizzo. L'host scelto o scritto a mano
@@ -496,6 +498,13 @@ l'eseguibile viene spostato, al primo avvio il percorso si aggiorna da solo.
 Le connessioni sono in `%APPDATA%\Omnix\connections.json` (senza password). Ogni giorno, al primo
 salvataggio, Omnix ne copia la versione precedente in `backup\connections-AAAA-MM-GG.json`
 (ultimi 10 giorni): per ripristinarne una, chiudi Omnix e copiala al posto di `connections.json`.
+
+**Cartella backup** (Impostazioni › **Backup delle connessioni…**): i backup giornalieri possono
+andare in una cartella a scelta, ad esempio in OneDrive, così sopravvivono a un guasto del disco
+anche se i dati restano sul PC. Lì il file porta anche il nome del PC
+(`connections-AAAA-MM-GG-PC.json`), così più PC possono condividere la stessa cartella; si sceglie
+anche quante copie tenere. Se la cartella non è raggiungibile il backup va in quella predefinita.
+L'impostazione vale solo per il PC (`location.json`); le password non sono mai nei backup.
 Può essere aperta una sola copia di Omnix per cartella dati. Se accanto
 all'eseguibile esiste un `connections.json`, viene usato quello (modalità portable).
 

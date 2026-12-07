@@ -74,8 +74,9 @@ fn check_data() -> bool {
                 let r = util::native_message_box(
                     HWND::default(),
                     &tf!(
-                        "Impossibile leggere le connessioni:\n{e}\n\nSe il file è in una cartella sincronizzata potrebbe essere in aggiornamento: riprova tra poco. I backup giornalieri sono nella sottocartella \"backup\".",
-                        "Unable to read the connections:\n{e}\n\nIf the file is in a synced folder it may be updating: try again shortly. Daily backups are in the \"backup\" subfolder."
+                        "Impossibile leggere le connessioni:\n{e}\n\nSe il file è in una cartella sincronizzata potrebbe essere in aggiornamento: riprova tra poco. I backup giornalieri sono in:\n{}",
+                        "Unable to read the connections:\n{e}\n\nIf the file is in a synced folder it may be updating: try again shortly. Daily backups are in:\n{}",
+                        store::Store::backup_dir().display()
                     ),
                     "Omnix",
                     MB_RETRYCANCEL | MB_ICONERROR,

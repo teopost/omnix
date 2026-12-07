@@ -51,6 +51,10 @@ const ID_GCRED: i32 = 252;
 const ID_GKEY: i32 = 253;
 const ID_GKEYBTN: i32 = 254;
 const ID_GVIA: i32 = 255;
+const ID_BKDIR: i32 = 260;
+const ID_BKBTN: i32 = 261;
+const ID_BKKEEP: i32 = 262;
+const ID_BKOPEN: i32 = 263;
 
 fn set_cue(h: HWND, text: &str) {
     let t = w(text);
@@ -539,6 +543,78 @@ pub fn with_wait_cursor<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+// ------------------------------------------------------------------ backup
+
+/// Cartella e numero dei backup giornalieri delle connessioni (impostazione di questo PC).
+/// Restituisce il file di backup scritto subito con la nuova cartella, se è cambiata.
+pub fn backup_settings(owner: HWND) -> Option<Option<std::path::PathBuf>> {
+    const W: i32 = 600;
+    let (dir, keep) = Store::backup_settings();
+    let default = Store::path().parent().map(|d| d.join("backup")).unwrap_or_default();
+    let mut f = Form::new(owner, t!("Backup delle connessioni", "Connections backup"), W, 400);
+    f.paragraph(
+        &tf!(
+            "Ogni giorno, prima del primo salvataggio, Omnix copia le connessioni (cartelle, regole, spazi di lavoro, impostazioni) in un file con la data. Scegli una cartella sincronizzata, ad esempio in OneDrive, per ritrovarle anche se il disco del PC si rompe.\n\nLe password non sono nei backup: restano nel Credential Manager di Windows o in 1Password.\n\nCartella predefinita: {}",
+            "Every day, before the first save, Omnix copies the connections (folders, rules, workspaces, settings) to a dated file. Choose a synced folder, for example in OneDrive, to get them back even if the PC disk fails.\n\nPasswords are not in the backups: they stay in the Windows Credential Manager or in 1Password.\n\nDefault folder: {}",
+            default.display()
+        ),
+        Some((crate::gfx::glyph::HISTORY, crate::theme::pal().accent)),
+    );
+    let cur = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+    let h = f.row_edit_button(t!("Cartella backup", "Backup folder"), ID_BKDIR, &cur, ID_BKBTN);
+    set_cue(h, t!("vuoto = cartella predefinita", "empty = default folder"));
+    f.row_edit(t!("Copie da tenere", "Copies to keep"), ID_BKKEEP, &keep.to_string(), ES_NUMBER as u32);
+    f.note_line(t!(
+        "In una cartella scelta da te il nome del file contiene anche il nome del PC, così più PC possono usare la stessa cartella.",
+        "In a folder you choose the file name also contains the PC name, so several PCs can share the same folder."
+    ));
+    f.row_button_note(ID_BKOPEN, t!("Apri cartella", "Open folder"), 130.0, t!("Mostra i backup già salvati.", "Shows the backups saved so far."));
+    f.buttons(t!("Salva", "Save"), W);
+    f.fit_height(W);
+    let fallback = default.clone();
+    f.set_command(Box::new(move |f: &Form, id, _code| match id {
+        ID_BKBTN => {
+            if let Some(d) = crate::mainwin::pick_folder(f.hwnd, t!("Cartella dei backup delle connessioni", "Folder for the connections backups")) {
+                set_text(f.item(ID_BKDIR), &d.display().to_string());
+            }
+        }
+        ID_BKOPEN => {
+            let t = f.text(ID_BKDIR);
+            let d = if t.trim().is_empty() { fallback.clone() } else { std::path::PathBuf::from(t.trim()) };
+            let _ = std::fs::create_dir_all(&d);
+            crate::mainwin::shell_open(&d.display().to_string(), "");
+        }
+        IDOK_ => {
+            let t = f.text(ID_BKDIR);
+            if !t.trim().is_empty() && std::fs::create_dir_all(t.trim()).is_err() {
+                message_box(
+                    f.hwnd,
+                    &tf!("Impossibile usare la cartella:\n{}", "Unable to use the folder:\n{}", t.trim()),
+                    "Omnix",
+                    MB_ICONWARNING,
+                );
+                return;
+            }
+            f.close(IDOK_);
+        }
+        IDCANCEL_ => f.close(IDCANCEL_),
+        _ => {}
+    }));
+    if f.run_modal(owner, h) != IDOK_ {
+        return None;
+    }
+    let t = f.text(ID_BKDIR).trim().to_string();
+    let new_dir = (!t.is_empty()).then(|| std::path::PathBuf::from(&t));
+    let new_keep = f.text(ID_BKKEEP).trim().parse::<usize>().unwrap_or(keep).clamp(1, 3650);
+    if let Err(e) = Store::set_backup_settings(new_dir.as_deref(), new_keep) {
+        message_box(owner, &tf!("Impossibile salvare l'impostazione:\n{e}", "Unable to save the setting:\n{e}"), "Omnix", MB_ICONERROR);
+        return None;
+    }
+    // Primo backup subito nella nuova cartella, così si vede che funziona.
+    let changed = new_dir != dir;
+    Some(if changed { Store::daily_backup(&Store::path(), false) } else { None })
+}
+
 // ------------------------------------------------------------------ vCenter
 
 pub enum VcAction {
@@ -704,7 +780,7 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
                 message_box(f.hwnd, t!("Specifica l'indirizzo del vCenter.", "Enter the vCenter address."), "Omnix", MB_ICONWARNING);
                 return;
             }
-            if GroupBy::ALL[f.combo_sel(ID_GROUPBY).min(2)] == GroupBy::Attribute && parse_attr_list(&f.text(ID_ATTRS)).is_empty() {
+            if GroupBy::from_index(f.combo_sel(ID_GROUPBY)) == GroupBy::Attribute && parse_attr_list(&f.text(ID_ATTRS)).is_empty() {
                 message_box(
                     f.hwnd,
                     t!(
@@ -744,7 +820,7 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     v.url = f.text(ID_URL).trim().to_string();
     v.credential = cids[f.combo_sel(ID_VCCRED)];
     v.ignore_cert = f.checked(ID_IGNCERT);
-    v.group_by = GroupBy::ALL[f.combo_sel(ID_GROUPBY).min(2)];
+    v.group_by = GroupBy::from_index(f.combo_sel(ID_GROUPBY));
     v.group_attrs = parse_attr_list(&f.text(ID_ATTRS));
     v.missing_attr = MissingAttr::ALL[f.combo_sel(ID_MISSING).min(1)];
     v.root = f.text(ID_ROOT).trim().to_string();
@@ -766,7 +842,7 @@ fn apply_hideoff(f: &Form) {
 
 /// Attributi e "se manca" hanno senso solo con il raggruppamento per custom attribute.
 fn apply_groupby(f: &Form) {
-    let on = GroupBy::ALL[f.combo_sel(ID_GROUPBY).min(2)] == GroupBy::Attribute;
+    let on = GroupBy::from_index(f.combo_sel(ID_GROUPBY)) == GroupBy::Attribute;
     for id in [ID_ATTRS, ID_ATTRBTN, ID_MISSING] {
         f.enable(id, on);
     }
