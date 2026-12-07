@@ -16,6 +16,7 @@ mod mainwin;
 mod menu;
 mod onepass;
 mod opdlg;
+mod optdlg;
 mod rdp;
 mod rules;
 mod rulesdlg;

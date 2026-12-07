@@ -7,12 +7,12 @@
 live in tabs; VMs sync from vCenter; rules assign the right credentials (Windows Credential Manager
 or 1Password); Alt+Space quick search, detachable tabs, auto-hide panel, command-done
 notifications. The UI is available in **English and Italian** (follows Windows, or Settings ›
-Language). Website: **https://teopost.github.io/omnix/**
+Options › Language). Website: **https://teopost.github.io/omnix/**
 
 **🇮🇹 Italiano** - Gestore di connessioni remote **RDP** e **SSH** per Windows, nativo e leggero
 (Rust + Win32, Direct2D/DirectWrite). Interfaccia in stile Royal TSX: navigatore a sinistra,
 sessioni in schede. Interfaccia in **italiano e inglese** (segue Windows, oppure Impostazioni ›
-Lingua). Sito: **https://teopost.github.io/omnix/** - il resto di questo documento è in italiano.
+Opzioni › Lingua). Sito: **https://teopost.github.io/omnix/** - il resto di questo documento è in italiano.
 
 **Download / Installazione**: dalla pagina [Releases](https://github.com/teopost/omnix/releases)
 scarica `Omnix-Setup-<versione>.exe` e avvialo. Non servono diritti di amministratore (si installa
@@ -45,7 +45,7 @@ Servono due export di RDM (File › Esporta), con **Credenziali** spuntato:
 2. **CSV**: RDM lo mette in uno zip protetto da una password scelta da te; estrai il `.csv`
    (es. con 7-Zip). Contiene le password **in chiaro**, ma non i collegamenti alle credenziali.
 
-In Omnix: **«+» › Importa da Remote Desktop Manager…** (o Impostazioni › stessa voce): scegli il
+In Omnix: **«+» › Importa da Remote Desktop Manager…**: scegli il
 `.rdm`, poi Omnix chiede il CSV. Le password del CSV vengono abbinate alle voci del `.rdm` per
 cartella e nome (e host) e salvate nel **Gestione credenziali di Windows**; alla fine Omnix propone
 di eliminare il CSV. Senza CSV si importano solo le connessioni.
@@ -200,7 +200,7 @@ migrazione»). Compaiono nella sezione «Spazi di lavoro» in cima al pannello.
 - **Gestirlo**: selezionandolo, la Dashboard mostra le connessioni (con la ✕ per toglierle) e i
   pulsanti Aggiorna con le sessioni aperte, Rinomina, Elimina.
 - **Ultima sessione**: alla chiusura Omnix ricorda le sessioni aperte. Si riaprono con un clic,
-  oppure da sole all'avvio con Impostazioni › «Riapri le sessioni all'avvio» (non quando Omnix
+  oppure da sole all'avvio con Impostazioni › Opzioni › Sessioni › «Riapri all'avvio le sessioni aperte alla chiusura» (non quando Omnix
   parte nascosto nell'area di notifica con Windows).
 - **Cartelle**: tasto destro sull'intestazione «Spazi di lavoro» (o su uno spazio di lavoro, o su
   una cartella) › «Nuova cartella…», anche con sottocartelle. Trascina uno spazio di lavoro su una
@@ -216,11 +216,11 @@ Gli spazi di lavoro sono nel file dati, quindi seguono la cartella dati (es. Dro
 Trascina file o cartelle sulla sessione RDP: Omnix li passa alla sessione tramite gli appunti
 (serve «Redireziona gli appunti», attiva di default) e li incolla dove li hai rilasciati, con un
 clic e Ctrl+V nella sessione. Rilasciali su una cartella aperta o sul desktop remoto, non sopra un
-pulsante. Con Impostazioni › «RDP: incolla subito i file trascinati» disattivato restano solo
+pulsante. Con Impostazioni › Opzioni › Sessioni › «Incolla subito i file trascinati nella sessione» disattivato restano solo
 negli appunti: li incolli tu con Ctrl+V nella cartella remota.
 
 Se il server usa un certificato autofirmato, o lo raggiungi per IP, Windows mostra l'avviso
-«Impossibile verificare l'identità del computer remoto». Disattivando Impostazioni › «RDP: avvisa
+«Impossibile verificare l'identità del computer remoto». Disattivando Impostazioni › Opzioni › Sessioni › «Avvisa
 se l'identità del server non è verificabile» le sessioni si collegano senza chiederlo. Fallo solo
 su reti di cui ti fidi: senza la verifica non ti accorgi di un server che si spaccia per un altro.
 
@@ -229,7 +229,7 @@ su reti di cui ti fidi: senza la verifica non ti accorgi di un server che si spa
 Se una sessione RDP cade senza che tu l'abbia chiusa (es. riavvio della VM), Omnix riprova da
 solo ogni 15 secondi per 15 minuti, con il conto alla rovescia e il pulsante «Annulla tentativi».
 Lo stesso vale per le sessioni SSH persistenti con tmux, screen o herdr (vedi [Sessioni SSH persistenti](#sessioni-ssh-persistenti-tmux-screen-o-herdr)).
-Si disattiva da Impostazioni › Riconnetti da solo le sessioni cadute. «Riconnetti» resta anche
+Si disattiva da Impostazioni › Opzioni › Sessioni › Riconnetti da solo le sessioni cadute. «Riconnetti» resta anche
 nel tasto destro sulla scheda.
 
 ## vCenter
@@ -308,8 +308,8 @@ regole equivalenti al primo avvio.
   e dal tasto destro credenziale, preferiti, spazio di lavoro, colore e icona.
 - **Pannello connessioni nascondibile**: pulsante in alto a sinistra della barra delle schede o
   **Ctrl+Maiusc+B**; sotto gli 820 px di larghezza si nasconde da solo.
-- **Nascondi automaticamente** (puntina in cima al pannello, o Impostazioni › Nascondi
-  automaticamente il pannello): con sessioni aperte il pannello sparisce e ricompare portando il
+- **Nascondi automaticamente** (puntina in cima al pannello, o Impostazioni › Opzioni ›
+  Nascondi automaticamente il pannello): con sessioni aperte il pannello sparisce e ricompare portando il
   mouse sul bordo sinistro (o con Ctrl+Maiusc+B / Ctrl+Maiusc+F), *sopra* la sessione, che non
   viene ridimensionata (nessun cambio di risoluzione RDP). Si richiude uscendo col mouse,
   aprendo una connessione o con Esc. Senza sessioni aperte il pannello resta fisso.
@@ -420,8 +420,8 @@ guardando quella sessione (finestra ridotta, altra scheda o altra applicazione),
 quando ricompare il prompt - Omnix mostra una notifica di Windows («Server: «apt upgrade»
 terminato dopo 3 min 12 s»), fa lampeggiare il pulsante sulla barra delle applicazioni e mette
 un pallino sulla scheda. Clic sulla notifica = si torna a quella sessione. Notifica anche la
-campanella del terminale (es. `comando_lungo; tput bel`). Si disattiva da Impostazioni › Notifica
-la fine dei comandi lunghi. Non vale dentro i programmi a schermo intero (vim, htop, less).
+campanella del terminale (es. `comando_lungo; tput bel`). Si disattiva da Impostazioni › Opzioni ›
+Notifica la fine dei comandi lunghi. Non vale dentro i programmi a schermo intero (vim, htop, less).
 
 **Anteprima dall'area di notifica**: con Omnix ridotta, passando il mouse sulla sua icona accanto
 all'orologio compaiono le miniature delle sessioni aperte (fino a 6), aggiornate ogni secondo: i
@@ -431,7 +431,7 @@ Omnix si riapre su quella sessione.
 
 ## Aspetto del terminale
 
-Impostazioni (ingranaggio) › **Aspetto terminale…**: schema colori (Omnix, Campbell, One Half
+Impostazioni (ingranaggio) › Opzioni › Sessioni › **Aspetto terminale…**: schema colori (Omnix, Campbell, One Half
 Dark/Light, Solarized Dark/Light, Dracula, Nord, Gruvbox, Monokai, Tokyo Night, Catppuccin,
 Verde fosforo), font a larghezza fissa installato, dimensione, forma del cursore, cronologia e
 grassetto brillante, con anteprima. Le modifiche si applicano subito alle sessioni aperte.
@@ -488,7 +488,7 @@ dell'interfaccia.
 
 ## Avvio con Windows
 
-Impostazioni › **Avvia con Windows**: Omnix parte all'accesso, solo nell'area di notifica
+Impostazioni › Opzioni › **Avvia con Windows**: Omnix parte all'accesso, solo nell'area di notifica
 (`omnix.exe --tray`), pronto per Alt+Spazio. È una voce nel registro dell'utente
 (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), senza diritti di amministratore; se
 l'eseguibile viene spostato, al primo avvio il percorso si aggiorna da solo.
@@ -499,7 +499,7 @@ Le connessioni sono in `%APPDATA%\Omnix\connections.json` (senza password). Ogni
 salvataggio, Omnix ne copia la versione precedente in `backup\connections-AAAA-MM-GG.json`
 (ultimi 10 giorni): per ripristinarne una, chiudi Omnix e copiala al posto di `connections.json`.
 
-**Cartella backup** (Impostazioni › **Backup delle connessioni…**): i backup giornalieri possono
+**Cartella backup** (Impostazioni › Opzioni › **Dati e backup**): i backup giornalieri possono
 andare in una cartella a scelta, ad esempio in OneDrive, così sopravvivono a un guasto del disco
 anche se i dati restano sul PC. Lì il file porta anche il nome del PC
 (`connections-AAAA-MM-GG-PC.json`), così più PC possono condividere la stessa cartella; si sceglie
@@ -509,9 +509,9 @@ Può essere aperta una sola copia di Omnix per cartella dati. Se accanto
 all'eseguibile esiste un `connections.json`, viene usato quello (modalità portable).
 
 **Cartella dati nel cloud** (backup su Dropbox, Google Drive, OneDrive…): Impostazioni ›
-**Cartella dati…** sposta `connections.json` e i backup nella cartella scelta e riavvia Omnix; se
+Opzioni › Dati e backup › **Cambia cartella…** sposta `connections.json` e i backup nella cartella scelta e riavvia Omnix; se
 lì c'è già un file (es. da un altro PC) chiede se usarlo o sostituirlo (quello sostituito finisce
-in `backup`). **Riporta i dati nella cartella predefinita** torna a `%APPDATA%\Omnix`.
+in `backup`). **Riporta nella predefinita** torna a `%APPDATA%\Omnix`.
 
 - Le **password non vanno nel cloud**: restano nel Gestione credenziali di Windows di ogni PC.
 - Se il file viene aggiornato da fuori (sincronizzazione da un altro PC) Omnix lo ricarica da solo.

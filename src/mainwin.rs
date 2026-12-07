@@ -46,11 +46,8 @@ const M_NEW_SSH: u16 = 1002;
 const M_NEW_VNC: u16 = 1004;
 const M_NEW_MENU: u16 = 1003;
 const M_IMPORT: u16 = 1010;
-const M_OPEN_DATA: u16 = 1011;
 const M_IMPORT_RDM: u16 = 1012;
-const M_DATA_DIR: u16 = 1013;
-const M_DATA_DEFAULT: u16 = 1014;
-const M_BACKUP: u16 = 1015;
+const M_OPTIONS: u16 = 1016;
 const M_CONNECT: u16 = 1101;
 const M_EDIT: u16 = 1102;
 const M_DUPLICATE: u16 = 1103;
@@ -72,9 +69,6 @@ const M_NEXT_TAB: u16 = 1204;
 const M_PREV_TAB: u16 = 1205;
 const M_SEARCH: u16 = 1206;
 const M_DASHBOARD: u16 = 1207;
-const M_THEME_SYSTEM: u16 = 1401;
-const M_THEME_DARK: u16 = 1402;
-const M_THEME_LIGHT: u16 = 1403;
 const M_ABOUT: u16 = 1301;
 const M_CREDS: u16 = 1501;
 const M_TOGGLE_NAV: u16 = 1506;
@@ -85,7 +79,6 @@ const M_NAV_AUTOHIDE: u16 = 1511;
 const M_AUTOSTART: u16 = 1512;
 const M_NOTIFY: u16 = 1513;
 /// Lingua: come Windows / italiano / inglese.
-const M_LANG_SYSTEM: u16 = 1514;
 /// Dashboard: alterna Dettagli / Overview (Ctrl+Maiusc+O).
 const M_OVERVIEW: u16 = 1517;
 /// Impostazioni 1Password e collegamento di una connessione a un elemento.
@@ -135,8 +128,6 @@ const M_TMUX_KILL: u16 = 1967;
 const M_CRED_FOLDER_NEW: u16 = 1968;
 const M_CRED_FOLDER_RENAME: u16 = 1969;
 const M_CRED_FOLDER_DEL: u16 = 1970;
-const M_LANG_IT: u16 = 1515;
-const M_LANG_EN: u16 = 1516;
 /// Clic sul fumetto della notifica (lParam di WM_TRAY).
 const NIN_BALLOONUSERCLICK_: u32 = 0x0405;
 /// Invio o barra spaziatrice sull'icona selezionata da tastiera.
@@ -146,7 +137,6 @@ const FRAME_CLASS: PCWSTR = windows::core::w!("OmnixSessionWindow");
 const SC_REATTACH: usize = 0x0110;
 const M_ICON: u16 = 1508;
 const NAV_AUTO_HIDE_W: f32 = 820.0;
-const M_TERM_STYLE: u16 = 1505;
 const M_VCENTER: u16 = 1502;
 const M_SYNC: u16 = 1503;
 const M_ADD_VC: u16 = 1504;
@@ -772,6 +762,12 @@ pub fn connect_by_name(main: HWND, name: &str) {
     }
 }
 
+fn is_edit(h: HWND) -> bool {
+    let mut buf = [0u16; 32];
+    let n = unsafe { GetClassNameW(h, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case("Edit")
+}
+
 /// Scorciatoie globali, intercettate nel ciclo dei messaggi prima del dispatch.
 pub fn handle_accelerator(main: HWND, msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
@@ -792,6 +788,9 @@ pub fn handle_accelerator(main: HWND, msg: &MSG) -> bool {
         (true, true, VK_D) => M_DASHBOARD,
         (true, true, VK_B) => M_TOGGLE_NAV,
         (true, true, VK_O) => M_OVERVIEW,
+        // Ctrl+, solo fuori dalle sessioni (finestra principale o caselle di ricerca): in RDP e
+        // nei terminali il tasto va al programma remoto.
+        (true, false, VK_OEM_COMMA) if msg.hwnd == main || is_edit(msg.hwnd) => M_OPTIONS,
         _ => return false,
     };
     unsafe {
@@ -831,14 +830,11 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_CLOSE_TAB => glyph::CLOSE,
         M_SPOTLIGHT => glyph::SEARCH,
         M_TOGGLE_NAV => glyph::OPEN_PANE,
-        M_TERM_STYLE => glyph::TERMINAL,
         M_CREDS => glyph::KEY,
         M_RULES => glyph::FILTER,
         M_VCENTER => glyph::CLOUD,
         M_SYNC => glyph::SYNC,
-        M_OPEN_DATA => glyph::FOLDER_OPEN,
-        M_DATA_DIR => glyph::CLOUD,
-        M_BACKUP => glyph::HISTORY,
+        M_OPTIONS => glyph::SETTINGS,
         M_ABOUT => glyph::INFO,
         M_ONEPASS | M_OP_LINK => glyph::KEY,
         M_RDP_RETRY => glyph::REFRESH,
@@ -4919,59 +4915,30 @@ impl App {
 
     /// Voci del menu impostazioni prima di lingua e informazioni.
     fn settings_items(&self) -> Vec<crate::menu::Item> {
-        let mode = self.store.ui.theme.as_str();
         Self::menu_items(&[
-            (M_THEME_SYSTEM, t!("Tema: come il sistema", "Theme: system"), true, mode != "dark" && mode != "light"),
-            (M_THEME_DARK, t!("Tema: scuro", "Theme: dark"), true, mode == "dark"),
-            (M_THEME_LIGHT, t!("Tema: chiaro", "Theme: light"), true, mode == "light"),
-            (0, "", true, false),
             (M_SPOTLIGHT, if self.hotkey_ok { t!("Ricerca rapida\tAlt+Spazio", "Quick search\tAlt+Space") } else { t!("Ricerca rapida", "Quick search") }, true, false),
             (M_TOGGLE_NAV, if self.sb() > 0.0 {
                     t!("Nascondi pannello connessioni\tCtrl+Maiusc+B", "Hide connections panel\tCtrl+Shift+B")
                 } else {
                     t!("Mostra pannello connessioni\tCtrl+Maiusc+B", "Show connections panel\tCtrl+Shift+B")
                 }, true, false),
-            (M_NAV_AUTOHIDE, t!("Nascondi automaticamente il pannello", "Auto-hide panel"), true, self.store.ui.nav_autohide),
-            (M_AUTOSTART, t!("Avvia con Windows", "Start with Windows"), true, autostart_get().is_some()),
-            (M_RDP_RETRY, t!("Riconnetti da solo le sessioni cadute (RDP, SSH persistenti)", "Automatically reconnect dropped sessions (RDP, persistent SSH)"), true, !self.store.ui.rdp_no_retry),
-            (M_RDP_DROP, t!("RDP: incolla subito i file trascinati", "RDP: paste dragged files right away"), true, !self.store.ui.rdp_drop_manual),
-            (M_RDP_CHECK, t!("RDP: avvisa se l'identità del server non è verificabile", "RDP: warn if the server identity cannot be verified"), true, !self.store.ui.rdp_no_server_check),
-            (M_WS_REOPEN, t!("Riapri le sessioni all'avvio", "Reopen sessions at startup"), true, self.store.ui.reopen_last),
-            (M_WS_SAVE, t!("Salva le sessioni aperte come spazio di lavoro…", "Save open sessions as a workspace…"), self.has_open_sessions(), false),
-            (M_NOTIFY, t!("Notifica la fine dei comandi lunghi", "Notify when long commands finish"), true, !self.store.ui.notify_off),
             (0, "", true, false),
-            (M_TERM_STYLE, t!("Aspetto terminale…", "Terminal appearance…"), true, false),
+            (M_OPTIONS, t!("Opzioni…\tCtrl+,", "Options…\tCtrl+,"), true, false),
             (0, "", true, false),
             (M_CREDS, t!("Credenziali…", "Credentials…"), true, false),
             (M_ONEPASS, "1Password…", true, false),
             (M_RULES, t!("Regole…", "Rules…"), true, false),
             (M_VCENTER, t!("Sorgenti vCenter…", "vCenter sources…"), true, false),
             (M_SYNC, t!("Sincronizza vCenter ora", "Sync vCenter now"), !self.store.vcenters.is_empty() && self.syncing.is_empty(), false),
-            (0, "", true, false),
-            (M_IMPORT_RDM, t!("Importa da Remote Desktop Manager…", "Import from Remote Desktop Manager…"), true, false),
-            (M_IMPORT, t!("Importa da CSV…", "Import from CSV…"), true, false),
-            (M_DATA_DIR, t!("Cartella dati (es. Dropbox, Google Drive)…", "Data folder (e.g. Dropbox, Google Drive)…"), Store::portable_path().is_none(), false),
-            (M_DATA_DEFAULT, t!("Riporta i dati nella cartella predefinita", "Move data back to the default folder"), Store::custom_dir().is_some() && Store::portable_path().is_none(), false),
-            (M_OPEN_DATA, t!("Apri cartella dati", "Open data folder"), true, false),
-            (M_BACKUP, t!("Backup delle connessioni…", "Connections backup…"), true, false),
         ])
     }
 
-    /// Menu impostazioni: voci fisse più il sottomenu della lingua.
+    /// Menu impostazioni: azioni frequenti e gestori; le preferenze sono nella finestra Opzioni.
     fn settings_popup(&self) {
-        let cur = self.store.ui.lang.as_str();
-        let langs = vec![
-            crate::menu::Item::new(M_LANG_SYSTEM, t!("Come Windows", "Same as Windows"), true, cur != "it" && cur != "en"),
-            crate::menu::Item::new(M_LANG_IT, "Italiano", true, cur == "it"),
-            crate::menu::Item::new(M_LANG_EN, "English", true, cur == "en"),
-        ];
         let mut items = self.settings_items();
-        items.push(crate::menu::Item::submenu(t!("Lingua · Language", "Language · Lingua"), true, langs).with_glyph(glyph::GLOBE));
         items.push(crate::menu::Item::separator());
         items.extend(Self::menu_items(&[
             (M_UPDATE_CHECK, t!("Controlla aggiornamenti…", "Check for updates…"), !self.update_busy, false),
-            (M_UPDATE_AUTO, t!("Controlla gli aggiornamenti da solo", "Check for updates automatically"), true, !self.store.ui.update_off),
-            (0, "", true, false),
             (M_ABOUT, t!("Informazioni su Omnix", "About Omnix"), true, false),
         ]));
         self.popup_items(items);
@@ -6973,6 +6940,100 @@ shell working directory:s:{}
 
     /// Sposta i dati in `dir` (None = cartella predefinita) e riavvia Omnix. Se lì c'è già un
     /// connections.json (es. sincronizzato da un altro PC) si chiede se usarlo o sostituirlo.
+    /// Preferenze attuali, per la finestra Opzioni.
+    fn current_options(&self) -> crate::optdlg::Options {
+        let ui = &self.store.ui;
+        let (backup_dir, backup_keep) = Store::backup_settings();
+        let theme = match ui.theme.as_str() {
+            "dark" | "light" => ui.theme.clone(),
+            _ => "system".to_string(),
+        };
+        let lang = match ui.lang.as_str() {
+            "it" | "en" => ui.lang.clone(),
+            _ => String::new(),
+        };
+        crate::optdlg::Options {
+            theme,
+            lang,
+            autostart: autostart_get().is_some(),
+            nav_autohide: ui.nav_autohide,
+            notify: !ui.notify_off,
+            update_auto: !ui.update_off,
+            auto_reconnect: !ui.rdp_no_retry,
+            reopen_last: ui.reopen_last,
+            rdp_drop_paste: !ui.rdp_drop_manual,
+            rdp_server_check: !ui.rdp_no_server_check,
+            backup_dir,
+            backup_keep,
+        }
+    }
+
+    /// Finestra Opzioni: applica solo ciò che è cambiato. Le opzioni sì/no riusano i comandi
+    /// che prima erano nel menu (stesso effetto: timer, registro, sessioni RDP, ...).
+    fn options_dialog(&mut self) {
+        let cur = self.current_options();
+        let out = crate::optdlg::show(self.hwnd, &cur, &self.store.terminal);
+        if let Some(st) = out.term {
+            self.store.terminal = st;
+            self.save();
+            self.apply_term_styles();
+        }
+        let mut msg = String::new();
+        if let Some(o) = out.opts.as_ref().filter(|o| **o != cur) {
+            if o.theme != cur.theme {
+                self.set_theme(&o.theme);
+            }
+            if o.lang != cur.lang {
+                self.set_language(&o.lang);
+            }
+            let toggles = [
+                (o.nav_autohide != cur.nav_autohide, M_NAV_AUTOHIDE),
+                (o.autostart != cur.autostart, M_AUTOSTART),
+                (o.notify != cur.notify, M_NOTIFY),
+                (o.update_auto != cur.update_auto, M_UPDATE_AUTO),
+                (o.auto_reconnect != cur.auto_reconnect, M_RDP_RETRY),
+                (o.reopen_last != cur.reopen_last, M_WS_REOPEN),
+                (o.rdp_drop_paste != cur.rdp_drop_paste, M_RDP_DROP),
+                (o.rdp_server_check != cur.rdp_server_check, M_RDP_CHECK),
+            ];
+            let changed = toggles.iter().filter(|t| t.0).count();
+            for (on, cmd) in toggles {
+                if on {
+                    self.on_command(cmd);
+                }
+            }
+            msg = t!("Opzioni salvate.", "Options saved.").to_string();
+            if changed == 1 {
+                // Una sola opzione: resta il messaggio che la spiega.
+                msg.clear();
+            }
+            if (o.backup_dir.clone(), o.backup_keep) != (cur.backup_dir.clone(), cur.backup_keep) {
+                match Store::set_backup_settings(o.backup_dir.as_deref(), o.backup_keep) {
+                    Ok(()) => {
+                        // Primo backup subito nella nuova cartella, così si vede che funziona.
+                        let first = if o.backup_dir != cur.backup_dir { Store::daily_backup(&Store::path(), false) } else { None };
+                        msg = match first {
+                            Some(f) => tf!("Opzioni salvate. Backup di oggi in {}", "Options saved. Today's backup in {}", f.display()),
+                            None => tf!("Opzioni salvate. Backup in {}", "Options saved. Backups in {}", Store::backup_dir().display()),
+                        };
+                    }
+                    Err(e) => {
+                        message_box(self.hwnd, &tf!("Impossibile salvare la cartella dei backup:\n{e}", "Unable to save the backup folder:\n{e}"), "Omnix", MB_ICONERROR);
+                    }
+                }
+            }
+        }
+        if !msg.is_empty() {
+            self.set_status(&msg, pal().ok);
+        }
+        match out.data {
+            Some(crate::optdlg::DataAction::Move(d)) => self.move_data(Some(d)),
+            Some(crate::optdlg::DataAction::Default) => self.move_data(None),
+            None => {}
+        }
+        self.invalidate();
+    }
+
     fn move_data(&mut self, dir: Option<std::path::PathBuf>) {
         let new_path = dir.as_ref().map(|d| d.join("connections.json")).unwrap_or_else(Store::default_path);
         let cur = Store::path();
@@ -7818,13 +7879,7 @@ shell working directory:s:{}
                 }
             }
             M_ICON => self.pick_look(false),
-            M_TERM_STYLE => {
-                if let Some(st) = crate::termdlg::edit_global(self.hwnd, &self.store.terminal) {
-                    self.store.terminal = st;
-                    self.save();
-                    self.apply_term_styles();
-                }
-            }
+            M_OPTIONS => self.options_dialog(),
             M_ADD_VC => self.manage_vcenters(true),
             M_SYNC => {
                 let ids: Vec<u64> = self.store.vcenters.iter().map(|v| v.id).collect();
@@ -7834,12 +7889,6 @@ shell working directory:s:{}
             }
             M_IMPORT => self.import_csv(),
             M_IMPORT_RDM => self.import_rdm(),
-            M_OPEN_DATA => {
-                if let Some(dir) = Store::path().parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                    shell_open(&dir.display().to_string(), "");
-                }
-            }
             M_CONNECT => self.connect_selected(),
             M_EDIT => self.edit_selected(),
             M_DUPLICATE => self.duplicate_selected(),
@@ -7999,21 +8048,6 @@ shell working directory:s:{}
             M_NAV_AUTOHIDE => self.toggle_autohide(),
             M_ONEPASS => self.op_settings(),
             M_UPDATE_CHECK => self.start_update_check(true),
-            M_DATA_DIR => {
-                if let Some(dir) = pick_folder(self.hwnd, t!("Cartella dove salvare le connessioni", "Folder where connections are saved")) {
-                    self.move_data(Some(dir));
-                }
-            }
-            M_DATA_DEFAULT => self.move_data(None),
-            M_BACKUP => {
-                if let Some(written) = setdlg::backup_settings(self.hwnd) {
-                    let msg = match written {
-                        Some(f) => tf!("Backup salvato in {}", "Backup saved to {}", f.display()),
-                        None => tf!("Backup delle connessioni in {}", "Connections backup in {}", Store::backup_dir().display()),
-                    };
-                    self.set_status(&msg, pal().ok);
-                }
-            }
             M_UPDATE_AUTO => {
                 self.store.ui.update_off = !self.store.ui.update_off;
                 self.save();
@@ -8218,12 +8252,6 @@ shell working directory:s:{}
                     self.set_status(t!("Impossibile modificare l'avvio con Windows.", "Unable to change the Start with Windows setting."), pal().err);
                 }
             }
-            M_THEME_SYSTEM => self.set_theme("system"),
-            M_THEME_DARK => self.set_theme("dark"),
-            M_THEME_LIGHT => self.set_theme("light"),
-            M_LANG_SYSTEM => self.set_language(""),
-            M_LANG_IT => self.set_language("it"),
-            M_LANG_EN => self.set_language("en"),
             M_ABOUT => crate::aboutdlg::show(self.hwnd, &Store::path().display().to_string()),
             _ => {}
         }
