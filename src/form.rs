@@ -56,7 +56,10 @@ enum Kind {
     Paragraph(String),
     Icon(char, u32),
     Text { hwnd: HWND, multiline: bool },
-    Combo { items: Vec<String>, sel: Cell<usize>, edit: HWND },
+    /// `icons`: per voce un glifo e/o un colore (pallino, o colore del glifo), nel menu e nel
+    /// campo chiuso: vedi `set_combo_icons` / `set_combo_swatches`. `seps`: separatori nel menu
+    /// dopo queste voci, vedi `set_combo_separators`.
+    Combo { items: Vec<String>, sel: Cell<usize>, edit: HWND, icons: RefCell<Vec<(Option<char>, Option<u32>)>>, seps: RefCell<Vec<usize>> },
     Check { text: String, checked: Cell<bool> },
     Button { text: String, primary: bool },
     /// Schede in stile "pivot" Fluent; ogni scheda mostra un gruppo di widget.
@@ -452,7 +455,7 @@ impl Form {
         };
         let items: Vec<String> = items.iter().map(|s| s.to_string()).collect();
         let sel = sel.min(items.len().saturating_sub(1));
-        self.push(id, Kind::Combo { items, sel: Cell::new(sel), edit }, r);
+        self.push(id, Kind::Combo { items, sel: Cell::new(sel), edit, icons: Default::default(), seps: Default::default() }, r);
         self.y += ROW;
         if editable {
             edit
@@ -522,9 +525,9 @@ impl Form {
         let x = MARGIN;
         let total = self.width - MARGIN * 2.0;
         let ar = R::new(x, self.y, aw, FIELD_H);
-        self.push(a_id, Kind::Combo { items: a_items.to_vec(), sel: Cell::new(a_sel.min(a_items.len().saturating_sub(1))), edit: HWND::default() }, ar);
+        self.push(a_id, Kind::Combo { items: a_items.to_vec(), sel: Cell::new(a_sel.min(a_items.len().saturating_sub(1))), edit: HWND::default(), icons: Default::default(), seps: Default::default() }, ar);
         let br = R::new(x + aw + gap, self.y, bw, FIELD_H);
-        self.push(b_id, Kind::Combo { items: b_items.to_vec(), sel: Cell::new(b_sel.min(b_items.len().saturating_sub(1))), edit: HWND::default() }, br);
+        self.push(b_id, Kind::Combo { items: b_items.to_vec(), sel: Cell::new(b_sel.min(b_items.len().saturating_sub(1))), edit: HWND::default(), icons: Default::default(), seps: Default::default() }, br);
         let ex = x + aw + bw + gap * 2.0;
         let er = R::new(ex, self.y, total - (ex - x) - btn - 6.0, FIELD_H);
         let h = self.create_edit(edit_id, value, ES_AUTOHSCROLL as u32);
@@ -568,6 +571,36 @@ impl Form {
             x += widths[i] + 10.0;
         }
         self.y += FIELD_H + 2.0 + MARGIN;
+    }
+
+    /// Glifo per ogni voce di una combo (None = senza icona).
+    pub fn set_combo_icons(&self, id: i32, list: Vec<Option<char>>) {
+        self.set_combo_deco(id, list, |d, g| d.0 = g);
+    }
+
+    /// Colore per ogni voce di una combo: pallino colorato (o colore del glifo, se c'è).
+    pub fn set_combo_swatches(&self, id: i32, list: Vec<Option<u32>>) {
+        self.set_combo_deco(id, list, |d, c| d.1 = c);
+    }
+
+    fn set_combo_deco<T: Copy>(&self, id: i32, list: Vec<T>, set: impl Fn(&mut (Option<char>, Option<u32>), T)) {
+        if let Some(Kind::Combo { icons, .. }) = self.find(id).map(|w| &w.kind) {
+            let mut d = icons.borrow_mut();
+            if d.len() < list.len() {
+                d.resize(list.len(), (None, None));
+            }
+            for (slot, v) in d.iter_mut().zip(list) {
+                set(slot, v);
+            }
+        }
+        self.invalidate();
+    }
+
+    /// Separatori nel menu di una combo, dopo le voci indicate (es. tra le modalità e i profili).
+    pub fn set_combo_separators(&self, id: i32, after: Vec<usize>) {
+        if let Some(Kind::Combo { seps, .. }) = self.find(id).map(|w| &w.kind) {
+            *seps.borrow_mut() = after;
+        }
     }
 
     /// Imposta la voce selezionata di una combo (senza notifica).
@@ -728,7 +761,7 @@ impl Form {
     pub fn text(&self, id: i32) -> String {
         match self.find(id).map(|w| &w.kind) {
             Some(Kind::Text { hwnd, .. }) => get_text(*hwnd),
-            Some(Kind::Combo { edit, items, sel }) => {
+            Some(Kind::Combo { edit, items, sel, .. }) => {
                 if edit.is_invalid() {
                     items.get(sel.get()).cloned().unwrap_or_default()
                 } else {
@@ -864,12 +897,24 @@ impl Form {
                 self.invalidate();
                 self.notify(wd.id, BN_CLICKED_);
             }
-            Kind::Combo { items, sel, edit } => {
-                let menu_items: Vec<menu::Item> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(n, t)| menu::Item::new(n as u16 + 1, t, true, edit.is_invalid() && n == sel.get()))
-                    .collect();
+            Kind::Combo { items, sel, edit, icons, seps } => {
+                let (icons, seps) = (icons.borrow(), seps.borrow());
+                let mut menu_items: Vec<menu::Item> = Vec::new();
+                for (n, t) in items.iter().enumerate() {
+                    let it = menu::Item::new(n as u16 + 1, t, true, edit.is_invalid() && n == sel.get());
+                    let (g, col) = icons.get(n).copied().unwrap_or((None, None));
+                    let it = match g {
+                        Some(g) => it.with_glyph(g),
+                        None => it,
+                    };
+                    menu_items.push(match col {
+                        Some(c) => it.with_swatch(c),
+                        None => it,
+                    });
+                    if seps.contains(&n) && n + 1 < items.len() {
+                        menu_items.push(menu::Item::separator());
+                    }
+                }
                 let vr = self.vr(wd);
                 let mut pt = POINT { x: self.px(vr.x), y: self.px(vr.bottom() + 3.0) };
                 unsafe {
@@ -951,7 +996,7 @@ impl Form {
                 self.switch_tab(i, s);
             }
             (Kind::Combo { .. }, VK_SPACE | VK_F4) => self.activate(i),
-            (Kind::Combo { items, sel, edit }, VK_UP | VK_DOWN) if edit.is_invalid() => {
+            (Kind::Combo { items, sel, edit, .. }, VK_UP | VK_DOWN) if edit.is_invalid() => {
                 let n = items.len();
                 if n > 0 {
                     let s = if vk == VK_DOWN { (sel.get() + 1).min(n - 1) } else { sel.get().saturating_sub(1) };
@@ -1192,7 +1237,7 @@ impl Form {
                     p.round_a(r, 6.0, c.content, 0.5);
                 }
             }
-            Kind::Combo { items, sel, edit } => {
+            Kind::Combo { items, sel, edit, icons, .. } => {
                 field(p);
                 if !en && !edit.is_invalid() {
                     // Combo modificabile disattivata: velata come le caselle di testo.
@@ -1200,7 +1245,19 @@ impl Form {
                 }
                 if edit.is_invalid() {
                     let t = items.get(sel.get()).map(|s| s.as_str()).unwrap_or("");
-                    p.text(t, R::new(r.x + 12.0, r.y, r.w - 44.0, r.h), Font::Body, if en { c.text } else { c.text_faint }, Align::Left);
+                    let mut x = r.x + 12.0;
+                    match icons.borrow().get(sel.get()).copied().unwrap_or((None, None)) {
+                        (Some(g), col) => {
+                            p.icon(g, R::new(x - 2.0, r.y, 22.0, r.h), Font::IconSmall, if en { col.unwrap_or(c.text_dim) } else { c.text_faint });
+                            x += 26.0;
+                        }
+                        (None, Some(col)) => {
+                            p.circle(x + 7.0, r.y + r.h / 2.0, 6.0, col);
+                            x += 24.0;
+                        }
+                        (None, None) => {}
+                    }
+                    p.text(t, R::new(x, r.y, r.right() - 32.0 - x, r.h), Font::Body, if en { c.text } else { c.text_faint }, Align::Left);
                 }
                 p.icon(glyph::CHEVRON_DOWN, R::new(r.right() - 30.0, r.y, 22.0, r.h), Font::IconSmall, c.text_dim);
             }
@@ -1272,7 +1329,7 @@ impl Form {
                         // "principale\tsecondario": due colonne, la seconda attenuata.
                         match t.split_once('\t') {
                             Some((a, b)) => {
-                                let col = (rr.w * 0.36).clamp(140.0, 240.0);
+                                let col = (rr.w * 0.36).clamp(140.0, 300.0);
                                 p.text(a, R::new(rr.x + 14.0, rr.y, col - 20.0, rr.h), Font::Body, c.text, Align::Left);
                                 p.text(b, R::new(rr.x + 14.0 + col, rr.y, rr.w - col - 24.0, rr.h), Font::Small, c.text_dim, Align::Left);
                             }

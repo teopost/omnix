@@ -84,6 +84,10 @@ struct State {
     child_open: Cell<bool>,
     /// Per un sottomenu: rettangolo (schermo) del menu superiore e della voce che l'ha aperto.
     parent: Option<(RECT, RECT)>,
+    /// Tasto del mouse ancora premuto dal clic che ha aperto il menu, con il punto (schermo):
+    /// il suo rilascio sul posto non sceglie la voce che ci capita sotto (es. tendina aperta
+    /// sopra la combo perché sotto non c'è spazio).
+    opening_press: Cell<Option<POINT>>,
     dpi: u32,
     width: f32,
     view_h: f32,
@@ -235,12 +239,13 @@ fn popup_inner(owner: HWND, items: Vec<Item>, x: i32, y: i32, min_width: f32, pa
         .filter(|i| !i.separator)
         .map(|i| measure(&i.text, Font::Body) + if i.hint.is_empty() { 0.0 } else { measure(&i.hint, Font::Small) + 32.0 })
         .fold(0.0f32, f32::max)
-        + 24.0
+        + 40.0
         + PAD * 2.0
         + if check_col { 24.0 } else { 0.0 }
         + if items.iter().any(|i| i.swatch.is_some() || i.glyph.is_some()) { 28.0 } else { 0.0 }
         + if items.iter().any(|i| !i.sub.is_empty()) { 24.0 } else { 0.0 };
-    let width = width.max(min_width).max(180.0).min(520.0);
+    // Testi lunghi (es. nomi dei vault 1Password): fino a 760 DIP prima di troncare.
+    let width = width.max(min_width).max(180.0).min(760.0);
     let st = Box::new(State {
         items,
         canvas: RefCell::new(Canvas::new(HWND::default())),
@@ -252,6 +257,7 @@ fn popup_inner(owner: HWND, items: Vec<Item>, x: i32, y: i32, min_width: f32, pa
         open_sub: Cell::new(None),
         child_open: Cell::new(false),
         parent,
+        opening_press: Cell::new(None),
         dpi,
         width,
         view_h: 0.0,
@@ -288,6 +294,15 @@ fn popup_inner(owner: HWND, items: Vec<Item>, x: i32, y: i32, min_width: f32, pa
                 y = (y - h_px).max(wa.top);
             }
         }
+    }
+
+    // Clic che ha aperto il menu ancora in corso (pulsante sinistro premuto).
+    if unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        st.opening_press.set(Some(pt));
     }
 
     // Se è il menu di una combo, evidenzia la voce selezionata.
@@ -454,6 +469,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                st.opening_press.set(None);
                 let (x, y) = xy();
                 if !inside(x, y) {
                     let back = st.parent.as_ref().map(|(pr, _)| rect_has(pr, to_screen(hwnd, lp))).unwrap_or(false);
@@ -463,6 +479,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP => {
+                // Rilascio del clic di apertura senza essersi spostati: la tendina resta aperta.
+                // Trascinando su una voce e rilasciando, invece, la si sceglie (come i menu di
+                // Windows).
+                if let Some(start) = st.opening_press.take() {
+                    let pt = to_screen(hwnd, lp);
+                    let slop = (4 * st.dpi / 96) as i32;
+                    if (pt.x - start.x).abs() <= slop && (pt.y - start.y).abs() <= slop {
+                        return LRESULT(0);
+                    }
+                }
                 let (x, y) = xy();
                 if let Some(i) = st.hit(x, y) {
                     if st.items[i].enabled {

@@ -244,6 +244,306 @@ pub fn scp_upload(notify: HWND, conn: Connection, askpass: AskPass, files: Vec<P
     });
 }
 
+// ------------------------------------------------------------------ download (SSH)
+
+/// Dove cercare il file da scaricare, se il nome non è un percorso assoluto.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteDir {
+    /// Nome già assoluto (o relativo alla home): nessuna cartella.
+    None,
+    /// Cartella corrente della sessione tmux con questo nome (chiesta a tmux sul server).
+    Tmux(String),
+    /// Cartella nota (dal titolo del terminale o scritta dall'utente).
+    Dir(String),
+}
+
+/// Stringa tra apici singoli per sh.
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Percorso per sh: "~" e "~/..." diventano relativi a $HOME (la tilde tra apici non si
+/// espande); "~utente/..." resta con la tilde fuori dagli apici (home di quell'utente).
+fn sh_path(p: &str) -> String {
+    if p == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", sh_quote(rest))
+    } else if let Some(r) = p.strip_prefix('~') {
+        let (user, rest) = r.split_once('/').unwrap_or((r, ""));
+        if !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+            if rest.is_empty() { format!("~{user}") } else { format!("~{user}/{}", sh_quote(rest)) }
+        } else {
+            sh_quote(p)
+        }
+    } else {
+        sh_quote(p)
+    }
+}
+
+/// Script remoto: si sposta nella cartella giusta e manda il file su stdout (una cartella come
+/// archivio tar). Gli esiti si riconoscono dalle righe "OMNIX:" su stderr.
+pub fn download_script(name: &str, dir: &RemoteDir) -> String {
+    let mut s = String::from(r#"PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/snap/bin"; export PATH; cd 2>/dev/null; "#);
+    match dir {
+        RemoteDir::None => {}
+        RemoteDir::Tmux(t) => {
+            s.push_str(&format!(r#"p=$(tmux display-message -p -t {} '#{{pane_current_path}}' 2>/dev/null); [ -n "$p" ] && cd "$p"; "#, sh_quote(&format!("={t}"))));
+        }
+        RemoteDir::Dir(d) => {
+            s.push_str(&format!(r#"cd {} 2>/dev/null || {{ echo "OMNIX:NODIR $(pwd)" >&2; exit 3; }}; "#, sh_path(d)));
+        }
+    }
+    s.push_str(&format!(
+        r#"f={}; if [ -d "$f" ]; then echo "OMNIX:DIR" >&2; exec tar cf - -- "$f"; fi; if [ ! -r "$f" ]; then echo "OMNIX:NOFILE $(pwd)" >&2; exit 4; fi; exec cat -- "$f""#,
+        sh_path(name.trim_end_matches('/'))
+    ));
+    format!("sh -c {}", sh_quote(&s))
+}
+
+/// Argomenti di ssh.exe per eseguire un comando sulla macchina della connessione (senza terminale).
+pub fn ssh_exec_args(conn: &Connection, command: &str) -> Vec<String> {
+    let mut args: Vec<String> = ["-T", "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"].iter().map(|s| s.to_string()).collect();
+    if conn.effective_port() != 22 {
+        args.push("-p".into());
+        args.push(conn.effective_port().to_string());
+    }
+    if !conn.identity_file.trim().is_empty() {
+        args.push("-i".into());
+        args.push(conn.identity_file.trim().to_string());
+    }
+    args.extend(scp_options(&conn.extra_args));
+    let user = if conn.username.trim().is_empty() { String::new() } else { format!("{}@", conn.username.trim()) };
+    args.push(format!("{user}{}", conn.host.trim()));
+    args.push(command.to_string());
+    args
+}
+
+/// Cartella Download dell'utente.
+pub fn downloads_dir() -> PathBuf {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Downloads, KNOWN_FOLDER_FLAG(0), None) {
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if let Some(s) = s {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default()).join("Downloads")
+}
+
+/// Percorso libero in `dir`: "nome.ext", poi "nome (2).ext", ecc.
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rfind('.').filter(|&i| i > 0) {
+        Some(i) => (&name[..i], &name[i..]),
+        None => (name, ""),
+    };
+    (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap()
+}
+
+/// Nome del file locale per un nome remoto (ultima parte del percorso, caratteri non validi
+/// su Windows sostituiti).
+pub fn local_name(remote: &str) -> String {
+    let base = remote.trim_end_matches('/').rsplit('/').next().unwrap_or(remote);
+    let clean: String = base.chars().map(|c| if "<>:\"\\|?*".contains(c) || (c as u32) < 32 { '_' } else { c }).collect();
+    if clean.is_empty() || clean == "~" || clean == "." || clean == ".." { "download".into() } else { clean }
+}
+
+/// Richiesta di riprovare un download (cartella o file non trovati): lParam di
+/// `WM_DOWNLOAD_RETRY` alla finestra del terminale, Box<DownloadRetry>.
+pub const WM_DOWNLOAD_RETRY: u32 = WM_APP + 331;
+
+pub struct DownloadRetry {
+    pub name: String,
+    pub dest_dir: PathBuf,
+    /// Cartella provata (proposta come valore iniziale).
+    pub dir: String,
+    /// Cosa non è andato.
+    pub why: String,
+}
+
+/// Chiede la cartella remota in cui si trova il file (quando Omnix non riesce a saperlo, o
+/// dopo un tentativo non riuscito: `why` e la cartella provata in `tried`).
+pub fn ask_download_dir(owner: HWND, conn: &Connection, name: &str, why: Option<&str>, tried: Option<&str>) -> Option<String> {
+    const W: i32 = 520;
+    let default = tried
+        .map(|s| s.to_string())
+        .or_else(|| LAST_DIR.with(|m| m.borrow().get(&conn.host).cloned()))
+        .unwrap_or_else(|| "~".to_string());
+    let mut f = Form::new(owner, t!("Scarica dalla macchina remota", "Download from the remote machine"), W, 240);
+    let text = match why {
+        Some(w) => tf!(
+            "{w}\nIn quale cartella di {} si trova «{}»? (es. quella che mostra pwd)",
+            "{w}\nWhich folder of {} contains \"{}\"? (e.g. the one shown by pwd)",
+            conn.host,
+            name
+        ),
+        None => tf!(
+            "In quale cartella di {} si trova «{}»?\nOmnix non riesce a saperlo da solo: scrivi la cartella (es. quella che mostra pwd).",
+            "Which folder of {} contains \"{}\"?\nOmnix cannot tell on its own: type the folder (e.g. the one shown by pwd).",
+            conn.host,
+            name
+        ),
+    };
+    f.paragraph(&text, Some((crate::gfx::glyph::DOWNLOAD, crate::theme::pal().accent)));
+    let e = f.row_edit(t!("Cartella remota", "Remote folder"), ID_DIR, &default, 0);
+    let cue = w(t!("~ = cartella home dell'utente", "~ = user's home folder"));
+    send(e, windows::Win32::UI::Controls::EM_SETCUEBANNER, 1, cue.0.as_ptr() as isize);
+    f.buttons(t!("Scarica", "Download"), W);
+    f.fit_height(W);
+    if f.run_modal(owner, e) != IDOK_ {
+        return None;
+    }
+    let dir = f.text(ID_DIR).trim().to_string();
+    let dir = if dir.is_empty() { "~".to_string() } else { dir };
+    LAST_DIR.with(|m| m.borrow_mut().insert(conn.host.clone(), dir.clone()));
+    Some(dir)
+}
+
+/// Scarica `name` (file o cartella, come .tar) in `dest_dir` con un ssh separato, usando le
+/// stesse credenziali e lo stesso gateway della sessione. Avanzamento ed esito nella barra di
+/// stato.
+pub fn ssh_download(notify: HWND, conn: Connection, askpass: AskPass, gw: Option<crate::gateway::Spec>, name: String, dir: RemoteDir, dest_dir: PathBuf) {
+    let notify = notify.0 as isize;
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let local = local_name(&name);
+        let part = free_path(&dest_dir, &format!("{local}.omnix-part"));
+        let file = match std::fs::File::create(&part) {
+            Ok(f) => f,
+            Err(e) => {
+                post_status(notify, tf!("Impossibile scrivere in {}: {e}", "Cannot write to {}: {e}", dest_dir.display()), Kind::Error);
+                return;
+            }
+        };
+        post_status(notify, tf!("Scaricamento di {local} da {} in corso…", "Downloading {local} from {}…", conn.host), Kind::Busy);
+        let mut cmd = std::process::Command::new(crate::term::find_ssh());
+        cmd.creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).stdout(file).stderr(std::process::Stdio::piped());
+        if let Some(g) = &gw {
+            if let Ok(conf) = g.write_conf() {
+                cmd.args(["-F", &conf, "-J", &g.alias]);
+                cmd.env("OMNIX_ASKPASS_HOPS", g.hops_env());
+            }
+        }
+        cmd.args(ssh_exec_args(&conn, &download_script(&name, &dir)));
+        if let Ok(exe) = std::env::current_exe() {
+            let nonce = format!("dl-{}-{}-{}", std::process::id(), conn.id, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            cmd.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env("OMNIX_ASKPASS_NONCE", nonce);
+            match &askpass {
+                AskPass::Target(t) => {
+                    cmd.env("OMNIX_ASKPASS_TARGET", t);
+                }
+                AskPass::Op(r) => {
+                    cmd.env("OMNIX_ASKPASS_OP", r);
+                }
+                AskPass::None => {}
+            }
+        }
+        let t = std::time::Instant::now();
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                post_status(notify, tf!("Impossibile avviare ssh: {e}", "Could not start ssh: {e}"), Kind::Error);
+                return;
+            }
+        };
+        let mut stderr = child.stderr.take();
+        let err_reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(e) = stderr.as_mut() {
+                let _ = e.read_to_string(&mut s);
+            }
+            s
+        });
+        // Avanzamento: dimensione del file parziale, ogni secondo.
+        let mut last_post = std::time::Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {}
+                Err(_) => break None,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            if last_post.elapsed().as_millis() >= 1000 {
+                last_post = std::time::Instant::now();
+                let got = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                if got > 0 {
+                    post_status(notify, tf!("Scaricamento di {local} da {} in corso… {}", "Downloading {local} from {}… {}", conn.host, human_size(got)), Kind::Busy);
+                }
+            }
+        };
+        let err = err_reader.join().unwrap_or_default();
+        let is_dir = err.lines().any(|l| l.trim() == "OMNIX:DIR");
+        let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        // Diagnostica dell'ultimo download (niente segreti: comando, esito, stderr di ssh).
+        {
+            let dbg: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let _ = std::fs::write(
+                std::env::temp_dir().join("omnix-download.log"),
+                format!(
+                    "ssh: {}\nargs: {:?}\nstatus: {:?}\nbytes: {size}\npart: {}\nstderr:\n{err}\n",
+                    cmd.get_program().to_string_lossy(),
+                    dbg,
+                    status,
+                    part.display()
+                ),
+            );
+        }
+        match status {
+            Some(st) if st.success() => {
+                let final_name = if is_dir { format!("{local}.tar") } else { local.clone() };
+                let dest = free_path(&dest_dir, &final_name);
+                if let Err(e) = std::fs::rename(&part, &dest) {
+                    post_status(notify, tf!("Scaricamento riuscito ma impossibile rinominare il file: {e}", "Download succeeded but the file could not be renamed: {e}"), Kind::Error);
+                    return;
+                }
+                // Nome effettivo (può essere "export (2).zip" se il file c'era già).
+                let shown = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(final_name);
+                post_status(
+                    notify,
+                    tf!("{} scaricato in {}  ({}, {:.1} s)", "{} downloaded to {}  ({}, {:.1} s)", shown, dest_dir.display(), human_size(size), t.elapsed().as_secs_f32()),
+                    Kind::Ok,
+                );
+            }
+            _ => {
+                let _ = std::fs::remove_file(&part);
+                // Cartella o file non trovati: la finestra del terminale chiede la cartella
+                // giusta e riprova.
+                let nodir = err.lines().find_map(|l| l.trim().strip_prefix("OMNIX:NODIR")).map(|s| s.trim().to_string());
+                let nofile = err.lines().find_map(|l| l.trim().strip_prefix("OMNIX:NOFILE")).map(|s| s.trim().to_string());
+                if nodir.is_some() || nofile.is_some() {
+                    let tried = match &dir {
+                        RemoteDir::Dir(d) => d.clone(),
+                        _ => nofile.clone().or(nodir.clone()).unwrap_or_default(),
+                    };
+                    let why = if nodir.is_some() {
+                        tf!("La cartella «{tried}» non esiste su {}.", "Folder \"{tried}\" does not exist on {}.", conn.host)
+                    } else {
+                        tf!("«{}» non c'è in {}.", "\"{}\" is not in {}.", name, nofile.clone().unwrap_or_default())
+                    };
+                    post_status(notify, why.clone(), Kind::Error);
+                    let retry = Box::into_raw(Box::new(DownloadRetry { name: name.clone(), dest_dir: dest_dir.clone(), dir: tried, why }));
+                    unsafe {
+                        if PostMessageW(Some(HWND(notify as *mut _)), WM_DOWNLOAD_RETRY, WPARAM(0), LPARAM(retry as isize)).is_err() {
+                            drop(Box::from_raw(retry));
+                        }
+                    }
+                    return;
+                }
+                let last = err.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("OMNIX:")).last().unwrap_or(t!("errore sconosciuto", "unknown error")).trim().to_string();
+                post_status(notify, tf!("Scaricamento da {} non riuscito: {last}", "Download from {} failed: {last}", conn.host), Kind::Error);
+            }
+        }
+    });
+}
+
 /// Mette i file negli appunti come "copia file" (CF_HDROP), da incollare nella sessione RDP.
 pub fn files_to_clipboard(hwnd: HWND, files: &[PathBuf]) -> Result<(), String> {
     const CF_HDROP: u32 = 15;
@@ -327,5 +627,27 @@ mod tests {
         assert_eq!(scp_target(&c, "~/upload"), "root@10.0.0.5:upload/");
         assert_eq!(scp_target(&c, "/var/tmp"), "root@10.0.0.5:/var/tmp/");
         assert_eq!(human_size(1536), "2 KB");
+    }
+
+    #[test]
+    fn download_command() {
+        let s = download_script("export.zip", &RemoteDir::Dir("/var/backup".into()));
+        assert!(s.starts_with("sh -c '"));
+        assert!(s.contains(r#"cd '\''/var/backup'\''"#), "{s}");
+        assert!(s.contains(r#"f='\''export.zip'\''"#), "{s}");
+        let s = download_script("~/a b's.zip", &RemoteDir::Tmux("omnix-42".into()));
+        assert!(s.contains(r#"-t '\''=omnix-42'\''"#), "{s}");
+        assert!(s.contains(r#"f="$HOME"/'\''a b'\''\'\'''\''s.zip'\''"#), "{s}");
+        assert_eq!(sh_path("~legalarchive/LA"), "~legalarchive/'LA'");
+        assert_eq!(sh_path("~bob"), "~bob");
+        assert_eq!(sh_path("~$(x)/a"), "'~$(x)/a'");
+        let mut c = Connection::new(Protocol::Ssh);
+        c.host = "srv".into();
+        c.username = "root".into();
+        let a = ssh_exec_args(&c, "cmd");
+        assert_eq!(a[a.len() - 2..], ["root@srv".to_string(), "cmd".to_string()]);
+        assert_eq!(local_name("/var/log/app.log"), "app.log");
+        assert_eq!(local_name("dir/"), "dir");
+        assert_eq!(local_name("a:b"), "a_b");
     }
 }

@@ -43,6 +43,8 @@ const ID_POSTCMD: i32 = 125;
 const ID_VNC_CLIP: i32 = 128;
 const ID_VNC_FAST: i32 = 129;
 const ID_TMUX: i32 = 137;
+const ID_STARTPROG: i32 = 138;
+const ID_STARTDIR: i32 = 139;
 
 /// Campi delle opzioni SSH secondo il programma di avvio.
 fn apply_launcher(f: &Form, l: Launcher) {
@@ -190,17 +192,18 @@ pub(crate) fn browse_key(owner: HWND) -> Option<String> {
 
 /// Mostra l'editor; restituisce la connessione modificata e cosa fare della password.
 /// `creds`: voci e id dei profili credenziali (indice 0 = credenziali proprie); davanti viene
-/// aggiunta la voce "Automatica", descritta da `auto_hint` (cosa decidono le regole).
+/// aggiunta la voce "Automatica" (decidono le regole).
 pub fn edit_connection(
     owner: HWND,
     title: &str,
     conn: &Connection,
     groups: &[String],
     creds: &(Vec<String>, Vec<u64>),
-    auto_hint: &str,
     term: &crate::termstyle::TermStyle,
-    op_index: &crate::onepass::OpIndex,
+    op_items: &std::collections::HashMap<u64, String>,
     gws: &(Vec<String>, Vec<u64>),
+    profiles: &[crate::creds::Credential],
+    auto_profile: Option<u64>,
 ) -> Option<(Connection, PasswordChange)> {
     const W: i32 = 560;
     let mut f = Form::new(owner, title, W, 480);
@@ -217,17 +220,41 @@ pub fn edit_connection(
     set_cue(de, t!("es. Datacenter Milano (mostrata accanto al nome)", "e.g. Milan datacenter (shown next to the name)"));
     let group_refs: Vec<&str> = groups.iter().map(|s| s.as_str()).collect();
     let g = f.row_combo(t!("Cartella", "Folder"), ID_GROUP, &group_refs, 0, true);
+    f.set_combo_icons(ID_GROUP, vec![Some(crate::gfx::glyph::FOLDER); group_refs.len()]);
     set_text(g, &conn.group);
     set_cue(g, t!("es. Clienti/ACME (vuoto = radice)", "e.g. Customers/ACME (empty = root)"));
     f.row_combo(t!("Protocollo", "Protocol"), ID_PROTO, &["RDP (Windows)", "SSH (Linux)", t!("VNC (schermo condiviso)", "VNC (shared screen)")], conn.protocol.index(), false);
-    let h = f.row_edit("Host", ID_HOST, &conn.host, 0);
-    set_cue(h, t!("nome DNS o indirizzo IP", "DNS name or IP address"));
+    {
+        use crate::gfx::glyph;
+        f.set_combo_icons(ID_PROTO, vec![Some(glyph::MONITOR), Some(glyph::TERMINAL), Some(glyph::VNC)]);
+    }
+    match conn.vm.as_ref().filter(|_| conn.is_synced()) {
+        // VM di vCenter: si sceglie tra i suoi indirizzi (più schede di rete) e il nome DNS.
+        Some(vm) => {
+            let mut hosts: Vec<String> = Vec::new();
+            for h in std::iter::once(&conn.host).chain(vm.ips.iter()).chain(std::iter::once(&vm.ip)).chain(std::iter::once(&vm.dns_name)) {
+                if !h.trim().is_empty() && !hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                    hosts.push(h.clone());
+                }
+            }
+            let h = f.row_combo("Host", ID_HOST, &hosts.iter().map(|s| s.as_str()).collect::<Vec<_>>(), 0, true);
+            // IP o nome DNS.
+            f.set_combo_icons(ID_HOST, hosts.iter().map(|h| Some(if h.parse::<std::net::IpAddr>().is_ok() { crate::gfx::glyph::NETWORK } else { crate::gfx::glyph::GLOBE })).collect());
+            set_text(h, &conn.host);
+            set_cue(h, t!("scegli un indirizzo della VM o scrivi un IP", "pick an address of the VM or type an IP"));
+        }
+        None => {
+            let h = f.row_edit("Host", ID_HOST, &conn.host, 0);
+            set_cue(h, t!("nome DNS o indirizzo IP", "DNS name or IP address"));
+        }
+    }
     f.row_edit(t!("Porta", "Port"), ID_PORT, &conn.effective_port().to_string(), ES_NUMBER as u32);
     f.row_combo_s(t!("Gateway SSH", "SSH gateway"), ID_SSHGW, &gws.0, gws.1.iter().position(|&i| i == conn.ssh_gateway).unwrap_or(0));
+    f.set_combo_icons(ID_SSHGW, gws.1.iter().map(|&i| (i != 0).then_some(crate::gfx::glyph::NETWORK)).collect());
     if conn.vm.is_some() {
         f.note_line(t!(
-            "Importata da vCenter: nome, cartella, protocollo e host li decide la sincronizzazione (Sorgenti vCenter › Raggruppa per).",
-            "Imported from vCenter: name, folder, protocol and host are set by the sync (vCenter sources › Group by)."
+            "Importata da vCenter: nome, cartella e protocollo li decide la sincronizzazione. L'host scelto o scritto a mano resta; quello di vCenter torna automatico.",
+            "Imported from vCenter: name, folder and protocol are set by the sync. A host picked or typed by hand is kept; choosing the vCenter one makes it automatic again."
         ));
     }
     f.end_group();
@@ -247,11 +274,19 @@ pub fn edit_connection(
         0
     };
     f.row_combo_s(t!("Profilo", "Profile"), ID_CRED, &cred_items, cred_idx);
+    // Prima le modalità (automatica, elemento collegato, utente e password qui), con icone
+    // proprie; dopo il separatore i profili salvati: 1Password o chiave (locale).
+    {
+        use crate::gfx::glyph;
+        let mut icons = vec![Some(glyph::AUTO), Some(glyph::LINK), Some(glyph::PERSON)];
+        icons.extend(creds.1.iter().skip(1).map(|id| Some(if op_items.contains_key(id) { glyph::ONEPASSWORD } else { glyph::KEY })));
+        f.set_combo_icons(ID_CRED, icons);
+        f.set_combo_separators(ID_CRED, vec![CRED_OP + 1]);
+    }
     let op_label = |l: &Option<crate::onepass::OpLink>| l.as_ref().map(|l| l.label()).unwrap_or_default();
     let ope = f.row_edit_button("1Password", ID_OPITEM, &op_label(&conn.op_link), ID_OPBTN);
     send(ope, EM_SETREADONLY, 1, 0);
     set_cue(ope, t!("nessun elemento: «…» per sceglierlo dal vault", "no item: \"…\" to pick it from the vault"));
-    f.note_line(&tf!("Automatica: {auto_hint}", "Automatic: {auto_hint}"));
     let u = f.row_edit(t!("Utente", "Username"), ID_USER, &conn.username, 0);
     set_cue(u, t!("utente", "username"));
     let pw = f.row_edit("Password", ID_PASS, "", ES_PASSWORD as u32);
@@ -277,6 +312,10 @@ pub fn edit_connection(
     f.row_check(t!("Sessione amministrativa (/admin)", "Administrative session (/admin)"), ID_ADMIN, conn.admin);
     f.row_check(t!("Redireziona i dischi locali", "Redirect local drives"), ID_DRIVES, conn.redirect_drives);
     f.row_check(t!("Redireziona gli appunti", "Redirect clipboard"), ID_CLIP, conn.redirect_clipboard);
+    let sp = f.row_edit(t!("Programma all'avvio", "Start program"), ID_STARTPROG, &conn.start_program, ES_AUTOHSCROLL as u32);
+    set_cue(sp, t!("desktop (es. mmc.exe dsa.msc)", "desktop (e.g. mmc.exe dsa.msc)"));
+    let sd = f.row_edit(t!("Cartella del programma", "Program folder"), ID_STARTDIR, &conn.start_dir, ES_AUTOHSCROLL as u32);
+    set_cue(sd, t!("facoltativa", "optional"));
     f.end_group();
     let y_rdp = f.y();
     f.set_y(top);
@@ -335,11 +374,81 @@ pub fn edit_connection(
     f.set_tab_pages(ID_TABS, vec![p_gen, p_cred, p_opt, p_notes]);
     apply_proto(&f, conn.protocol, g_rdp, g_ssh, g_rdp_cred, g_vnc);
     apply_cred(&f, cred_idx);
+    // Utente, dominio e password: modificabili solo se si usano quelli della connessione
+    // ("Utente e password propri", o "Automatica" quando nessuna regola decide). Negli altri casi
+    // mostrano, in grigio e solo come informazione, quelli che verranno usati; i valori propri
+    // restano da parte e sono quelli che si salvano.
+    let own_vals = std::rc::Rc::new(std::cell::RefCell::new((conn.username.clone(), conn.domain.clone())));
+    let showing_own = std::rc::Rc::new(std::cell::Cell::new(true));
+    let show_vals = {
+        let (own_vals, showing_own) = (own_vals.clone(), showing_own.clone());
+        let creds_ids = creds.1.clone();
+        let profiles: Vec<crate::creds::Credential> = profiles.to_vec();
+        let pw_cue = if has_pw { t!("•••••• salvata (vuoto = invariata)", "•••••• saved (empty = unchanged)") } else { t!("facoltativa", "optional") };
+        move |f: &Form, sel: usize| {
+            let profile_id = match sel {
+                0 => auto_profile,
+                CRED_OP => None,
+                n if n == CRED_OP + 1 => None,
+                n => creds_ids.get(n - CRED_OP - 1).copied(),
+            };
+            let own = sel == CRED_OP + 1 || (sel == 0 && auto_profile.is_none());
+            if own {
+                if !showing_own.get() {
+                    let v = own_vals.borrow();
+                    set_text(f.item(ID_USER), &v.0);
+                    set_text(f.item(ID_DOMAIN), &v.1);
+                    set_cue(f.item(ID_PASS), pw_cue);
+                    showing_own.set(true);
+                }
+                for id in [ID_USER, ID_PASS, ID_CLEARPASS, ID_DOMAIN] {
+                    f.enable(id, true);
+                }
+                return;
+            }
+            if showing_own.get() {
+                *own_vals.borrow_mut() = (f.text(ID_USER), f.text(ID_DOMAIN));
+                showing_own.set(false);
+            }
+            let from_item = t!("(dall'elemento 1Password)", "(from the 1Password item)");
+            let (user, domain, cue) = match profile_id.and_then(|id| profiles.iter().find(|p| p.id == id)) {
+                Some(p) => {
+                    let user = if p.username.is_empty() && p.source == crate::creds::CredSource::OnePassword { from_item.to_string() } else { p.username.clone() };
+                    (user, p.domain.clone(), tf!("dal profilo «{}»", "from profile \"{}\"", p.name))
+                }
+                None => (from_item.to_string(), String::new(), t!("dall'elemento 1Password", "from the 1Password item").to_string()),
+            };
+            set_text(f.item(ID_USER), &user);
+            set_text(f.item(ID_DOMAIN), &domain);
+            set_text(f.item(ID_PASS), "");
+            set_cue(f.item(ID_PASS), &cue);
+            for id in [ID_USER, ID_PASS, ID_CLEARPASS, ID_DOMAIN] {
+                f.enable(id, false);
+            }
+        }
+    };
+    show_vals(&f, cred_idx);
     let op_link = std::rc::Rc::new(std::cell::RefCell::new(conn.op_link.clone()));
-    let (op2, idx2, conn2) = (op_link.clone(), op_index.clone(), conn.clone());
+    let (op2, conn2) = (op_link.clone(), conn.clone());
+    // Campo 1Password: modificabile solo con "Elemento 1Password"; con un profilo 1Password
+    // mostra (in grigio) l'elemento del profilo, altrimenti è vuoto.
+    let prof_op: Vec<Option<String>> = creds.1.iter().map(|id| op_items.get(id).cloned()).collect();
+    let show_op = move |f: &Form, sel: usize, link: &Option<crate::onepass::OpLink>| {
+        let (on, text) = if sel == CRED_OP {
+            (true, op_label(link))
+        } else if sel > CRED_OP {
+            (false, prof_op.get(sel - CRED_OP - 1).cloned().flatten().unwrap_or_default())
+        } else {
+            (false, String::new())
+        };
+        f.enable(ID_OPITEM, on);
+        f.enable(ID_OPBTN, on);
+        set_text(f.item(ID_OPITEM), &text);
+    };
+    show_op(&f, cred_idx, &conn.op_link);
     apply_launcher(&f, conn.launcher);
     if conn.is_synced() {
-        for id in [ID_NAME, ID_GROUP, ID_PROTO, ID_HOST] {
+        for id in [ID_NAME, ID_GROUP, ID_PROTO] {
             f.enable(id, false);
         }
     }
@@ -357,17 +466,18 @@ pub fn edit_connection(
         ID_CRED if code == CBN_SELCHANGE => {
             let sel = f.combo_sel(ID_CRED);
             apply_cred(f, sel);
+            show_vals(f, sel);
             // "Elemento 1Password" senza elemento: si apre subito la scelta.
             if sel == CRED_OP && op2.borrow().is_none() {
-                if let Some(Some(l)) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), None) {
-                    set_text(f.item(ID_OPITEM), &l.label());
+                if let Some(Some(l)) = crate::opdlg::pick_app_item(f.hwnd, &conn2, None, false) {
                     *op2.borrow_mut() = Some(l);
                 }
             }
+            show_op(f, sel, &op2.borrow());
         }
         ID_OPBTN => {
             let cur = op2.borrow().clone();
-            if let Some(choice) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), cur.as_ref()) {
+            if let Some(choice) = crate::opdlg::pick_app_item(f.hwnd, &conn2, cur.as_ref(), true) {
                 set_text(f.item(ID_OPITEM), &op_label(&choice));
                 // Collegare un elemento = usarlo; scollegarlo = tornare ad Automatica.
                 let sel = match &choice {
@@ -377,7 +487,9 @@ pub fn edit_connection(
                 };
                 f.set_combo_sel(ID_CRED, sel);
                 apply_cred(f, sel);
+                show_vals(f, sel);
                 *op2.borrow_mut() = choice;
+                show_op(f, sel, &op2.borrow());
             }
         }
         ID_LAUNCHER if code == CBN_SELCHANGE => apply_launcher(f, Launcher::ALL[f.combo_sel(ID_LAUNCHER).min(2)]),
@@ -417,15 +529,27 @@ pub fn edit_connection(
         c.group = f.text(ID_GROUP).trim().trim_matches('/').to_string();
         c.protocol = Protocol::from_index(f.combo_sel(ID_PROTO));
         c.host = f.text(ID_HOST).trim().to_string();
+    } else {
+        // VM di vCenter: host cambiato a mano = manuale; l'host di vCenter torna automatico.
+        let h = f.text(ID_HOST).trim().to_string();
+        if h != conn.host {
+            let auto = conn.vm.as_ref().map(|v| if v.host.is_empty() { v.ip.clone() } else { v.host.clone() }).unwrap_or_default();
+            c.host_manual = !h.eq_ignore_ascii_case(&auto);
+            c.host = h;
+        }
     }
     c.port = f.text(ID_PORT).trim().parse().unwrap_or(c.protocol.default_port());
     c.description = f.text(ID_DESC).trim().to_string();
-    c.username = f.text(ID_USER).trim().to_string();
-    c.domain = f.text(ID_DOMAIN).trim().to_string();
+    // Con i valori mostrati solo come informazione si salvano quelli propri messi da parte.
+    let (user, domain) = if showing_own.get() { (f.text(ID_USER), f.text(ID_DOMAIN)) } else { own_vals.borrow().clone() };
+    c.username = user.trim().to_string();
+    c.domain = domain.trim().to_string();
     c.gateway = f.text(ID_GATEWAY).trim().to_string();
     c.ssh_gateway = gws.1.get(f.combo_sel(ID_SSHGW)).copied().unwrap_or(0);
     c.admin = f.checked(ID_ADMIN);
     c.redirect_drives = f.checked(ID_DRIVES);
+    c.start_program = f.text(ID_STARTPROG).trim().to_string();
+    c.start_dir = f.text(ID_STARTDIR).trim().to_string();
     c.redirect_clipboard = f.checked(if c.protocol == Protocol::Vnc { ID_VNC_CLIP } else { ID_CLIP });
     c.vnc_fast = f.checked(ID_VNC_FAST);
     c.identity_file = f.text(ID_KEY).trim().to_string();
@@ -455,8 +579,8 @@ pub fn edit_connection(
             c.op_link = None;
         }
     }
-    let pw = f.text(ID_PASS);
-    let change = if has_pw && f.checked(ID_CLEARPASS) {
+    let pw = if showing_own.get() { f.text(ID_PASS) } else { String::new() };
+    let change = if has_pw && showing_own.get() && f.checked(ID_CLEARPASS) {
         PasswordChange::Clear
     } else if !pw.is_empty() {
         PasswordChange::Set(pw)
@@ -487,7 +611,8 @@ const ID_OWNDEF: i32 = 135;
 /// delle proprietà della connessione: elemento 1Password, utente e password, oppure un profilo
 /// di credenziali (1Password e profili eventualmente da rendere predefiniti).
 /// `creds`: voci e id dei profili (indice 0 = "inserisci utente e password").
-pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<String>, Vec<u64>), op_index: &crate::onepass::OpIndex) -> Option<Login> {
+/// `icons`: icona di ogni profilo di `creds` (vedi `setdlg::cred_icons`).
+pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<String>, Vec<u64>), icons: &[Option<char>]) -> Option<Login> {
     const W: i32 = 520;
     // Voci come nelle proprietà: 0 = automatica (regole), 1 = elemento 1Password,
     // 2 = utente e password propri, 3.. = profili.
@@ -502,6 +627,10 @@ pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<
     ];
     items.extend(creds.0.iter().skip(1).cloned());
     f.row_combo_s(t!("Profilo", "Profile"), ID_LOGIN_CRED, &items, SEL_AUTO);
+    let mut li = vec![Some(crate::gfx::glyph::AUTO), Some(crate::gfx::glyph::LINK), Some(crate::gfx::glyph::PERSON)];
+    li.extend(icons.iter().skip(1).copied());
+    f.set_combo_icons(ID_LOGIN_CRED, li);
+    f.set_combo_separators(ID_LOGIN_CRED, vec![SEL_OWN]);
     let op_label = |l: &Option<crate::onepass::OpLink>| l.as_ref().map(|l| l.label()).unwrap_or_default();
     let ope = f.row_edit_button("1Password", ID_OPITEM, &op_label(&conn.op_link), ID_OPBTN);
     send(ope, EM_SETREADONLY, 1, 0);
@@ -548,7 +677,6 @@ pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<
 
     let op_sel = std::rc::Rc::new(std::cell::RefCell::new(conn.op_link.clone()));
     let op2 = op_sel.clone();
-    let idx2 = op_index.clone();
     let conn2 = conn.clone();
     f.set_command(Box::new(move |f: &Form, id, code| match id {
         ID_LOGIN_CRED if code == CBN_SELCHANGE => {
@@ -556,7 +684,7 @@ pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<
             apply(f, sel);
             // "Elemento 1Password" senza elemento: si apre subito la scelta (come nelle proprietà).
             if sel == SEL_OP && op2.borrow().is_none() {
-                if let Some(Some(l)) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), None) {
+                if let Some(Some(l)) = crate::opdlg::pick_app_item(f.hwnd, &conn2, None, false) {
                     set_text(f.item(ID_OPITEM), &l.label());
                     *op2.borrow_mut() = Some(l);
                 }
@@ -564,7 +692,7 @@ pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<
         }
         ID_OPBTN => {
             let cur = op2.borrow().clone();
-            if let Some(choice) = crate::opdlg::pick_item(f.hwnd, &idx2, Some(&conn2), cur.as_ref()) {
+            if let Some(choice) = crate::opdlg::pick_app_item(f.hwnd, &conn2, cur.as_ref(), true) {
                 set_text(f.item(ID_OPITEM), &op_label(&choice));
                 *op2.borrow_mut() = choice;
             }

@@ -1,6 +1,8 @@
 //! Ricerca rapida globale (Alt+Spazio) in stile Spotlight: finestra flottante con campo di
 //! ricerca e risultati. Invio apre la connessione nella finestra principale o, se è già
 //! aperta, porta in primo piano quella sessione; Ctrl+Invio apre comunque una nuova sessione.
+//! Maiusc+frecce o Maiusc+clic selezionano più righe (Invio le apre tutte); il tasto destro
+//! mostra il menu della connessione nella finestra principale.
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -23,6 +25,9 @@ use crate::util::*;
 /// Inviato alla finestra principale quando si sceglie una connessione: wParam = id,
 /// lParam = 1 per aprire una nuova sessione anche se ce n'è già una.
 pub const WM_SPOTLIGHT_PICK: u32 = WM_APP + 310;
+/// Tasto destro su un risultato: menu contestuale nella finestra principale.
+/// wParam = 1 se è uno spazio di lavoro, lParam = Box<Vec<u64>> (connessioni selezionate).
+pub const WM_SPOTLIGHT_MENU: u32 = WM_APP + 311;
 
 #[derive(Clone)]
 pub struct Entry {
@@ -61,6 +66,8 @@ struct State {
     all: Vec<Entry>,
     results: RefCell<Vec<usize>>,
     sel: Cell<usize>,
+    /// Inizio della selezione multipla (Maiusc): selezionate le righe tra `anchor` e `sel`.
+    anchor: Cell<usize>,
     hover: Cell<Option<usize>>,
 }
 
@@ -138,7 +145,25 @@ impl State {
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(self.all[a.2].name.to_lowercase().cmp(&self.all[b.2].name.to_lowercase())));
         *self.results.borrow_mut() = scored.into_iter().take(MAX_ROWS).map(|t| t.2).collect();
         self.sel.set(0);
+        self.anchor.set(0);
         self.relayout();
+    }
+
+    /// Righe selezionate (intervallo tra ancora e cursore).
+    fn range(&self) -> std::ops::RangeInclusive<usize> {
+        let (a, b) = (self.anchor.get(), self.sel.get());
+        a.min(b)..=a.max(b)
+    }
+
+    /// Sposta il cursore; con `extend` (Maiusc) allarga la selezione, altrimenti la azzera.
+    fn move_to(&self, n: usize, extend: bool) {
+        self.sel.set(n);
+        if !extend {
+            self.anchor.set(n);
+        }
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd.get()), None, false);
+        }
     }
 
     fn px(&self, v: f32) -> i32 {
@@ -158,14 +183,18 @@ impl State {
             let mut rc = RECT::default();
             let _ = GetWindowRect(hwnd, &mut rc);
             let _ = SetWindowPos(hwnd, None, rc.left, rc.top, self.px(W), self.px(self.height()), SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            // Ridisegno immediato: la parte nuova della finestra non deve mostrare, nemmeno per un
+            // attimo, quello che c'è sotto.
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW | RDW_UPDATENOW);
         }
     }
 
     /// `new_session`: apre un'altra sessione anche se la connessione è già aperta.
+    /// Con più righe selezionate si aprono tutte.
     fn pick(&self, new_session: bool) {
         let res = self.results.borrow();
-        if let Some(&i) = res.get(self.sel.get()) {
+        for n in self.range() {
+            let Some(&i) = res.get(n) else { continue };
             let id = self.all[i].id;
             let kind = if self.all[i].workspace { 2 } else { new_session as isize };
             unsafe {
@@ -174,6 +203,36 @@ impl State {
         }
         drop(res);
         self.close();
+    }
+
+    /// Tasto destro sulla riga `n`: se fa parte della selezione multipla il menu vale per
+    /// tutte le connessioni selezionate, altrimenti solo per quella.
+    fn menu(&self, n: usize) {
+        if !self.range().contains(&n) {
+            self.move_to(n, false);
+        }
+        let res = self.results.borrow();
+        let Some(&first) = res.get(n) else { return };
+        let ws = self.all[first].workspace;
+        let ids: Vec<u64> = if ws {
+            vec![self.all[first].id]
+        } else {
+            let mut v = vec![self.all[first].id];
+            for k in self.range() {
+                if let Some(&i) = res.get(k) {
+                    if !self.all[i].workspace && !v.contains(&self.all[i].id) {
+                        v.push(self.all[i].id);
+                    }
+                }
+            }
+            v
+        };
+        drop(res);
+        // Prima si chiude la ricerca: il menu appare sulla finestra principale.
+        self.close();
+        unsafe {
+            let _ = PostMessageW(Some(self.main), WM_SPOTLIGHT_MENU, WPARAM(ws as usize), LPARAM(Box::into_raw(Box::new(ids)) as isize));
+        }
     }
 
     fn close(&self) {
@@ -214,6 +273,8 @@ impl State {
                 if n == self.sel.get() {
                     p.round(r, 8.0, c.selected);
                     p.round(R::new(r.x + 2.0, r.y + 12.0, 3.0, r.h - 24.0), 1.5, c.accent);
+                } else if self.range().contains(&n) {
+                    p.round(r, 8.0, c.selected);
                 } else if self.hover.get() == Some(n) {
                     p.round(r, 8.0, c.hover);
                 }
@@ -256,7 +317,10 @@ impl State {
                     p.circle(pill.x + 10.0, pill.y + pill.h / 2.0, 3.5, dot);
                     p.text(&label, R::new(pill.x + 18.0, pill.y, lw - 22.0, pill.h), Font::SmallBold, dot, Align::Left);
                 }
-                if n == self.sel.get() {
+                let count = self.range().count();
+                if n == self.sel.get() && count > 1 {
+                    p.text(&tf!("Invio apre tutte ({count})", "Enter opens all ({count})"), R::new(r.right() - 290.0, r.y, 220.0, r.h), Font::Small, c.text_faint, Align::Right);
+                } else if n == self.sel.get() {
                     if e.open > 0 {
                         p.text(t!("Invio vai  ·  Ctrl+Invio nuova", "Enter go  ·  Ctrl+Enter new"), R::new(r.right() - 290.0, r.y, 220.0, r.h), Font::Small, c.text_faint, Align::Right);
                     } else {
@@ -317,6 +381,7 @@ pub fn toggle(main: HWND, entries: Vec<Entry>) {
             all: entries,
             results: RefCell::new(Vec::new()),
             sel: Cell::new(0),
+            anchor: Cell::new(0),
             hover: Cell::new(None),
         });
         let px = |v: f32| (v * dpi as f32 / 96.0).round() as i32;
@@ -328,7 +393,7 @@ pub fn toggle(main: HWND, entries: Vec<Entry>) {
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             CLASS,
             title.pcwstr(),
-            WS_POPUP,
+            WS_POPUP | WS_CLIPCHILDREN,
             x,
             y,
             px(W),
@@ -382,19 +447,20 @@ unsafe extern "system" fn edit_subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LP
         let st = &*(data as *const State);
         match msg {
             WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
-                VK_DOWN => {
+                VK_DOWN | VK_UP => {
                     let n = st.results.borrow().len();
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     if n > 0 {
-                        st.sel.set((st.sel.get() + 1) % n);
-                        let _ = InvalidateRect(Some(st.hwnd.get()), None, false);
-                    }
-                    return LRESULT(0);
-                }
-                VK_UP => {
-                    let n = st.results.borrow().len();
-                    if n > 0 {
-                        st.sel.set((st.sel.get() + n - 1) % n);
-                        let _ = InvalidateRect(Some(st.hwnd.get()), None, false);
+                        let cur = st.sel.get();
+                        let down = VIRTUAL_KEY(wp.0 as u16) == VK_DOWN;
+                        // Con Maiusc la selezione si allarga senza ricominciare dall'altro capo.
+                        let next = match (down, shift) {
+                            (true, true) => (cur + 1).min(n - 1),
+                            (false, true) => cur.saturating_sub(1),
+                            (true, false) => (cur + 1) % n,
+                            (false, false) => (cur + n - 1) % n,
+                        };
+                        st.move_to(next, shift);
                     }
                     return LRESULT(0);
                 }
@@ -430,7 +496,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let st = &*p;
         let k = 96.0 / st.dpi as f32;
         match msg {
-            WM_ERASEBKGND => LRESULT(1),
+            WM_ERASEBKGND => {
+                // Sfondo del colore della scheda (lo stesso del disegno D2D): niente residui sotto.
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                FillRect(HDC(wp.0 as *mut c_void), &rc, st.brush);
+                LRESULT(1)
+            }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let _ = BeginPaint(hwnd, &mut ps);
@@ -460,10 +532,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_LBUTTONDOWN => {
                 if let Some(n) = st.row_at(get_y_lparam(lp) as f32 * k) {
-                    st.sel.set(n);
-                    st.pick(wp.0 & 0x0008 != 0); // MK_CONTROL: Ctrl+clic = nuova sessione
+                    if wp.0 & 0x0004 != 0 {
+                        // MK_SHIFT: Maiusc+clic allarga la selezione, non apre.
+                        st.move_to(n, true);
+                        let _ = SetFocus(Some(st.edit.get()));
+                    } else {
+                        st.move_to(n, false);
+                        st.pick(wp.0 & 0x0008 != 0); // MK_CONTROL: Ctrl+clic = nuova sessione
+                    }
                 } else {
                     let _ = SetFocus(Some(st.edit.get()));
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                if let Some(n) = st.row_at(get_y_lparam(lp) as f32 * k) {
+                    st.menu(n);
                 }
                 LRESULT(0)
             }

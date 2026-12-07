@@ -23,6 +23,9 @@ pub enum CredSource {
 pub struct Credential {
     pub id: u64,
     pub name: String,
+    /// Cartella nel pannello Credenziali ("" = radice, "A/B" = sottocartella).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub folder: String,
     /// Utente (facoltativo per 1Password: se vuoto si legge dall'elemento).
     pub username: String,
     pub domain: String,
@@ -31,6 +34,13 @@ pub struct Credential {
     pub op_ref: String,
     /// Descrizione leggibile dell'elemento 1Password ("Vault › Titolo").
     pub op_label: String,
+    /// 1Password: Some(Desktop) = sempre l'app (Windows Hello); altrimenti la modalità attiva
+    /// in Impostazioni › 1Password.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub op_access: Option<crate::onepass::OpMode>,
+    /// Solo lettura dalle versioni precedenti: "usa l'app" (diventato `op_access`).
+    #[serde(skip_serializing)]
+    pub op_desktop: bool,
 }
 
 /// Credenziali pronte per l'uso.
@@ -62,6 +72,43 @@ impl Credential {
         field_ref(&self.op_ref, "password")
     }
 
+    /// Il profilo chiede sempre l'app 1Password, qualunque sia la modalità attiva.
+    pub fn op_app(&self) -> bool {
+        self.op_access == Some(crate::onepass::OpMode::Desktop)
+    }
+
+    /// Accesso a 1Password effettivo di questo profilo.
+    pub fn access(&self) -> crate::onepass::OpMode {
+        if self.op_app() {
+            crate::onepass::OpMode::Desktop
+        } else {
+            crate::onepass::active_mode()
+        }
+    }
+
+    /// Nome utente noto senza interrogare 1Password: quello del profilo o, per un elemento
+    /// intero (vault/elemento), quello della cache dei metadati. Serve a SSH, dove la password
+    /// la legge poi askpass: così la sessione parte subito.
+    pub fn quick_username(&self) -> Option<String> {
+        if !self.username.trim().is_empty() {
+            return Some(self.username.clone());
+        }
+        if self.source != CredSource::OnePassword {
+            return None;
+        }
+        let r = self.op_ref.trim().trim_start_matches("op://").trim_end_matches('/');
+        let mut p = r.split('/');
+        match (p.next(), p.next(), p.next()) {
+            (Some(v), Some(i), None) => crate::onepass::cached_username(self.access(), v, i),
+            _ => None,
+        }
+    }
+
+    /// Riferimento per askpass (SSH): porta con sé l'accesso da usare.
+    pub fn askpass_op_ref(&self) -> String {
+        crate::onepass::tag_ref(self.access(), &self.op_password_ref())
+    }
+
     /// Utente come mostrato all'utente, es. "CONTOSO\\admin" o "CONTOSO\\(da 1Password)".
     pub fn user_label(&self) -> String {
         let user = if self.username.is_empty() && self.source == CredSource::OnePassword {
@@ -88,10 +135,14 @@ impl Credential {
                 }
             }
             CredSource::OnePassword => {
+                let via = match self.access() {
+                    crate::onepass::OpMode::Desktop => String::new(),
+                    m => format!("  ·  {}", m.label()),
+                };
                 if self.op_label.is_empty() {
-                    "1Password".into()
+                    format!("1Password{via}")
                 } else {
-                    format!("1Password  ·  {}", self.op_label)
+                    format!("1Password  ·  {}{via}", self.op_label)
                 }
             }
         }
@@ -117,12 +168,20 @@ impl Credential {
     /// Risolve utente/dominio/password. Con `need_password = false` evita di leggere il
     /// segreto (utile per SSH, dove la password la chiede ssh.exe tramite askpass).
     pub fn resolve(&self, need_password: bool) -> Result<Resolved, String> {
+        crate::onepass::with_access(self.access(), || self.resolve_inner(need_password))
+    }
+
+    fn resolve_inner(&self, need_password: bool) -> Result<Resolved, String> {
         let mut r = Resolved { username: self.username.clone(), domain: self.domain.clone(), password: None };
         match self.source {
             CredSource::Local => {
                 if need_password {
                     r.password = self.local_password();
                 }
+            }
+            CredSource::OnePassword if !need_password && self.quick_username().is_some() => {
+                // Solo l'utente, già noto: nessuna chiamata a 1Password.
+                r.username = self.quick_username().unwrap_or_default();
             }
             CredSource::OnePassword => {
                 if self.op_ref.trim().is_empty() {
@@ -203,40 +262,4 @@ pub fn op_read(reference: &str) -> Result<String, String> {
         return Err(op_error(&out.stderr));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-pub struct OpItem {
-    pub reference: String,
-    pub label: String,
-    pub username: String,
-}
-
-/// Elenco degli elementi di tipo login/server/password visibili all'utente.
-pub fn op_list_items() -> Result<Vec<OpItem>, String> {
-    let out = op_command()
-        .args(["item", "list", "--categories", "Login,Password,Server,Database", "--format", "json"])
-        .output()
-        .map_err(|e| tf!("CLI 1Password (op) non trovata: {e}", "1Password CLI (op) not found: {e}"))?;
-    if !out.status.success() {
-        return Err(op_error(&out.stderr));
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| e.to_string())?;
-    let mut items: Vec<OpItem> = v
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|it| {
-                    let id = it.get("id")?.as_str()?;
-                    let title = it.get("title").and_then(|t| t.as_str()).unwrap_or("");
-                    let vault = it.get("vault")?;
-                    let vid = vault.get("id")?.as_str()?;
-                    let vname = vault.get("name").and_then(|n| n.as_str()).unwrap_or(vid);
-                    let user = it.get("additional_information").and_then(|u| u.as_str()).unwrap_or("");
-                    Some(OpItem { reference: format!("op://{vid}/{id}"), label: format!("{vname} › {title}"), username: user.to_string() })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    items.sort_by_key(|i| i.label.to_lowercase());
-    Ok(items)
 }

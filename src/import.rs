@@ -216,6 +216,8 @@ pub fn import_rdm(path: &str, root: &str) -> Result<RdmImport, String> {
                 c.port = p;
                 c.redirect_drives = text_of(e, "UsesHardDrives").eq_ignore_ascii_case("true");
                 c.domain = text_of(e, "RDP/Domain");
+                c.start_program = text_of(e, "RDP/AlternateShell");
+                c.start_dir = text_of(e, "RDP/ShellWorkingDirectory");
                 (text_of(e, "RDP/UserName"), has(e, "RDP/SafePassword"))
             }
             Protocol::Ssh => {

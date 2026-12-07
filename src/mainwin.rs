@@ -94,6 +94,7 @@ const M_RDP_RETRY: u16 = 1520;
 const M_UPDATE_CHECK: u16 = 1521;
 const M_UPDATE_AUTO: u16 = 1522;
 const M_RDP_DROP: u16 = 1523;
+const M_RDP_CHECK: u16 = 1524;
 const M_WS_OPEN: u16 = 1901;
 const M_WS_OPEN_ONLY: u16 = 1902;
 const M_WS_UPDATE: u16 = 1903;
@@ -110,6 +111,9 @@ const M_SET_CRED_AUTO: u16 = 1950;
 const M_CRED_EDIT: u16 = 1951;
 const M_CRED_NEW: u16 = 1952;
 const M_CRED_DEL: u16 = 1953;
+const M_CRED_DUP: u16 = 1960;
+const M_CRED_COPY_NAME: u16 = 1961;
+const M_CRED_COPY_USER: u16 = 1962;
 /// "Credenziale" nel menu delle connessioni: M_SET_CRED + indice in `store.credentials`.
 const M_SET_CRED: u16 = 2000;
 const M_SET_CRED_MAX: u16 = 300;
@@ -127,6 +131,9 @@ const M_NEW_FOLDER: u16 = 1964;
 const M_RENAME_FOLDER: u16 = 1965;
 const M_DEL_FOLDER: u16 = 1966;
 const M_TMUX_KILL: u16 = 1967;
+const M_CRED_FOLDER_NEW: u16 = 1968;
+const M_CRED_FOLDER_RENAME: u16 = 1969;
+const M_CRED_FOLDER_DEL: u16 = 1970;
 const M_LANG_IT: u16 = 1515;
 const M_LANG_EN: u16 = 1516;
 /// Clic sul fumetto della notifica (lParam di WM_TRAY).
@@ -153,8 +160,6 @@ const WM_STARTUP: u32 = WM_APP + 203;
 const WM_COPY_DONE: u32 = WM_APP + 204;
 /// Connessione chiesta da un'altra copia di Omnix: lParam = Box<String>.
 const WM_CONNECT_ARG: u32 = WM_APP + 205;
-/// Indice 1Password pronto (thread): lParam = Box<(bool interattivo, Result<OpIndex, String>)>.
-const WM_OP_INDEX: u32 = WM_APP + 206;
 /// Esito del controllo aggiornamenti (lParam = Box<(manuale, risultato)>).
 const WM_UPDATE_CHECKED: u32 = WM_APP + 207;
 /// Setup della nuova versione scaricato (lParam = Box<Result<percorso, errore>>).
@@ -182,6 +187,9 @@ const TIMER_UPDATE: usize = 7;
 const TIMER_DISK: usize = 8;
 /// Apertura di uno spazio di lavoro: pausa tra una connessione e la successiva.
 const TIMER_WS: usize = 9;
+/// Aggiornamento periodico della cache 1Password (Service Account e Connect).
+const TIMER_OPCACHE: usize = 10;
+const OPCACHE_EVERY_MS: u32 = 45 * 60 * 1000;
 const UPDATE_EVERY_MS: u32 = 12 * 60 * 60 * 1000;
 const ZOOM_MIN: f32 = 180.0;
 const ZOOM_MAX: f32 = 620.0;
@@ -234,12 +242,58 @@ enum Key {
     Creds,
     /// Profilo di credenziali.
     Cred(u64),
+    /// Cartella del pannello Credenziali ("A/B").
+    CredFolder(String),
+    /// Cartella della sezione Spazi di lavoro ("A/B").
+    WorkFolder(String),
     /// Intestazione della sezione Gateway SSH.
     Gws,
     /// Gateway SSH.
     Gw(u64),
     /// Spazio di lavoro mostrato nei Preferiti.
     FavWork(u64),
+}
+
+/// Sezioni del pannello con cartelle proprie (oltre alle Connessioni).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sec {
+    Cred,
+    Ws,
+}
+
+impl Sec {
+    /// Voce di `collapsed` della sezione chiusa.
+    fn root(self) -> &'static str {
+        match self {
+            Sec::Cred => CRED_SECTION,
+            Sec::Ws => WS_SECTION,
+        }
+    }
+    /// Voce di `collapsed` per una sua cartella chiusa (distinta dalle cartelle delle
+    /// connessioni, che usano il percorso nudo).
+    fn folder_key(self, path: &str) -> String {
+        format!("{}/{path}", self.root())
+    }
+    fn folder(self, path: String) -> Key {
+        match self {
+            Sec::Cred => Key::CredFolder(path),
+            Sec::Ws => Key::WorkFolder(path),
+        }
+    }
+    fn header(self) -> Key {
+        match self {
+            Sec::Cred => Key::Creds,
+            Sec::Ws => Key::Works,
+        }
+    }
+    /// Sezione di una chiave (None per le voci senza cartelle proprie).
+    fn of(key: &Key) -> Option<Sec> {
+        match key {
+            Key::Creds | Key::Cred(_) | Key::CredFolder(_) => Some(Sec::Cred),
+            Key::Works | Key::Work(_) | Key::WorkFolder(_) => Some(Sec::Ws),
+            _ => None,
+        }
+    }
 }
 
 /// Dove cade un elemento trascinato nell'albero: prima o dopo la riga, oppure dentro (cartella).
@@ -294,6 +348,9 @@ struct NavDrag {
     target: Option<String>,
     /// Credenziale trascinata su una connessione.
     target_conn: Option<u64>,
+    /// Profilo o spazio di lavoro trascinato su una cartella della sua sezione ("" = fuori
+    /// dalle cartelle).
+    target_sec: Option<String>,
     /// Clic semplice su una connessione della selezione multipla: se non diventa un
     /// trascinamento, al rilascio resta selezionata solo quella.
     clear_multi: bool,
@@ -301,6 +358,7 @@ struct NavDrag {
     place: Option<Place>,
 }
 
+#[derive(Clone)]
 struct Row {
     key: Key,
     depth: usize,
@@ -436,8 +494,6 @@ pub struct App {
     /// Numero di sequenza degli appunti dopo aver copiato una password (da svuotare).
     clip_secret: Option<u32>,
     /// Indice degli elementi 1Password (solo metadati) e aggiornamento in corso.
-    op_index: crate::onepass::OpIndex,
-    op_indexing: bool,
     dash_scroll: f32,
     dash_h: Cell<f32>,
     icon_big: HICON,
@@ -460,6 +516,8 @@ pub struct App {
     ws_is_ws: bool,
     /// Selezione multipla di connessioni (Ctrl+clic, Maiusc+clic): vale con almeno 2 voci.
     multi: HashSet<u64>,
+    /// Selezione multipla di credenziali (Ctrl+clic, Maiusc+clic): vale con almeno 2 voci.
+    multi_cred: HashSet<u64>,
     /// Punto di partenza per Maiusc+clic / Maiusc+frecce.
     anchor: Option<Key>,
     /// Ctrl e Maiusc premuti nell'ultimo clic (dal messaggio del mouse).
@@ -567,8 +625,10 @@ pub fn create(tray: bool) -> HWND {
     let store = Store::load();
     let ui = store.ui.clone();
     crate::onepass::configure(&store.onepassword);
+    crate::onepass::remove_old_index();
     crate::rdp::set_auto_reconnect(!ui.rdp_no_retry);
     crate::rdp::set_drop_paste(!ui.rdp_drop_manual);
+    crate::rdp::set_server_check(!ui.rdp_no_server_check);
     crate::i18n::apply(&ui.lang);
     theme::apply_mode(&ui.theme);
     let app = Box::new(App {
@@ -626,8 +686,6 @@ pub fn create(tray: bool) -> HWND {
         syncing: HashSet::new(),
         sync_interactive: HashSet::new(),
         clip_secret: None,
-        op_index: crate::onepass::OpIndex::load(),
-        op_indexing: false,
         dash_scroll: 0.0,
         dash_h: Cell::new(0.0),
         icon_big: HICON::default(),
@@ -645,6 +703,7 @@ pub fn create(tray: bool) -> HWND {
         ws_name: String::new(),
         ws_is_ws: false,
         multi: HashSet::new(),
+        multi_cred: HashSet::new(),
         anchor: None,
         click_mods: (false, false),
         ffilter: HWND::default(),
@@ -784,11 +843,13 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_WS_SAVE | M_WS_SAVE_LAST | M_WS_ADD_NEW => glyph::ADD,
         M_WS_REOPEN => glyph::HISTORY,
         M_CRED_EDIT => glyph::EDIT,
+        M_CRED_DUP => glyph::COPY,
+        M_CRED_COPY_USER => glyph::PERSON,
         M_CRED_NEW => glyph::ADD,
         M_CRED_DEL | M_GW_DEL => glyph::DELETE,
-        M_GW_EDIT | M_DESC | M_RENAME_FOLDER => glyph::EDIT,
-        M_NEW_FOLDER => glyph::FOLDER,
-        M_DEL_FOLDER => glyph::DELETE,
+        M_GW_EDIT | M_DESC | M_RENAME_FOLDER | M_CRED_FOLDER_RENAME => glyph::EDIT,
+        M_NEW_FOLDER | M_CRED_FOLDER_NEW => glyph::FOLDER,
+        M_DEL_FOLDER | M_CRED_FOLDER_DEL => glyph::DELETE,
         M_GW_NEW => glyph::NETWORK,
         _ => return None,
     })
@@ -877,21 +938,21 @@ impl App {
             .unwrap_or(proto_glyph(c.protocol))
     }
 
-    /// Profilo temporaneo per un elemento 1Password collegato o abbinato.
+    /// Profilo temporaneo per un elemento 1Password collegato alla connessione (letto con l'app).
     fn op_cred(&self, l: &crate::onepass::OpLink) -> Credential {
-        let user = self.op_index.find(l).map(|i| i.username.clone()).unwrap_or_default();
+        // Utente e password si leggono dall'elemento, con l'app 1Password.
         Credential {
             name: format!("1Password · {}", l.title),
-            username: user,
             source: CredSource::OnePassword,
             op_ref: l.reference(),
             op_label: l.label(),
+            op_access: Some(crate::onepass::OpMode::Desktop),
             ..Default::default()
         }
     }
 
     /// Credenziale effettiva della connessione e da dove viene. Ordine: scelta a mano, elemento
-    /// 1Password collegato, elemento abbinato automaticamente (corrispondenza esatta), regole,
+    /// 1Password collegato, regole,
     /// utente e password della connessione.
     fn cred_for(&self, c: &Connection) -> (Option<Credential>, String) {
         if c.credential_manual {
@@ -900,30 +961,22 @@ impl App {
         if let Some(l) = &c.op_link {
             return (Some(self.op_cred(l)), t!("elemento 1Password collegato", "linked 1Password item").into());
         }
-        if self.store.onepassword.auto_match {
-            if let Some(it) = crate::onepass::unique_exact(c, &self.op_index) {
-                return (Some(self.op_cred(&it.link())), t!("abbinato in 1Password", "matched in 1Password").into());
-            }
-        }
         match self.store.effective_credential(c) {
             (id, Some(r)) => (self.store.credential(id).cloned(), tf!("regola «{}»", "rule \"{}\"", r.title())),
             (id, None) => (self.store.credential(id).cloned(), String::new()),
         }
     }
 
-    /// Cosa sceglierebbe "Automatica" per questa connessione (testo per l'editor).
-    fn auto_hint(&self, c: &Connection) -> String {
+    /// Profilo che "Automatica" userebbe per questa connessione (la prima regola che assegna una
+    /// credenziale), da mostrare nell'editor.
+    fn auto_profile(&self, c: &Connection) -> Option<u64> {
         let mut probe = c.clone();
         probe.credential_manual = false;
         probe.credential = 0;
         probe.op_link = None;
-        match self.cred_for(&probe) {
-            (Some(cr), origin) if !origin.is_empty() => tf!("{}, da {origin}.", "{}, from {origin}.", cr.name),
-            _ => t!(
-                "nessuna regola corrisponde, quindi utente e password qui sotto (Impostazioni › Regole…).",
-                "no rule matches, so the username and password below are used (Settings › Rules…)."
-            )
-            .into(),
+        match self.store.effective_credential(&probe) {
+            (id, Some(_)) if id != 0 && self.store.credential(id).is_some() => Some(id),
+            _ => None,
         }
     }
 
@@ -1456,6 +1509,7 @@ impl App {
             .store
             .connections
             .iter()
+            .filter(|c| !crate::vcenter::VmInfo::hidden_off(c, &self.store.vcenters, true))
             .map(|c| {
                 let open: Vec<Status> = self.sessions.iter().chain(self.external.iter().map(|e| &e.session)).filter(|s| s.conn().id == c.id).map(|s| s.status()).collect();
                 let mut extra = String::new();
@@ -1645,6 +1699,9 @@ impl App {
             .connections
             .iter()
             .filter(|c| {
+                !crate::vcenter::VmInfo::hidden_off(c, &self.store.vcenters, !filter.is_empty())
+            })
+            .filter(|c| {
                 filter.is_empty()
                     || [&c.name, &c.host, &c.group, &c.username, &c.notes, &c.description].iter().any(|f| f.to_lowercase().contains(&filter))
                     || c.vm.as_ref().map(|v| {
@@ -1788,13 +1845,19 @@ impl App {
         if filter.is_empty() && !self.store.ui.last_session.is_empty() {
             wss.push((LAST_WS, t!("Ultima sessione", "Last session").into(), self.store.ui.last_session.len()));
         }
-        if !wss.is_empty() {
+        let ws_items: Vec<(String, Row)> = wss
+            .into_iter()
+            .map(|(id, name, n)| {
+                let f = if id == LAST_WS { String::new() } else { self.item_folder(&Key::Work(id)).unwrap_or_default() };
+                (f, Row { key: Key::Work(id), depth: 1, label: name, sub: String::new(), proto: None, expanded: false, count: n, dim: false })
+            })
+            .collect();
+        let ws_folders = self.sec_folder_set(Sec::Ws, &ws_items, &filter);
+        if !ws_items.is_empty() || !ws_folders.is_empty() {
             let expanded = !collapsed.contains(WS_SECTION);
-            rows.push(Row { key: Key::Works, depth: 0, label: t!("Spazi di lavoro", "Workspaces").into(), sub: String::new(), proto: None, expanded, count: wss.len(), dim: false });
+            rows.push(Row { key: Key::Works, depth: 0, label: t!("Spazi di lavoro", "Workspaces").into(), sub: String::new(), proto: None, expanded, count: ws_items.len(), dim: false });
             if expanded {
-                for (id, name, n) in wss {
-                    rows.push(Row { key: Key::Work(id), depth: 1, label: name, sub: String::new(), proto: None, expanded: false, count: n, dim: false });
-                }
+                self.sec_rows(Sec::Ws, "", 1, &ws_folders, &ws_items, collapsed, &mut rows);
             }
         }
 
@@ -1811,15 +1874,20 @@ impl App {
             .iter()
             .filter(|c| filter.is_empty() || [&c.name, &c.username, &c.domain, &c.op_label].iter().any(|f| f.to_lowercase().contains(&filter)))
             .collect();
-        if !creds.is_empty() {
+        let cred_items: Vec<(String, Row)> = creds
+            .iter()
+            .map(|c| {
+                // `dim` = usata anche fuori dalle connessioni (vCenter, gateway): non "inutilizzata".
+                let other = self.store.vcenters.iter().any(|v| v.credential == c.id) || self.store.gateways.iter().any(|g| g.credential == c.id);
+                (c.folder.trim_matches('/').to_string(), Row { key: Key::Cred(c.id), depth: 1, label: c.name.clone(), sub: c.user_label(), proto: None, expanded: false, count: self.cred_usage(c.id), dim: other })
+            })
+            .collect();
+        let cfolders = self.sec_folder_set(Sec::Cred, &cred_items, &filter);
+        if !cred_items.is_empty() || !cfolders.is_empty() {
             let expanded = !collapsed.contains(CRED_SECTION);
-            rows.push(Row { key: Key::Creds, depth: 0, label: t!("Credenziali", "Credentials").into(), sub: String::new(), proto: None, expanded, count: creds.len(), dim: false });
+            rows.push(Row { key: Key::Creds, depth: 0, label: t!("Credenziali", "Credentials").into(), sub: String::new(), proto: None, expanded, count: cred_items.len(), dim: false });
             if expanded {
-                for c in creds {
-                    // `dim` = usata anche fuori dalle connessioni (vCenter, gateway): non "inutilizzata".
-                    let other = self.store.vcenters.iter().any(|v| v.credential == c.id) || self.store.gateways.iter().any(|g| g.credential == c.id);
-                    rows.push(Row { key: Key::Cred(c.id), depth: 1, label: c.name.clone(), sub: c.user_label(), proto: None, expanded: false, count: self.cred_usage(c.id), dim: other });
-                }
+                self.sec_rows(Sec::Cred, "", 1, &cfolders, &cred_items, collapsed, &mut rows);
             }
         }
         let gws: Vec<&crate::store::Gateway> = self
@@ -1839,6 +1907,10 @@ impl App {
         }
         self.rows = rows;
         self.multi.retain(|id| self.store.get(*id).is_some());
+        self.multi_cred.retain(|id| self.store.credential(*id).is_some());
+        if self.multi_cred.len() < 2 {
+            self.multi_cred.clear();
+        }
         if self.multi.len() < 2 {
             self.multi.clear();
         }
@@ -1861,7 +1933,7 @@ impl App {
                 self.sel = None;
             }
         }
-        if let Some(k @ (Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::Gws | Key::Gw(_))) = &self.sel {
+        if let Some(k @ (Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws | Key::Gw(_))) = &self.sel {
             if !self.rows.iter().any(|r| &r.key == k) {
                 self.sel = None;
             }
@@ -1877,6 +1949,281 @@ impl App {
         }
         self.clamp_scroll();
         self.invalidate();
+    }
+
+    /// Righe di una sezione con cartelle sotto la cartella `parent`: prima le sottocartelle
+    /// (alfabetiche), poi le voci (cartella, riga) nell'ordine dato.
+    fn sec_rows(&self, sec: Sec, parent: &str, depth: usize, folders: &BTreeSet<String>, items: &[(String, Row)], collapsed: &HashSet<String>, out: &mut Vec<Row>) {
+        for f in folders.iter().filter(|f| parent_folder(f) == parent) {
+            let inside = |g: &str| g == f || g.starts_with(&format!("{f}/"));
+            let count = items.iter().filter(|(g, _)| inside(g)).count();
+            let expanded = !collapsed.contains(&sec.folder_key(f));
+            out.push(Row { key: sec.folder(f.clone()), depth, label: f.rsplit('/').next().unwrap_or(f).to_string(), sub: String::new(), proto: None, expanded, count, dim: false });
+            if expanded {
+                self.sec_rows(sec, f, depth + 1, folders, items, collapsed, out);
+            }
+        }
+        for (_, row) in items.iter().filter(|(g, _)| g == parent) {
+            out.push(Row { depth, ..row.clone() });
+        }
+    }
+
+    /// Cartelle da mostrare in una sezione: quelle delle voci elencate e quelle create a mano
+    /// (con una ricerca solo se il nome corrisponde).
+    fn sec_folder_set(&self, sec: Sec, items: &[(String, Row)], filter: &str) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        let mut add = |f: &str| {
+            let mut acc = String::new();
+            for part in f.split('/').filter(|p| !p.is_empty()) {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                set.insert(acc.clone());
+            }
+        };
+        for (g, _) in items {
+            add(g);
+        }
+        for f in self.sec_manual(sec) {
+            if filter.is_empty() || f.to_lowercase().contains(filter) {
+                add(f);
+            }
+        }
+        set
+    }
+
+    /// Cartelle create a mano di una sezione.
+    fn sec_manual(&self, sec: Sec) -> &Vec<String> {
+        match sec {
+            Sec::Cred => &self.store.cred_folders,
+            Sec::Ws => &self.store.ws_folders,
+        }
+    }
+
+    /// Cartelle delle voci di una sezione (normalizzate).
+    fn sec_item_folders(&self, sec: Sec) -> Vec<String> {
+        match sec {
+            Sec::Cred => self.store.credentials.iter().map(|c| c.folder.trim_matches('/').to_string()).collect(),
+            Sec::Ws => self.store.workspaces.iter().map(|w| w.folder.trim_matches('/').to_string()).collect(),
+        }
+    }
+
+    /// Campo cartella delle voci e cartelle create a mano, da modificare insieme.
+    fn sec_folders_mut(&mut self, sec: Sec) -> (Vec<&mut String>, &mut Vec<String>) {
+        match sec {
+            Sec::Cred => (self.store.credentials.iter_mut().map(|c| &mut c.folder).collect(), &mut self.store.cred_folders),
+            Sec::Ws => (self.store.workspaces.iter_mut().map(|w| &mut w.folder).collect(), &mut self.store.ws_folders),
+        }
+    }
+
+    /// Cartella di una voce (profilo o spazio di lavoro).
+    fn item_folder(&self, key: &Key) -> Option<String> {
+        match key {
+            Key::Cred(id) => self.store.credential(*id).map(|c| c.folder.trim_matches('/').to_string()),
+            Key::Work(id) => self.store.workspaces.iter().find(|w| w.id == *id).map(|w| w.folder.trim_matches('/').to_string()),
+            _ => None,
+        }
+    }
+
+    /// Cartella "corrente" di una sezione: quella selezionata o quella della voce selezionata.
+    fn selected_sec_folder(&self, sec: Sec) -> String {
+        match &self.sel {
+            Some(Key::CredFolder(p)) if sec == Sec::Cred => p.clone(),
+            Some(Key::WorkFolder(p)) if sec == Sec::Ws => p.clone(),
+            Some(k @ Key::Cred(_)) if sec == Sec::Cred => self.item_folder(k).unwrap_or_default(),
+            Some(k @ Key::Work(_)) if sec == Sec::Ws => self.item_folder(k).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    fn sec_folder_exists(&self, sec: Sec, path: &str) -> bool {
+        let lp = path.to_lowercase();
+        let inside = |g: &str| {
+            let g = g.trim_matches('/').to_lowercase();
+            g == lp || g.starts_with(&format!("{lp}/"))
+        };
+        self.sec_item_folders(sec).iter().any(|g| inside(g)) || self.sec_manual(sec).iter().any(|f| inside(f))
+    }
+
+    /// Mostra (aprendo le cartelle sopra) e seleziona una voce di una sezione con cartelle.
+    fn reveal_in(&mut self, sec: Sec, key: Key, folder: &str) {
+        self.collapsed.remove(sec.root());
+        let mut acc = String::new();
+        for part in folder.split('/').filter(|p| !p.is_empty()) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(part);
+            self.collapsed.remove(&sec.folder_key(&acc));
+        }
+        self.multi.clear();
+        self.sel = Some(key);
+        self.dash_scroll = 0.0;
+        self.rebuild_rows();
+        if let Some(i) = self.sel_index() {
+            self.ensure_visible(i);
+        }
+    }
+
+    /// Nuova cartella dentro quella corrente della sezione (resta anche vuota).
+    fn sec_new_folder(&mut self, sec: Sec) {
+        let parent = self.selected_sec_folder(sec);
+        let title = if parent.is_empty() { t!("Nuova cartella", "New folder").to_string() } else { tf!("Nuova cartella in {}", "New folder in {}", parent.replace('/', " › ")) };
+        let Some(name) = self.ask_folder_name(&title, "") else { return };
+        let path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+        if self.sec_folder_exists(sec, &path) {
+            self.set_status(&tf!("La cartella «{name}» esiste già.", "The folder \"{name}\" already exists."), pal().warn);
+        } else {
+            self.sec_folders_mut(sec).1.push(path.clone());
+            self.save();
+            let what = match sec {
+                Sec::Cred => t!("le credenziali", "credentials"),
+                Sec::Ws => t!("gli spazi di lavoro", "workspaces"),
+            };
+            self.set_status(&tf!("Cartella «{name}» creata: trascinaci dentro {what}.", "Folder \"{name}\" created: drag {what} into it."), pal().ok);
+        }
+        self.reveal_in(sec, sec.folder(path), &parent);
+    }
+
+    fn sec_rename_folder(&mut self) {
+        let (sec, path) = match self.sel.clone() {
+            Some(Key::CredFolder(p)) => (Sec::Cred, p),
+            Some(Key::WorkFolder(p)) => (Sec::Ws, p),
+            _ => return,
+        };
+        let old = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let Some(name) = self.ask_folder_name(t!("Rinomina cartella", "Rename folder"), &old) else { return };
+        if name == old {
+            return;
+        }
+        let parent = parent_folder(&path).to_string();
+        let new_path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+        if !name.eq_ignore_ascii_case(&old) && self.sec_folder_exists(sec, &new_path) {
+            self.set_status(&tf!("Esiste già una cartella «{name}».", "A folder named \"{name}\" already exists."), pal().warn);
+            return;
+        }
+        let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
+        let re = |g: &str| format!("{new_path}{}", &g[path.len()..]);
+        {
+            let (items, manual) = self.sec_folders_mut(sec);
+            for f in items {
+                let g = f.trim_matches('/').to_string();
+                if inside(&g) {
+                    *f = re(&g);
+                }
+            }
+            for f in manual.iter_mut() {
+                let g = f.trim_matches('/').to_string();
+                if inside(&g) {
+                    *f = re(&g);
+                }
+            }
+        }
+        let pre = sec.folder_key("");
+        for k in self.collapsed.iter().filter(|k| k.strip_prefix(&pre).is_some_and(|g| inside(g))).cloned().collect::<Vec<_>>() {
+            self.collapsed.remove(&k);
+            self.collapsed.insert(sec.folder_key(&re(&k[pre.len()..])));
+        }
+        self.save();
+        self.reveal_in(sec, sec.folder(new_path), &parent);
+    }
+
+    /// Elimina la cartella: le voci e le sottocartelle che contiene salgono di un livello.
+    fn sec_delete_folder(&mut self) {
+        let (sec, path) = match self.sel.clone() {
+            Some(Key::CredFolder(p)) => (Sec::Cred, p),
+            Some(Key::WorkFolder(p)) => (Sec::Ws, p),
+            _ => return,
+        };
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let parent = parent_folder(&path).to_string();
+        let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
+        let n = self.sec_item_folders(sec).iter().filter(|g| inside(g)).count();
+        if n > 0 {
+            let where_ = if parent.is_empty() { t!("fuori dalle cartelle", "out of folders").to_string() } else { tf!("nella cartella «{}»", "into the folder \"{}\"", parent.replace('/', " › ")) };
+            let msg = match sec {
+                Sec::Cred => tf!(
+                    "Eliminare la cartella «{name}»?\n\nI {n} profili che contiene non vengono eliminati: passano {where_}.",
+                    "Delete the folder \"{name}\"?\n\nThe {n} profiles it contains are not deleted: they move {where_}.",
+                ),
+                Sec::Ws => tf!(
+                    "Eliminare la cartella «{name}»?\n\nI {n} spazi di lavoro che contiene non vengono eliminati: passano {where_}.",
+                    "Delete the folder \"{name}\"?\n\nThe {n} workspaces it contains are not deleted: they move {where_}.",
+                ),
+            };
+            if message_box(self.hwnd, &msg, "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES {
+                return;
+            }
+        }
+        // "A/B/C" eliminando "A/B" diventa "A/C".
+        let up = |g: &str| {
+            let rest = g[path.len()..].trim_start_matches('/');
+            match (parent.is_empty(), rest.is_empty()) {
+                (_, true) => parent.clone(),
+                (true, false) => rest.to_string(),
+                (false, false) => format!("{parent}/{rest}"),
+            }
+        };
+        {
+            let (items, manual) = self.sec_folders_mut(sec);
+            for f in items {
+                let g = f.trim_matches('/').to_string();
+                if inside(&g) {
+                    *f = up(&g);
+                }
+            }
+            let mut list: Vec<String> = Vec::new();
+            for f in manual.iter() {
+                let g = f.trim_matches('/').to_string();
+                let g = if inside(&g) { up(&g) } else { g };
+                if !g.is_empty() && !list.contains(&g) {
+                    list.push(g);
+                }
+            }
+            *manual = list;
+        }
+        self.save();
+        self.set_status(&tf!("Cartella «{name}» eliminata.", "Folder \"{name}\" deleted."), pal().ok);
+        if parent.is_empty() {
+            self.sel = Some(sec.header());
+            self.rebuild_rows();
+        } else {
+            self.reveal_in(sec, sec.folder(parent.clone()), parent_folder(&parent));
+        }
+    }
+
+    /// Sposta un profilo o uno spazio di lavoro nella cartella `folder` ("" = fuori dalle cartelle).
+    fn sec_move(&mut self, key: &Key, folder: &str) {
+        let (sec, name) = match key {
+            Key::Cred(id) => {
+                let Some(c) = self.store.credentials.iter_mut().find(|c| c.id == *id) else { return };
+                if c.folder.trim_matches('/') == folder {
+                    return;
+                }
+                c.folder = folder.to_string();
+                (Sec::Cred, c.name.clone())
+            }
+            Key::Work(id) => {
+                let Some(w) = self.store.workspaces.iter_mut().find(|w| w.id == *id) else { return };
+                if w.folder.trim_matches('/') == folder {
+                    return;
+                }
+                w.folder = folder.to_string();
+                (Sec::Ws, w.name.clone())
+            }
+            _ => return,
+        };
+        self.save();
+        self.set_status(
+            &if folder.is_empty() {
+                tf!("«{name}» spostato fuori dalle cartelle.", "\"{name}\" moved out of folders.")
+            } else {
+                tf!("«{name}» spostato in «{}».", "\"{name}\" moved to \"{}\".", folder.replace('/', " › "))
+            },
+            pal().ok,
+        );
+        self.reveal_in(sec, key.clone(), folder);
     }
 
     fn clamp_scroll(&mut self) {
@@ -1920,7 +2267,7 @@ impl App {
         match &self.sel {
             Some(Key::Folder(p)) => p.clone(),
             Some(Key::Conn(id) | Key::Fav(id)) => self.store.get(*id).map(|c| norm_group(&c.group)).unwrap_or_default(),
-            Some(Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::Gws | Key::Gw(_)) | None => String::new(),
+            Some(Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws | Key::Gw(_)) | None => String::new(),
         }
     }
 
@@ -2205,7 +2552,8 @@ impl App {
                     || self.is_hover(&Act::Chevron(i))
                     || matches!((&self.hover, &row.key), (Some(Act::OpenWs(a)), Key::Work(b) | Key::FavWork(b)) if a == b)
                     || matches!((&self.hover, &row.key), (Some(Act::Disconnect(a)), Key::Conn(b) | Key::Fav(b)) if a == b);
-                let in_multi = self.multi.len() > 1 && matches!(row.key, Key::Conn(id) | Key::Fav(id) if self.multi.contains(&id));
+                let in_multi = (self.multi.len() > 1 && matches!(row.key, Key::Conn(id) | Key::Fav(id) if self.multi.contains(&id)))
+                    || (self.multi_cred.len() > 1 && matches!(row.key, Key::Cred(id) if self.multi_cred.contains(&id)));
                 if matches!(row.key, Key::Works | Key::Favs | Key::Conns | Key::Creds | Key::Gws) && i > 0 {
                     // Separatore sopra ogni sezione.
                     p.hline(rr.x + 4.0, rr.right() - 4.0, y - 1.0, c.border);
@@ -2240,7 +2588,7 @@ impl App {
                     }
                     Key::Cred(_) | Key::Gw(_) => {
                         let (g, gcol) = match row.key {
-                            Key::Cred(cid) => (glyph::KEY, if self.store.credential(cid).is_some_and(|cr| cr.source == CredSource::OnePassword) { c.accent } else { c.text_dim }),
+                            Key::Cred(cid) => (if self.store.credential(cid).is_some_and(|cr| cr.source == CredSource::OnePassword) { glyph::ONEPASSWORD } else { glyph::KEY }, c.text_dim),
                             _ => (glyph::NETWORK, c.ssh),
                         };
                         p.icon(g, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, gcol);
@@ -2284,6 +2632,17 @@ impl App {
                         }
                         let x0 = indent + 42.0;
                         p.text(&row.label, R::new(x0, y, right - x0, rr.h), Font::Body, c.text, Align::Left);
+                    }
+                    Key::CredFolder(_) | Key::WorkFolder(_) => {
+                        let ch = R::new(indent, y, 16.0, rr.h);
+                        p.icon(if row.expanded { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }, ch, Font::IconSmall, c.text_dim);
+                        self.hit_in(ch, list, Act::Chevron(i));
+                        p.icon(if row.expanded { glyph::FOLDER_OPEN } else { glyph::FOLDER }, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, c.folder);
+                        let cnt = row.count.to_string();
+                        let cw = crate::gfx::measure(&cnt, Font::Small) + 12.0;
+                        p.text(&row.label, R::new(indent + 42.0, y, rr.right() - indent - 48.0 - cw, rr.h), Font::BodyBold, c.text, Align::Left);
+                        p.round(R::new(rr.right() - cw - 6.0, y + 7.0, cw, rr.h - 14.0), 7.0, c.hover);
+                        p.text(&cnt, R::new(rr.right() - cw - 6.0, y, cw, rr.h), Font::Small, c.text_dim, Align::Center);
                     }
                     Key::Folder(_) => {
                         let ch = R::new(indent, y, 16.0, rr.h);
@@ -2534,7 +2893,7 @@ impl App {
                     None => y,
                 },
                 Some(Key::Work(id) | Key::FavWork(id)) => self.draw_ws_page(p, *id, x, y, cw),
-                Some(Key::Favs | Key::Works | Key::Creds | Key::Gws) | None => self.draw_welcome(p, x, y, cw),
+                Some(Key::Favs | Key::Works | Key::Creds | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws) | None => self.draw_welcome(p, x, y, cw),
             };
             self.dash_h.set(bottom + self.dash_scroll - area.y + 24.0);
         });
@@ -2742,6 +3101,9 @@ impl App {
                     opts.push(t!("dischi locali", "local drives"));
                 }
                 rows.push((glyph::MONITOR, t!("Opzioni", "Options").into(), if opts.is_empty() { "-".into() } else { opts.join(", ") }));
+                if !conn.start_program.is_empty() {
+                    rows.push((glyph::PLAY, t!("Programma all'avvio", "Start program").into(), conn.start_program.clone()));
+                }
             }
             Protocol::Ssh => {
                 rows.push((glyph::KEY, t!("Chiave privata", "Private key").into(), if conn.identity_file.is_empty() { t!("Predefinita / ssh-agent", "Default / ssh-agent").into() } else { conn.identity_file.clone() }));
@@ -3468,6 +3830,7 @@ impl App {
         let half = |i: usize| if frac < 0.5 { Place::Before(i) } else { Place::After(i) };
         let Some(key) = self.nav_drag.as_ref().map(|d| d.key.clone()) else { return };
         let (mut target, mut target_conn, mut place) = (None, None, None);
+        let mut target_sec: Option<String> = None;
         if let Some(i) = row_i {
             let rk = self.rows[i].key.clone();
             match &key {
@@ -3476,6 +3839,9 @@ impl App {
                 Key::Cred(_) | Key::Gw(_) => match &rk {
                     Key::Conn(id) | Key::Fav(id) => target_conn = Some(*id),
                     Key::Folder(p) => target = Some(p.clone()),
+                    // Credenziale su una sua cartella (o sull'intestazione = fuori dalle cartelle).
+                    Key::CredFolder(p) if matches!(key, Key::Cred(_)) => target_sec = Some(p.clone()),
+                    Key::Creds if matches!(key, Key::Cred(_)) => target_sec = Some(String::new()),
                     Key::Cred(_) if matches!(key, Key::Cred(_)) => place = Some(half(i)),
                     Key::Gw(_) if matches!(key, Key::Gw(_)) => place = Some(half(i)),
                     _ => {}
@@ -3485,11 +3851,13 @@ impl App {
                         place = Some(half(i));
                     }
                 }
-                Key::Work(_) => {
-                    if matches!(rk, Key::Work(w) if w != LAST_WS) {
-                        place = Some(half(i));
-                    }
-                }
+                Key::Work(_) => match &rk {
+                    Key::Work(w) if *w != LAST_WS => place = Some(half(i)),
+                    // Su una cartella della sezione (o sull'intestazione = fuori dalle cartelle).
+                    Key::WorkFolder(p) => target_sec = Some(p.clone()),
+                    Key::Works => target_sec = Some(String::new()),
+                    _ => {}
+                },
                 Key::Conn(_) | Key::Folder(_) => {
                     place = match &rk {
                         Key::Conn(_) => Some(half(i)),
@@ -3510,10 +3878,11 @@ impl App {
         if let Some(d) = self.nav_drag.as_mut() {
             d.target = target;
             d.target_conn = target_conn;
+            d.target_sec = target_sec;
             d.place = place;
         }
         unsafe {
-            let ok = self.nav_drag.as_ref().map(|d| d.target.is_some() || d.target_conn.is_some() || d.place.is_some()).unwrap_or(false);
+            let ok = self.nav_drag.as_ref().map(|d| d.target.is_some() || d.target_conn.is_some() || d.target_sec.is_some() || d.place.is_some()).unwrap_or(false);
             SetCursor(Some(LoadCursorW(None, if ok { IDC_ARROW } else { IDC_NO }).unwrap()));
         }
         self.invalidate();
@@ -3528,10 +3897,23 @@ impl App {
             }
         }
         if !d.active && d.clear_multi {
-            // Clic semplice su una connessione della selezione: resta solo quella.
+            // Clic semplice su una voce della selezione: resta solo quella.
             self.multi.clear();
+            self.multi_cred.clear();
         }
         if drop && d.active {
+            if let (Key::Cred(id), Some(f)) = (&d.key, &d.target_sec) {
+                if self.multi_cred.len() > 1 && self.multi_cred.contains(id) {
+                    self.cred_move_many(f.clone());
+                    self.invalidate();
+                    return;
+                }
+            }
+            if let (Key::Cred(_) | Key::Work(_), Some(f)) = (&d.key, &d.target_sec) {
+                self.sec_move(&d.key, f);
+                self.invalidate();
+                return;
+            }
             match (&d.key, d.place) {
                 (Key::Cred(_) | Key::Gw(_) | Key::Fav(_) | Key::FavWork(_) | Key::Work(_), Some(pl)) => self.reorder_section(&d.key, pl),
                 (Key::Conn(_) | Key::Folder(_), Some(pl)) => self.drop_in_tree(&d.key, pl),
@@ -3719,9 +4101,22 @@ impl App {
             }
         }
         match (key, &anchor) {
-            (Key::Cred(m), Key::Cred(a)) => move_in(&mut self.store.credentials, |c| c.id, *m, *a, after),
+            (Key::Cred(m), Key::Cred(a)) => {
+                // Accanto a un profilo di un'altra cartella: passa in quella cartella.
+                let f = self.store.credential(*a).map(|c| c.folder.clone()).unwrap_or_default();
+                if let Some(c) = self.store.credentials.iter_mut().find(|c| c.id == *m) {
+                    c.folder = f;
+                }
+                move_in(&mut self.store.credentials, |c| c.id, *m, *a, after)
+            }
             (Key::Gw(m), Key::Gw(a)) => move_in(&mut self.store.gateways, |g| g.id, *m, *a, after),
-            (Key::Work(m), Key::Work(a)) => move_in(&mut self.store.workspaces, |w| w.id, *m, *a, after),
+            (Key::Work(m), Key::Work(a)) => {
+                let f = self.item_folder(&anchor).unwrap_or_default();
+                if let Some(w) = self.store.workspaces.iter_mut().find(|w| w.id == *m) {
+                    w.folder = f;
+                }
+                move_in(&mut self.store.workspaces, |w| w.id, *m, *a, after)
+            }
             (Key::Fav(_) | Key::FavWork(_), Key::Fav(_) | Key::FavWork(_)) => {
                 let k = |key: &Key| match key {
                     Key::Fav(id) => format!("c:{id}"),
@@ -3814,7 +4209,7 @@ impl App {
                 self.sel = Some(Key::Folder(new_path));
                 self.set_status(&tf!("Cartella «{name}» spostata in {shown}.", "Folder \"{name}\" moved to {shown}."), pal().ok);
             }
-            Key::Favs | Key::Fav(_) | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::Gws | Key::Gw(_) => return,
+            Key::Favs | Key::Fav(_) | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws | Key::Gw(_) => return,
         }
         // La destinazione va mostrata aperta.
         let mut acc = String::new();
@@ -3880,19 +4275,30 @@ impl App {
                 }
             }
         }
+        if let Some(t) = &d.target_sec {
+            // Sopra una cartella della sezione (o sull'intestazione della sezione).
+            let sec = Sec::of(&d.key).unwrap_or(Sec::Cred);
+            let k = if t.is_empty() { sec.header() } else { sec.folder(t.clone()) };
+            if let Some(i) = self.rows.iter().position(|r| r.key == k) {
+                let y = list.y + 4.0 + i as f32 * ROW_H - self.nav_scroll;
+                if y + ROW_H > list.y && y < list.bottom() {
+                    p.clip(list, || p.round_stroke(R::new(8.0, y, self.sb() - 16.0, ROW_H - 2.0), 6.0, c.accent, 2.0));
+                }
+            }
+        }
         let g = match d.key {
             Key::Folder(_) => glyph::FOLDER,
             Key::Conn(id) => self.store.get(id).map(|c| proto_glyph(c.protocol)).unwrap_or(glyph::FOLDER),
             Key::Favs | Key::Fav(_) => GLYPH_STAR,
-            Key::Works | Key::Work(_) | Key::FavWork(_) => glyph::GRID,
+            Key::Works | Key::Work(_) | Key::FavWork(_) | Key::WorkFolder(_) => glyph::GRID,
             Key::Conns => glyph::GLOBE,
-            Key::Creds | Key::Cred(_) => glyph::KEY,
+            Key::Creds | Key::Cred(_) | Key::CredFolder(_) => glyph::KEY,
             Key::Gws | Key::Gw(_) => glyph::NETWORK,
         };
         let tw = crate::gfx::measure(&d.label, Font::Body).min(260.0);
         let r = R::new(d.pos.0 + 14.0, d.pos.1 + 8.0, tw + 44.0, 30.0);
         p.round_a(r, 8.0, c.card, 0.96);
-        p.round_stroke(r, 8.0, if d.target.is_some() || d.target_conn.is_some() || d.place.is_some() { c.accent } else { c.border }, 1.0);
+        p.round_stroke(r, 8.0, if d.target.is_some() || d.target_conn.is_some() || d.target_sec.is_some() || d.place.is_some() { c.accent } else { c.border }, 1.0);
         p.icon(g, R::new(r.x + 6.0, r.y, 24.0, r.h), Font::IconSmall, c.text_dim);
         p.text(&d.label, R::new(r.x + 32.0, r.y, tw + 4.0, r.h), Font::Body, c.text, Align::Left);
     }
@@ -4000,6 +4406,32 @@ impl App {
                     _ => None,
                 };
                 let (ctrl, shift) = self.click_mods;
+                if let (false, true, Key::Cred(id)) = (double, ctrl || shift, &key) {
+                    // Selezione multipla di credenziali.
+                    let id = *id;
+                    if shift {
+                        let a = self.anchor.as_ref().and_then(|k| self.rows.iter().position(|r| &r.key == k)).or(self.sel_index()).unwrap_or(i);
+                        self.select_cred_range(a, i);
+                    } else {
+                        if self.multi_cred.is_empty() {
+                            if let Some(Key::Cred(cur)) = self.sel {
+                                self.multi_cred.insert(cur);
+                            }
+                        }
+                        if !self.multi_cred.remove(&id) {
+                            self.multi_cred.insert(id);
+                        }
+                        self.anchor = Some(key.clone());
+                        if self.multi_cred.len() < 2 {
+                            self.multi_cred.clear();
+                        }
+                    }
+                    self.multi.clear();
+                    self.sel = Some(key);
+                    self.dash_scroll = 0.0;
+                    self.invalidate();
+                    return;
+                }
                 if let (false, true, Some(id)) = (double, ctrl || shift, row_conn) {
                     // Selezione multipla.
                     if shift {
@@ -4029,6 +4461,10 @@ impl App {
                 if !keep_multi && !matches!(key, Key::Cred(_) | Key::Gw(_)) {
                     self.multi.clear();
                 }
+                let keep_cred = self.multi_cred.len() > 1 && matches!(key, Key::Cred(id) if self.multi_cred.contains(&id));
+                if !keep_cred {
+                    self.multi_cred.clear();
+                }
                 self.anchor = Some(key.clone());
                 self.sel = Some(key.clone());
                 if double {
@@ -4041,6 +4477,8 @@ impl App {
                         Key::Conns => self.toggle_folder(CONN_SECTION),
                         Key::Creds => self.toggle_folder(CRED_SECTION),
                         Key::Cred(id) => self.cred_edit(id),
+                        Key::CredFolder(p) => self.toggle_folder(&Sec::Cred.folder_key(&p)),
+                        Key::WorkFolder(p) => self.toggle_folder(&Sec::Ws.folder_key(&p)),
                         Key::Gws => self.toggle_folder(GW_SECTION),
                         Key::Gw(id) => self.gw_edit(id),
                     }
@@ -4048,9 +4486,10 @@ impl App {
                     // Possibile inizio di un trascinamento.
                     let label = match key {
                         Key::Conn(id) if keep_multi && self.multi.contains(&id) => tf!("{} connessioni", "{} connections", self.multi.len()),
+                        Key::Cred(_) if keep_cred => tf!("{} credenziali", "{} credentials", self.multi_cred.len()),
                         _ => self.rows[i].label.clone(),
                     };
-                    self.nav_drag = Some(NavDrag { key, label, start: (x, y), pos: (x, y), active: false, target: None, target_conn: None, clear_multi: keep_multi, place: None });
+                    self.nav_drag = Some(NavDrag { key, label, start: (x, y), pos: (x, y), active: false, target: None, target_conn: None, target_sec: None, clear_multi: keep_multi || keep_cred, place: None });
                     unsafe {
                         SetCapture(self.hwnd);
                     }
@@ -4063,6 +4502,8 @@ impl App {
                 Key::Works => self.toggle_folder(WS_SECTION),
                 Key::Conns => self.toggle_folder(CONN_SECTION),
                 Key::Creds => self.toggle_folder(CRED_SECTION),
+                Key::CredFolder(p) => self.toggle_folder(&Sec::Cred.folder_key(&p)),
+                Key::WorkFolder(p) => self.toggle_folder(&Sec::Ws.folder_key(&p)),
                 Key::Gws => self.toggle_folder(GW_SECTION),
                 _ => {}
             },
@@ -4145,6 +4586,9 @@ impl App {
                 if !keep {
                     self.multi.clear();
                 }
+                if !(self.multi_cred.len() > 1 && matches!(key, Key::Cred(id) if self.multi_cred.contains(&id))) {
+                    self.multi_cred.clear();
+                }
                 self.sel = Some(key);
                 self.invalidate();
                 self.nav_menu();
@@ -4198,16 +4642,35 @@ impl App {
                     if self.anchor.is_none() {
                         self.anchor = Some(self.rows[a].key.clone());
                     }
-                    self.select_range(a, i);
+                    if matches!(self.rows[a].key, Key::Cred(_)) {
+                        self.select_cred_range(a, i);
+                    } else {
+                        self.select_range(a, i);
+                    }
                 } else {
                     self.multi.clear();
+                    self.multi_cred.clear();
                     self.anchor = Some(self.rows[i].key.clone());
                 }
                 self.sel = Some(self.rows[i].key.clone());
                 self.dash_scroll = 0.0;
                 self.ensure_visible(i);
             }
-            VK_ESCAPE if !self.multi.is_empty() => self.multi.clear(),
+            VK_ESCAPE if !self.multi.is_empty() || !self.multi_cred.is_empty() => {
+                self.multi.clear();
+                self.multi_cred.clear();
+            }
+            VIRTUAL_KEY(0x41) if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && matches!(self.sel, Some(Key::Cred(_) | Key::CredFolder(_) | Key::Creds)) => {
+                // Ctrl+A nella sezione Credenziali: tutte le credenziali visibili.
+                self.multi.clear();
+                self.multi_cred = self.rows.iter().filter_map(|r| match r.key {
+                    Key::Cred(id) => Some(id),
+                    _ => None,
+                }).collect();
+                if self.multi_cred.len() < 2 {
+                    self.multi_cred.clear();
+                }
+            }
             VIRTUAL_KEY(0x41) if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
                 // Ctrl+A: tutte le connessioni visibili nell'albero.
                 self.multi = self.rows.iter().filter_map(|r| match r.key {
@@ -4249,14 +4712,26 @@ impl App {
                                 self.toggle_folder(WS_SECTION);
                             }
                         }
-                        Key::Work(_) if vk == VK_LEFT => self.sel = Some(Key::Works),
                         Key::FavWork(_) if vk == VK_LEFT => self.sel = Some(Key::Favs),
                         Key::Conns | Key::Creds => {
                             if (vk == VK_RIGHT) != self.rows[i].expanded {
                                 self.toggle_folder(if self.rows[i].key == Key::Conns { CONN_SECTION } else { CRED_SECTION });
                             }
                         }
-                        Key::Cred(_) if vk == VK_LEFT => self.sel = Some(Key::Creds),
+                        Key::CredFolder(p) | Key::WorkFolder(p) => {
+                            let sec = Sec::of(&self.rows[i].key).unwrap_or(Sec::Cred);
+                            if (vk == VK_RIGHT) != self.rows[i].expanded {
+                                self.toggle_folder(&sec.folder_key(&p));
+                            } else if vk == VK_LEFT {
+                                let up = parent_folder(&p).to_string();
+                                self.sel = Some(if up.is_empty() { sec.header() } else { sec.folder(up) });
+                            }
+                        }
+                        Key::Cred(_) | Key::Work(_) if vk == VK_LEFT => {
+                            let sec = Sec::of(&self.rows[i].key).unwrap_or(Sec::Cred);
+                            let f = self.selected_sec_folder(sec);
+                            self.sel = Some(if f.is_empty() { sec.header() } else { sec.folder(f) });
+                        }
                         Key::Gws => {
                             if (vk == VK_RIGHT) != self.rows[i].expanded {
                                 self.toggle_folder(GW_SECTION);
@@ -4362,6 +4837,7 @@ impl App {
             (M_AUTOSTART, t!("Avvia con Windows", "Start with Windows"), true, autostart_get().is_some()),
             (M_RDP_RETRY, t!("Riconnetti da solo le sessioni cadute (RDP, SSH persistenti)", "Automatically reconnect dropped sessions (RDP, persistent SSH)"), true, !self.store.ui.rdp_no_retry),
             (M_RDP_DROP, t!("RDP: incolla subito i file trascinati", "RDP: paste dragged files right away"), true, !self.store.ui.rdp_drop_manual),
+            (M_RDP_CHECK, t!("RDP: avvisa se l'identità del server non è verificabile", "RDP: warn if the server identity cannot be verified"), true, !self.store.ui.rdp_no_server_check),
             (M_WS_REOPEN, t!("Riapri le sessioni all'avvio", "Reopen sessions at startup"), true, self.store.ui.reopen_last),
             (M_WS_SAVE, t!("Salva le sessioni aperte come spazio di lavoro…", "Save open sessions as a workspace…"), self.has_open_sessions(), false),
             (M_NOTIFY, t!("Notifica la fine dei comandi lunghi", "Notify when long commands finish"), true, !self.store.ui.notify_off),
@@ -4427,7 +4903,7 @@ impl App {
         let Some(sel) = self.sel.clone() else { return };
         let sel = if self.is_multi() { Key::Conn(self.selected_ids()[0]) } else { sel };
         let (cur_color, cur_icon, inherited, default_glyph) = match &sel {
-            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::Gws | Key::Gw(_) => return,
+            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws | Key::Gw(_) => return,
             Key::Conn(id) | Key::Fav(id) => {
                 let Some(c) = self.store.get(*id) else { return };
                 (c.color.clone(), c.icon.clone(), self.folder_color(&c.group), proto_glyph(c.protocol))
@@ -4466,7 +4942,7 @@ impl App {
             n => ICONS.get(n as usize - 10).map(|c| c.key.to_string()).unwrap_or_default(),
         };
         match &sel {
-            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::Gws | Key::Gw(_) => {}
+            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws | Key::Gw(_) => {}
             Key::Conn(_) | Key::Fav(_) => {
                 for id in self.selected_ids() {
                     if let Some(c) = self.store.connections.iter_mut().find(|c| c.id == id) {
@@ -4546,26 +5022,59 @@ impl App {
                     list.push((M_WS_UPDATE, t!("Aggiorna con le sessioni aperte", "Update with open sessions"), self.has_open_sessions(), false));
                     list.push((M_WS_RENAME, t!("Rinomina…", "Rename…"), true, false));
                     list.push((M_WS_DELETE, t!("Elimina", "Delete"), true, false));
+                    if matches!(self.sel, Some(Key::Work(_))) {
+                        list.push((0, "", true, false));
+                        list.push((M_CRED_FOLDER_NEW, t!("Nuova cartella…", "New folder…"), true, false));
+                    }
                 }
                 self.popup(&list);
                 return;
             }
+            Some(Key::Cred(_)) if self.multi_cred.len() > 1 => {
+                let n = self.multi_cred.len();
+                let del = tf!("Elimina {n} credenziali\tCanc", "Delete {n} credentials\tDel");
+                self.popup_items(Self::menu_items(&[
+                    (M_CRED_DEL, del.as_str(), true, false),
+                    (0, "", true, false),
+                    (M_CRED_FOLDER_NEW, t!("Nuova cartella…", "New folder…"), true, false),
+                ]));
+                return;
+            }
             Some(Key::Cred(_)) => {
-                self.popup(&[
+                let mut items = Self::menu_items(&[
                     (M_CRED_EDIT, t!("Modifica…\tF2", "Edit…\tF2"), true, false),
+                    (M_CRED_DUP, t!("Duplica", "Duplicate"), true, false),
                     (M_CRED_DEL, t!("Elimina\tCanc", "Delete\tDel"), true, false),
                     (0, "", true, false),
-                    (M_CRED_NEW, t!("Nuova credenziale…", "New credential…"), true, false),
-                    (M_CREDS, t!("Gestisci credenziali…", "Manage credentials…"), true, false),
                 ]);
+                let copy = Self::menu_items(&[(M_CRED_COPY_NAME, t!("Nome", "Name"), true, false), (M_CRED_COPY_USER, t!("Nome utente", "Username"), true, false)]);
+                items.push(crate::menu::Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), true, copy).with_glyph(glyph::COPY));
+                items.extend(Self::menu_items(&[
+                    (0, "", true, false),
+                    (M_CRED_NEW, t!("Nuova credenziale…", "New credential…"), true, false),
+                    (M_CRED_FOLDER_NEW, t!("Nuova cartella…", "New folder…"), true, false),
+                    (M_CREDS, t!("Gestisci credenziali…", "Manage credentials…"), true, false),
+                ]));
+                self.popup_items(items);
                 return;
             }
             Some(Key::Creds) => {
                 self.popup(&[
                     (M_CRED_NEW, t!("Nuova credenziale…", "New credential…"), true, false),
+                    (M_CRED_FOLDER_NEW, t!("Nuova cartella…", "New folder…"), true, false),
                     (M_CREDS, t!("Gestisci credenziali…", "Manage credentials…"), true, false),
                     (0, "", true, false),
                     (M_SORT_ALPHA, t!("Ordina alfabeticamente", "Sort alphabetically"), true, false),
+                ]);
+                return;
+            }
+            Some(Key::CredFolder(_)) => {
+                self.popup(&[
+                    (M_CRED_NEW, t!("Nuova credenziale…", "New credential…"), true, false),
+                    (M_CRED_FOLDER_NEW, t!("Nuova cartella…", "New folder…"), true, false),
+                    (0, "", true, false),
+                    (M_CRED_FOLDER_RENAME, t!("Rinomina cartella…\tF2", "Rename folder…\tF2"), true, false),
+                    (M_CRED_FOLDER_DEL, t!("Elimina cartella\tCanc", "Delete folder\tDel"), true, false),
                 ]);
                 return;
             }
@@ -4593,9 +5102,20 @@ impl App {
             Some(Key::Works) => {
                 self.popup(&[
                     (M_WS_SAVE, t!("Salva le sessioni aperte come spazio di lavoro…", "Save open sessions as a workspace…"), self.has_open_sessions(), false),
+                    (M_CRED_FOLDER_NEW, t!("Nuova cartella…", "New folder…"), true, false),
                     (M_WS_REOPEN, t!("Riapri le sessioni all'avvio", "Reopen sessions at startup"), true, self.store.ui.reopen_last),
                     (0, "", true, false),
                     (M_SORT_ALPHA, t!("Ordina alfabeticamente", "Sort alphabetically"), true, false),
+                ]);
+                return;
+            }
+            Some(Key::WorkFolder(_)) => {
+                self.popup(&[
+                    (M_WS_SAVE, t!("Salva le sessioni aperte come spazio di lavoro…", "Save open sessions as a workspace…"), self.has_open_sessions(), false),
+                    (M_CRED_FOLDER_NEW, t!("Nuova cartella…", "New folder…"), true, false),
+                    (0, "", true, false),
+                    (M_CRED_FOLDER_RENAME, t!("Rinomina cartella…\tF2", "Rename folder…\tF2"), true, false),
+                    (M_CRED_FOLDER_DEL, t!("Elimina cartella\tCanc", "Delete folder\tDel"), true, false),
                 ]);
                 return;
             }
@@ -4790,8 +5310,7 @@ impl App {
         c.group = self.selected_folder();
         let title = tf!("Nuova connessione {}", "New {} connection", proto.label());
         let creds = setdlg::cred_choices(&self.store, t!("Utente e password propri", "Own username and password"));
-        let hint = self.auto_hint(&c);
-        if let Some((mut c, pw)) = dialogs::edit_connection(self.hwnd, &title, &c, &self.groups(), &creds, &hint, &self.store.terminal, &self.op_index, &self.gw_choices()) {
+        if let Some((mut c, pw)) = dialogs::edit_connection(self.hwnd, &title, &c, &self.groups(), &creds, &self.store.terminal, &setdlg::op_profile_items(&self.store), &self.gw_choices(), &self.store.credentials, self.auto_profile(&c)) {
             c.id = self.store.alloc_id();
             if let PasswordChange::Set(p) = &pw {
                 c.set_password(Some(p));
@@ -4816,11 +5335,14 @@ impl App {
             self.rename_folder();
             return;
         }
+        if let Some(Key::CredFolder(_) | Key::WorkFolder(_)) = self.sel {
+            self.sec_rename_folder();
+            return;
+        }
         let Some(id) = self.selected_conn() else { return };
         let Some(c) = self.store.get(id).cloned() else { return };
         let creds = setdlg::cred_choices(&self.store, t!("Utente e password propri", "Own username and password"));
-        let hint = self.auto_hint(&c);
-        if let Some((c, pw)) = dialogs::edit_connection(self.hwnd, &tf!("Modifica - {}", "Edit - {}", c.display_name()), &c, &self.groups(), &creds, &hint, &self.store.terminal, &self.op_index, &self.gw_choices()) {
+        if let Some((c, pw)) = dialogs::edit_connection(self.hwnd, &tf!("Modifica - {}", "Edit - {}", c.display_name()), &c, &self.groups(), &creds, &self.store.terminal, &setdlg::op_profile_items(&self.store), &self.gw_choices(), &self.store.credentials, self.auto_profile(&c)) {
             match pw {
                 PasswordChange::Set(p) => c.set_password(Some(&p)),
                 PasswordChange::Clear => c.set_password(None),
@@ -4855,7 +5377,11 @@ impl App {
 
     fn delete_selected(&mut self) {
         if let Some(Key::Cred(id)) = self.sel {
-            self.cred_delete(id);
+            self.cred_delete_selected(id);
+            return;
+        }
+        if let Some(Key::CredFolder(_) | Key::WorkFolder(_)) = self.sel {
+            self.sec_delete_folder();
             return;
         }
         if let Some(Key::Gw(id)) = self.sel {
@@ -4933,6 +5459,8 @@ impl App {
             Some(Key::Conns) => self.toggle_folder(CONN_SECTION),
             Some(Key::Creds) => self.toggle_folder(CRED_SECTION),
             Some(Key::Cred(id)) => self.cred_edit(id),
+            Some(Key::CredFolder(p)) => self.toggle_folder(&Sec::Cred.folder_key(&p)),
+            Some(Key::WorkFolder(p)) => self.toggle_folder(&Sec::Ws.folder_key(&p)),
             Some(Key::Gws) => self.toggle_folder(GW_SECTION),
             Some(Key::Gw(id)) => self.gw_edit(id),
             None => {}
@@ -4983,8 +5511,11 @@ impl App {
         let cred = self.cred_for(&c).0;
         c.credential = cred.as_ref().map(|cr| cr.id).unwrap_or(0);
         c.credential_manual = true;
+        // SSH con l'utente già noto (profilo o cache dei metadati 1Password): parte subito, la
+        // password la legge askpass quando ssh la chiede.
+        let quick = c.protocol == Protocol::Ssh && cred.as_ref().is_some_and(|cr| cr.quick_username().is_some());
         match cred {
-            Some(cred) if cred.source == CredSource::OnePassword => {
+            Some(cred) if cred.source == CredSource::OnePassword && !quick => {
                 self.set_status(&tf!("Recupero credenziali \"{}\" da 1Password…", "Retrieving credentials \"{}\" from 1Password…", cred.name), pal().warn);
                 self.ws_cred_pending = true;
                 let hwnd = self.hwnd.0 as isize;
@@ -5054,7 +5585,7 @@ impl App {
                 if pw.is_none() {
                     let allow_save = cred.is_none() && c.id != 0;
                     let creds = setdlg::cred_choices(&self.store, t!("Inserisci utente e password", "Enter username and password"));
-                    match dialogs::ask_login(self.hwnd, &c, allow_save, &creds, &self.op_index) {
+                    match dialogs::ask_login(self.hwnd, &c, allow_save, &creds, &setdlg::cred_icons(&self.store, &creds.1)) {
                         None => return,
                         Some(dialogs::Login::Profile { id, make_default }) => {
                             if make_default {
@@ -5123,7 +5654,7 @@ impl App {
             }
             Protocol::Ssh => {
                 let askpass = match &cred {
-                    Some(cr) if cr.source == CredSource::OnePassword => AskPass::Op(cr.op_password_ref()),
+                    Some(cr) if cr.source == CredSource::OnePassword => AskPass::Op(cr.askpass_op_ref()),
                     Some(cr) if cr.local_password().is_some() => AskPass::Target(cr.target()),
                     Some(_) => AskPass::None,
                     None if c.id != 0 && c.password().is_some() => AskPass::Target(c.cred_target_name()),
@@ -5223,6 +5754,19 @@ impl App {
         }).collect();
         if self.multi.len() < 2 {
             self.multi.clear();
+        }
+    }
+
+    /// Selezione multipla: le credenziali tra le righe `a` e `b` (comprese).
+    fn select_cred_range(&mut self, a: usize, b: usize) {
+        let (lo, hi) = (a.min(b), a.max(b).min(self.rows.len().saturating_sub(1)));
+        self.multi.clear();
+        self.multi_cred = self.rows[lo..=hi].iter().filter_map(|r| match r.key {
+            Key::Cred(id) => Some(id),
+            _ => None,
+        }).collect();
+        if self.multi_cred.len() < 2 {
+            self.multi_cred.clear();
         }
     }
 
@@ -5631,6 +6175,97 @@ impl App {
         }
     }
 
+    /// Copia del profilo (anche la password salvata nel Credential Manager), selezionata.
+    fn cred_duplicate(&mut self, id: u64) {
+        let Some(src) = self.store.credential(id).cloned() else { return };
+        let mut c = src.clone();
+        c.id = self.store.alloc_id();
+        c.name = tf!("{} (copia)", "{} (copy)", src.name);
+        if let Some(pw) = src.local_password() {
+            c.set_local_password(Some(&pw));
+        }
+        let new_id = c.id;
+        // Subito sotto l'originale, nell'ordine del pannello.
+        let at = self.store.credentials.iter().position(|x| x.id == id).map(|p| p + 1).unwrap_or(self.store.credentials.len());
+        self.store.credentials.insert(at, c);
+        self.save();
+        self.collapsed.remove(CRED_SECTION);
+        self.multi.clear();
+        self.sel = Some(Key::Cred(new_id));
+        self.rebuild_rows();
+        if let Some(i) = self.sel_index() {
+            self.ensure_visible(i);
+        }
+        self.set_status(&tf!("Profilo «{}» duplicato.", "Profile \"{}\" duplicated.", src.name), pal().ok);
+        self.invalidate();
+    }
+
+    /// Nome del profilo o nome utente negli appunti. Un profilo 1Password senza utente lo legge
+    /// dall'elemento.
+    fn cred_copy(&mut self, id: u64, user: bool) {
+        let Some(c) = self.store.credential(id).cloned() else { return };
+        if !user {
+            self.copy_text(&c.name, &tf!("Nome «{}» copiato negli appunti.", "Name \"{}\" copied to clipboard.", c.name), false);
+            return;
+        }
+        let name = if c.username.is_empty() && c.source == CredSource::OnePassword {
+            match setdlg::with_wait_cursor(|| c.resolve(false)) {
+                Ok(r) => r.username,
+                Err(e) => {
+                    self.set_status(&e, pal().err);
+                    return;
+                }
+            }
+        } else {
+            c.username.clone()
+        };
+        let full = if c.domain.is_empty() || name.contains('\\') || name.contains('@') { name } else { format!("{}\\{}", c.domain, name) };
+        if full.is_empty() {
+            self.set_status(t!("Il profilo non ha un nome utente.", "The profile has no username."), pal().warn);
+            return;
+        }
+        self.copy_text(&full, &tf!("Utente di «{}» copiato negli appunti.", "Username of \"{}\" copied to clipboard.", c.name), false);
+    }
+
+    /// Elimina la selezione multipla di credenziali se `id` ne fa parte, altrimenti solo `id`.
+    fn cred_delete_selected(&mut self, id: u64) {
+        if !(self.multi_cred.len() > 1 && self.multi_cred.contains(&id)) {
+            self.cred_delete(id);
+            return;
+        }
+        // Nell'ordine del pannello.
+        let ids: Vec<u64> = self.rows.iter().filter_map(|r| match r.key {
+            Key::Cred(c) if self.multi_cred.contains(&c) => Some(c),
+            _ => None,
+        }).collect();
+        if setdlg::delete_credentials(self.hwnd, &mut self.store, &ids) {
+            self.multi_cred.clear();
+            self.sel = None;
+            self.save();
+            self.rebuild_rows();
+            self.set_status(&tf!("{} credenziali eliminate.", "{} credentials deleted.", ids.len()), pal().ok);
+        }
+    }
+
+    /// Sposta la selezione multipla di credenziali nella cartella `folder` ("" = fuori).
+    fn cred_move_many(&mut self, folder: String) {
+        let n = self.multi_cred.len();
+        for c in self.store.credentials.iter_mut().filter(|c| self.multi_cred.contains(&c.id)) {
+            c.folder = folder.clone();
+        }
+        self.save();
+        self.set_status(
+            &if folder.is_empty() {
+                tf!("{n} credenziali spostate fuori dalle cartelle.", "{n} credentials moved out of folders.")
+            } else {
+                tf!("{n} credenziali spostate in «{}».", "{n} credentials moved to \"{}\".", folder.replace('/', " › "))
+            },
+            pal().ok,
+        );
+        let key = self.sel.clone().unwrap_or(Key::Creds);
+        self.reveal_in(Sec::Cred, key, &folder);
+    }
+
     fn cred_delete(&mut self, id: u64) {
         if setdlg::delete_credential(self.hwnd, &mut self.store, id) {
             self.sel = None;
@@ -5680,6 +6315,7 @@ impl App {
                 name: t!("Ultima sessione", "Last session").into(),
                 items: self.store.ui.last_session.clone(),
                 active: self.store.ui.last_active,
+                folder: String::new(),
                 last_used: 0,
                 favorite: false,
             });
@@ -5706,15 +6342,10 @@ impl App {
         let Some(name) = dialogs::ask_name(self.hwnd, t!("Nuovo spazio di lavoro", "New workspace"), t!("Nome", "Name"), "") else { return };
         let id = self.store.workspaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
         let n = items.len();
-        self.store.workspaces.push(crate::store::Workspace { id, name: name.clone(), items, active, last_used: 0, favorite: false });
+        let folder = self.selected_sec_folder(Sec::Ws);
+        self.store.workspaces.push(crate::store::Workspace { id, name: name.clone(), items, active, last_used: 0, favorite: false, folder: folder.clone() });
         self.save();
-        self.collapsed.remove(WS_SECTION);
-        self.sel = Some(Key::Work(id));
-        self.dash_scroll = 0.0;
-        self.rebuild_rows();
-        if let Some(i) = self.sel_index() {
-            self.ensure_visible(i);
-        }
+        self.reveal_in(Sec::Ws, Key::Work(id), &folder);
         self.set_status(&tf!("Spazio di lavoro «{name}» salvato ({n} connessioni).", "Workspace \"{name}\" saved ({n} connections)."), pal().ok);
     }
 
@@ -6034,72 +6665,29 @@ impl App {
 
     // ---------------------------------------------------------------- 1Password
 
-    /// Aggiorna l'indice degli elementi 1Password in background.
-    fn start_op_index(&mut self, interactive: bool) {
-        if self.op_indexing {
-            return;
-        }
-        self.op_indexing = true;
-        self.set_status(t!("Lettura dell'elenco degli elementi 1Password…", "Reading the list of 1Password items…"), pal().warn);
-        let settings = self.store.onepassword.clone();
-        let hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || {
-            // "Tutti i vault": l'elenco si legge adesso (può cambiare nel tempo).
-            let r = settings.vaults_to_index().and_then(|v| crate::onepass::build_index(&v));
-            let job = Box::new((interactive, r));
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_OP_INDEX, WPARAM(0), LPARAM(Box::into_raw(job) as isize));
-            }
-        });
-    }
-
-    fn op_index_done(&mut self, interactive: bool, r: Result<crate::onepass::OpIndex, String>) {
-        self.op_indexing = false;
-        match r {
-            Ok(idx) => {
-                idx.save();
-                self.op_index = idx;
-                self.set_status(&crate::opdlg::index_status(&self.op_index), pal().ok);
-                if interactive {
-                    self.op_match();
-                }
-            }
-            Err(e) => {
-                self.set_status(&e, pal().err);
-                if interactive {
-                    message_box(self.hwnd, &e, "1Password", MB_ICONWARNING);
-                }
-            }
-        }
-        self.invalidate();
-    }
-
     fn op_settings(&mut self) {
-        let action = crate::opdlg::settings(self.hwnd, &mut self.store, &self.op_index);
-        self.save();
-        match action {
-            crate::opdlg::OpAction::Reindex => self.start_op_index(false),
-            // Abbinamento: con l'indice vuoto prima lo si costruisce, poi si apre la tabella.
-            crate::opdlg::OpAction::Match if self.op_index.items.is_empty() => self.start_op_index(true),
-            crate::opdlg::OpAction::Match => self.op_match(),
-            crate::opdlg::OpAction::None => {}
+        if crate::opdlg::settings(self.hwnd, &mut self.store) {
+            self.save();
+            Self::op_cache_tick(0);
         }
         self.invalidate();
     }
 
-    fn op_match(&mut self) {
-        if crate::opdlg::match_wizard(self.hwnd, &mut self.store, &self.op_index) {
-            self.save();
-            self.rebuild_rows();
+    /// Cache 1Password della modalità attiva aggiornata in background, se più vecchia di
+    /// `min_age` secondi. Solo Service Account e Connect: con l'app un aggiornamento non
+    /// richiesto potrebbe far comparire Windows Hello (lì si aggiorna aprendo il selettore).
+    fn op_cache_tick(min_age: u64) {
+        let mode = crate::onepass::active_mode();
+        if mode != crate::onepass::OpMode::Desktop && crate::onepass::token(mode).is_some() {
+            crate::onepass::refresh_in_background(mode, min_age);
         }
-        self.invalidate();
     }
 
     /// Collega la connessione selezionata a un elemento 1Password (o la scollega).
     fn op_link_selected(&mut self) {
         let Some(id) = self.selected_conn() else { return };
         let Some(c) = self.store.get(id).cloned() else { return };
-        if let Some(choice) = crate::opdlg::pick_item(self.hwnd, &self.op_index, Some(&c), c.op_link.as_ref()) {
+        if let Some(choice) = crate::opdlg::pick_app_item(self.hwnd, &c, c.op_link.as_ref(), true) {
             if let Some(sc) = self.store.connections.iter_mut().find(|x| x.id == id) {
                 sc.op_link = choice.clone();
                 // Collegare un elemento significa usarlo: si torna ad "Automatica".
@@ -6257,6 +6845,11 @@ impl App {
                     "redirectclipboard:i:{}\r\nredirectdrives:i:{}\r\nadministrative session:i:{}\r\n",
                     c.redirect_clipboard as i32, c.redirect_drives as i32, c.admin as i32
                 ));
+                if !c.start_program.is_empty() {
+                    rdp.push_str(&format!("alternate shell:s:{}
+shell working directory:s:{}
+", c.start_program, c.start_dir));
+                }
                 let path = std::env::temp_dir().join(format!("Omnix-{}.rdp", c.id));
                 if std::fs::write(&path, rdp).is_ok() {
                     shell_open("mstsc.exe", &format!("\"{}\"", path.display()));
@@ -7399,21 +7992,38 @@ impl App {
             }
             M_CRED_DEL => {
                 if let Some(Key::Cred(id)) = self.sel {
-                    self.cred_delete(id);
+                    self.cred_delete_selected(id);
+                }
+            }
+            M_CRED_DUP => {
+                if let Some(Key::Cred(id)) = self.sel {
+                    self.cred_duplicate(id);
+                }
+            }
+            M_CRED_COPY_NAME | M_CRED_COPY_USER => {
+                let user = id == M_CRED_COPY_USER;
+                if let Some(Key::Cred(cid)) = self.sel {
+                    self.cred_copy(cid, user);
                 }
             }
             M_CRED_NEW => {
+                // Nella cartella selezionata (o in quella del profilo selezionato).
+                let folder = self.selected_sec_folder(Sec::Cred);
                 if let Some(id) = setdlg::new_credential(self.hwnd, &mut self.store) {
-                    self.save();
-                    self.collapsed.remove(CRED_SECTION);
-                    self.multi.clear();
-                    self.sel = Some(Key::Cred(id));
-                    self.rebuild_rows();
-                    if let Some(i) = self.sel_index() {
-                        self.ensure_visible(i);
+                    if let Some(c) = self.store.credentials.iter_mut().find(|c| c.id == id) {
+                        c.folder = folder.clone();
                     }
+                    self.save();
+                    self.reveal_in(Sec::Cred, Key::Cred(id), &folder);
                 }
             }
+            M_CRED_FOLDER_NEW => {
+                if let Some(sec) = self.sel.as_ref().and_then(Sec::of) {
+                    self.sec_new_folder(sec);
+                }
+            }
+            M_CRED_FOLDER_RENAME => self.sec_rename_folder(),
+            M_CRED_FOLDER_DEL => self.sec_delete_folder(),
             n if (M_WS_ADD..M_WS_ADD + M_WS_ADD_MAX).contains(&n) => self.ws_toggle_conn((n - M_WS_ADD) as usize),
             M_WS_REOPEN => {
                 self.store.ui.reopen_last = !self.store.ui.reopen_last;
@@ -7423,6 +8033,19 @@ impl App {
                         t!("All'avvio Omnix riaprirà le sessioni aperte alla chiusura.", "At startup Omnix will reopen the sessions open when it was closed.")
                     } else {
                         t!("All'avvio non si riaprono le sessioni.", "Sessions are not reopened at startup.")
+                    },
+                    pal().ok,
+                );
+            }
+            M_RDP_CHECK => {
+                self.store.ui.rdp_no_server_check = !self.store.ui.rdp_no_server_check;
+                crate::rdp::set_server_check(!self.store.ui.rdp_no_server_check);
+                self.save();
+                self.set_status(
+                    if self.store.ui.rdp_no_server_check {
+                        t!("Le nuove sessioni RDP si collegano senza avviso sul certificato del server.", "New RDP sessions connect without the server certificate warning.")
+                    } else {
+                        t!("Le sessioni RDP avvisano se l'identità del server non è verificabile.", "RDP sessions warn if the server identity cannot be verified.")
                     },
                     pal().ok,
                 );
@@ -7623,6 +8246,7 @@ fn parent_folder(p: &str) -> &str {
     p.rsplit_once('/').map(|(a, _)| a).unwrap_or("")
 }
 
+
 /// Filtro della pagina cartella: Esc lo svuota, Invio/Esc senza il beep di sistema.
 unsafe extern "system" fn ffilter_subclass(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, data: usize) -> LRESULT {
     unsafe {
@@ -7743,9 +8367,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.start_update_check(false);
                 LRESULT(0)
             }
-            WM_OP_INDEX => {
-                let job = Box::from_raw(lp.0 as *mut (bool, Result<crate::onepass::OpIndex, String>));
-                app.op_index_done(job.0, job.1);
+            WM_TIMER if wp.0 == TIMER_OPCACHE => {
+                App::op_cache_tick(40 * 60);
                 LRESULT(0)
             }
             WM_CONNECT_ARG => {
@@ -7803,6 +8426,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER if wp.0 == TIMER_PEEK => {
                 app.peek_tick();
+                LRESULT(0)
+            }
+            crate::spotlight::WM_SPOTLIGHT_MENU => {
+                let ids = *Box::from_raw(lp.0 as *mut Vec<u64>);
+                let Some(&first) = ids.first() else { return LRESULT(0) };
+                app.restore();
+                let _ = SetForegroundWindow(hwnd);
+                app.multi.clear();
+                if wp.0 == 1 {
+                    app.sel = Some(Key::Work(first));
+                } else {
+                    app.sel = Some(Key::Conn(first));
+                    if ids.len() > 1 {
+                        app.multi = ids.iter().copied().collect();
+                    }
+                }
+                app.rebuild_rows();
+                if let Some(i) = app.sel_index() {
+                    app.ensure_visible(i);
+                }
+                app.invalidate();
+                app.nav_menu();
                 LRESULT(0)
             }
             crate::spotlight::WM_SPOTLIGHT_PICK => {
@@ -7902,12 +8547,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_STARTUP => {
                 SetTimer(Some(hwnd), TIMER_DISK, 4000, None);
+                App::op_cache_tick(10 * 60);
+                SetTimer(Some(hwnd), TIMER_OPCACHE, OPCACHE_EVERY_MS, None);
                 if !app.store.ui.update_off {
                     app.start_update_check(false);
                     SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_EVERY_MS, None);
-                }
-                if app.store.onepassword.mode != crate::onepass::OpMode::Desktop && app.store.onepassword.is_configured() {
-                    app.start_op_index(false);
                 }
                 if app.store.ui.reopen_last && !app.store.ui.last_session.is_empty() && IsWindowVisible(hwnd).as_bool() {
                     app.open_workspace(LAST_WS, false);
@@ -8085,7 +8729,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Scelta di una cartella (finestra di Windows "Seleziona cartella").
-fn pick_folder(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
+pub fn pick_folder(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
     use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::*;
     unsafe {

@@ -90,6 +90,10 @@ pub struct VcenterSource {
     /// Cartella radice nel navigatore (vuoto = nessuna).
     pub root: String,
     pub include_powered_off: bool,
+    /// Nasconde nel pannello le VM spente (restano importate: la ricerca le trova ancora).
+    pub hide_powered_off: bool,
+    /// Con `hide_powered_off`: le nasconde anche dalla ricerca del pannello e da Ctrl+K.
+    pub hide_powered_off_search: bool,
     /// Importa le annotazioni delle VM come note (attenzione: possono contenere password).
     pub import_notes: bool,
     /// Usa l'IP invece del nome DNS del guest.
@@ -119,8 +123,10 @@ impl Default for VcenterSource {
             missing_attr: MissingAttr::Bucket,
             root: "vCenter".into(),
             include_powered_off: true,
+            hide_powered_off: false,
+            hide_powered_off_search: false,
             import_notes: false,
-            use_ip: false,
+            use_ip: true,
             sync_on_start: false,
             rules: Vec::new(),
             windows_default: 0,
@@ -143,11 +149,26 @@ pub struct VmInfo {
     pub guest_os: String,
     pub dns_name: String,
     pub ip: String,
+    /// Host deciso dalla sincronizzazione (IP o nome DNS): sceglierlo nella connessione
+    /// torna alla scelta automatica.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// Tutti gli IPv4 della VM (più schede di rete), per scegliere l'host nella connessione.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ips: Vec<String>,
     /// Custom attribute (company, bu, referente, servizi, …).
     pub fields: BTreeMap<String, String>,
 }
 
 impl VmInfo {
+    /// VM spenta di una sorgente che chiede di nasconderle (`search` = durante una ricerca).
+    pub fn hidden_off(conn: &crate::store::Connection, sources: &[VcenterSource], search: bool) -> bool {
+        conn.vm.as_ref().map(|v| !v.powered_on()).unwrap_or(false)
+            && sources.iter().any(|s| {
+                s.hide_powered_off && (!search || s.hide_powered_off_search) && conn.source.starts_with(&format!("vc:{}:", s.id))
+            })
+    }
+
     pub fn powered_on(&self) -> bool {
         self.power_state == "poweredOn"
     }
@@ -162,6 +183,8 @@ pub struct Vm {
     pub power_state: String,
     pub host_name: String,
     pub ip: String,
+    /// Tutti gli IPv4 delle schede di rete (guest.net), compreso `ip`.
+    pub ips: Vec<String>,
     pub guest_family: String,
     pub guest_os: String,
     pub annotation: String,
@@ -294,6 +317,14 @@ fn parse_objects(xml: &str, out: &mut Vec<ObjProps>) -> Result<Option<String>, S
                 for cv in val.children().filter(|c| c.is_element()) {
                     p.custom.push((child_text(cv, "key"), child_text(cv, "value")));
                 }
+            } else if name == "guest.net" {
+                // ArrayOfGuestNicInfo: gli ipAddress diretti di ogni scheda, separati da virgola.
+                let ips: Vec<&str> = val
+                    .children()
+                    .filter(|c| c.is_element())
+                    .flat_map(|nic| nic.children().filter(|c| c.tag_name().name() == "ipAddress").filter_map(|c| c.text()))
+                    .collect();
+                p.props.insert(name, ips.join(","));
             } else if name == "field" {
                 for f in val.children().filter(|c| c.is_element()) {
                     p.custom.push((child_text(f, "key"), child_text(f, "name")));
@@ -485,6 +516,7 @@ pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Resu
                     "runtime.powerState",
                     "guest.hostName",
                     "guest.ipAddress",
+                    "guest.net",
                     "guest.guestFamily",
                     "guest.guestFullName",
                     "customValue",
@@ -532,6 +564,12 @@ pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Resu
                 power_state: g("runtime.powerState"),
                 host_name: g("guest.hostName"),
                 ip: g("guest.ipAddress"),
+                ips: g("guest.net")
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| s.parse::<std::net::Ipv4Addr>().map(|a| !a.is_link_local() && !a.is_loopback()).unwrap_or(false))
+                    .map(|s| s.to_string())
+                    .collect(),
                 guest_family: g("guest.guestFamily"),
                 guest_os,
                 annotation: g("config.annotation"),
@@ -571,6 +609,18 @@ fn source_key(src: &VcenterSource, uuid: &str) -> String {
     format!("vc:{}:{}", src.id, uuid)
 }
 
+/// Indirizzi della VM, il principale per primo.
+fn vm_addrs(vm: &Vm) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for ip in std::iter::once(&vm.ip).chain(vm.ips.iter()) {
+        if !ip.is_empty() && !v.contains(ip) {
+            v.push(ip.clone());
+        }
+    }
+    v
+}
+
+
 /// Applica l'elenco delle VM alle connessioni: aggiunge, aggiorna, rimuove.
 pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
     let mut st = SyncStats::default();
@@ -586,12 +636,13 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
 
         let proto = if vm.is_windows() { Protocol::Rdp } else { Protocol::Ssh };
         let dns_ok = vm.host_name.contains('.') && !vm.host_name.starts_with("localhost");
-        let host = if src.use_ip && !vm.ip.is_empty() {
-            vm.ip.clone()
+        let ip = vm_addrs(vm).into_iter().next().unwrap_or_default();
+        let host = if src.use_ip && !ip.is_empty() {
+            ip.clone()
         } else if dns_ok {
             vm.host_name.clone()
-        } else if !vm.ip.is_empty() {
-            vm.ip.clone()
+        } else if !ip.is_empty() {
+            ip.clone()
         } else if !vm.host_name.is_empty() && !vm.host_name.starts_with("localhost") {
             vm.host_name.clone()
         } else {
@@ -610,7 +661,10 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
             power_state: vm.power_state.clone(),
             guest_os: vm.guest_os.clone(),
             dns_name: vm.host_name.clone(),
-            ip: vm.ip.clone(),
+            // L'IP scelto dalla sincronizzazione: se l'host è diverso l'ha cambiato l'utente.
+            ip: ip.clone(),
+            ips: vm_addrs(vm),
+            host: host.clone(),
             // Il campo "note" può contenere password come le annotazioni: lo si salva solo se
             // l'importazione delle note è abilitata.
             fields: vm.fields.iter().filter(|(k, _)| src.import_notes || k.as_str() != "note").map(|(k, v)| (k.clone(), v.clone())).collect(),
@@ -619,7 +673,13 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
         if let Some(c) = store.connections.iter_mut().find(|c| c.source == key) {
             let before = serde_json::to_string(c).unwrap_or_default();
             c.name = vm.name.clone();
-            c.host = host;
+            // Connessione per IP ma vCenter non lo riporta (VM spenta, VMware Tools fermi): si
+            // tiene l'ultimo IP noto invece di tornare al nome.
+            let keep_ip = src.use_ip && ip.is_empty() && c.host.parse::<std::net::IpAddr>().is_ok();
+            // Host scelto o scritto a mano nella connessione: non si tocca.
+            if !keep_ip && !c.host_manual {
+                c.host = host;
+            }
             if c.protocol != proto {
                 c.protocol = proto;
                 c.port = proto.default_port();
@@ -732,8 +792,50 @@ mod tests {
             id: 7,
             group_by: GroupBy::Attribute,
             group_attrs: vec!["company".into(), "business unit".into()],
+            use_ip: false,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn host_by_ip() {
+        let s = VcenterSource { use_ip: true, ..source() };
+        assert!(VcenterSource::default().use_ip, "nuovi vCenter: connessione per IP");
+        let mut store = Store::default();
+        let mut vms = vec![vm("DC01", "DC01.contoso.local", "windowsGuest", "poweredOn")];
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.connections[0].host, "10.0.1.1");
+        // VM spenta, IP non riportato: resta l'ultimo noto.
+        vms[0].ip.clear();
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.connections[0].host, "10.0.1.1");
+        // IP cambiato: aggiornato.
+        vms[0].ip = "10.0.1.2".into();
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.connections[0].host, "10.0.1.2");
+    }
+
+    #[test]
+    fn multiple_nics() {
+        let s = VcenterSource { use_ip: true, ..source() };
+        let mut store = Store::default();
+        let mut vms = vec![vm("SOFT", "SOFT.contoso.local", "windowsGuest", "poweredOn")];
+        vms[0].ip = "172.26.127.4".into();
+        vms[0].ips = vec!["172.26.127.4".into(), "10.0.89.11".into()];
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.connections[0].host, "172.26.127.4");
+        let v = store.connections[0].vm.clone().unwrap();
+        assert_eq!(v.ips, vec!["172.26.127.4", "10.0.89.11"]);
+        assert_eq!(v.host, "172.26.127.4");
+        // Host scelto a mano (anche un IP che la VM non riporta): la sincronizzazione lo lascia.
+        store.connections[0].host = "10.9.9.9".into();
+        store.connections[0].host_manual = true;
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.connections[0].host, "10.9.9.9");
+        // Senza scelta manuale si segue vCenter.
+        store.connections[0].host_manual = false;
+        apply(&mut store, &s, &vms);
+        assert_eq!(store.connections[0].host, "172.26.127.4");
     }
 
     #[test]

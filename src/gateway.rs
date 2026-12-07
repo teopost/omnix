@@ -62,7 +62,7 @@ fn gateway_user(store: &Store, g: &Gateway) -> String {
 fn password_source(store: &Store, g: &Gateway) -> (char, String) {
     if let Some(c) = store.credential(g.credential) {
         return match c.source {
-            CredSource::OnePassword => ('O', c.op_password_ref()),
+            CredSource::OnePassword => ('O', c.askpass_op_ref()),
             CredSource::Local if c.local_password().is_some() => ('T', c.target()),
             CredSource::Local => ('-', String::new()),
         };

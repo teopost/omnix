@@ -1,13 +1,14 @@
-//! Integrazione con 1Password per le credenziali delle singole VM.
+//! Integrazione con 1Password.
 //!
-//! - Accesso: app desktop (CLI `op` + Windows Hello), **Service Account** (token in sola
-//!   lettura passato a `op` solo nell'ambiente del processo figlio) oppure **1Password Connect**
-//!   (API REST di un server Connect, con il suo token). I token stanno nel Windows Credential
-//!   Manager.
-//! - **Indice**: dai vault scelti si leggono solo i metadati degli elementi (titolo, URL, utente),
-//!   mai le password; l'indice è salvato accanto ai dati (`op-index.json`).
-//! - **Abbinamento**: ogni connessione può essere collegata a un elemento (`OpLink`). L'elemento
-//!   giusto si propone confrontando titolo e URL con nome VM, host, nome DNS e IP.
+//! - **Accesso**: la modalità attiva in Impostazioni › 1Password (app desktop con CLI `op` e
+//!   Windows Hello, **Service Account** con token in sola lettura passato a `op` solo
+//!   nell'ambiente del processo figlio, oppure **1Password Connect**, API REST di un server
+//!   Connect). Un profilo può chiedere sempre l'app; gli elementi collegati direttamente a una
+//!   connessione si leggono sempre con l'app. I token stanno nel Windows Credential Manager.
+//! - **Scelta dell'elemento**: elenco (solo metadati: titolo, URL, utente) con i candidati della
+//!   connessione in cima (titolo e URL confrontati con nome VM, host, DNS e IP). Vault ed elementi
+//!   stanno in una **cache** per modalità d'accesso (`op-cache-*.json`, solo sul PC), aggiornata
+//!   in background: all'apertura del selettore e, per Service Account e Connect, periodicamente.
 //! - **Lettura**: utente e password si leggono al momento della connessione con `op item get`.
 
 use std::os::windows::process::CommandExt;
@@ -20,6 +21,8 @@ use crate::store::{cred_delete, cred_read, cred_write, Connection};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Voce del Credential Manager con il token del Service Account.
 const TOKEN_TARGET: &str = "omnix:1password-service-account";
+/// Voce del Credential Manager con il token di 1Password Connect.
+const CONNECT_TOKEN_TARGET: &str = "omnix:1password-connect";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -40,36 +43,44 @@ pub struct Vault {
     pub name: String,
 }
 
+impl OpMode {
+    pub const ALL: [OpMode; 3] = [OpMode::Desktop, OpMode::ServiceAccount, OpMode::Connect];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OpMode::Desktop => t!("App 1Password (Windows Hello)", "1Password app (Windows Hello)"),
+            OpMode::ServiceAccount => t!("Service Account (token)", "Service Account (token)"),
+            OpMode::Connect => t!("Server 1Password Connect", "1Password Connect server"),
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            OpMode::Desktop => 0,
+            OpMode::ServiceAccount => 1,
+            OpMode::Connect => 2,
+        }
+    }
+
+    fn from_code(c: u8) -> OpMode {
+        match c {
+            1 => OpMode::ServiceAccount,
+            2 => OpMode::Connect,
+            _ => OpMode::Desktop,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct OpSettings {
+    /// Modalità attiva. Si possono configurare sia Service Account sia Connect, ma si usa solo
+    /// questa.
     pub mode: OpMode,
-    /// Vault da indicizzare (vuoto = nessuno, salvo `all_vaults`).
-    pub vaults: Vec<Vault>,
-    /// Si indicizzano tutti i vault accessibili (letti a ogni aggiornamento dell'indice).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub all_vaults: bool,
-    /// Connessioni senza collegamento: usa l'elemento se la corrispondenza è esatta e unica.
-    pub auto_match: bool,
     /// 1Password Connect: indirizzo del server (es. https://op-connect.example.com:8080).
     pub connect_url: String,
     /// 1Password Connect: accetta certificati non validi (server interni self-signed).
     pub connect_insecure: bool,
-}
-
-impl OpSettings {
-    pub fn is_configured(&self) -> bool {
-        self.all_vaults || !self.vaults.is_empty()
-    }
-
-    /// Vault da indicizzare: quelli scelti, oppure tutti quelli accessibili adesso.
-    pub fn vaults_to_index(&self) -> Result<Vec<Vault>, String> {
-        if self.all_vaults {
-            list_vaults(None)
-        } else {
-            Ok(self.vaults.clone())
-        }
-    }
 }
 
 /// Collegamento di una connessione a un elemento 1Password.
@@ -113,65 +124,276 @@ impl IndexItem {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct OpIndex {
-    /// Secondi Unix dell'ultimo aggiornamento.
-    pub updated: u64,
-    pub items: Vec<IndexItem>,
+/// Le versioni precedenti tenevano un indice degli elementi accanto ai dati: non serve più.
+pub fn remove_old_index() {
+    let _ = std::fs::remove_file(crate::store::Store::local_dir().join("op-index.json"));
 }
 
-impl OpIndex {
-    fn path() -> std::path::PathBuf {
-        crate::store::Store::local_dir().join("op-index.json")
-    }
-    pub fn load() -> OpIndex {
-        std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-    }
-    pub fn save(&self) {
-        if let Ok(b) = serde_json::to_vec(self) {
-            let _ = std::fs::write(Self::path(), b);
+// ------------------------------------------------------------------ cache dei metadati
+
+/// Vault ed elementi visti con una modalità d'accesso (mai segreti).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct OpCache {
+    /// Secondi Unix dell'ultimo aggiornamento completo.
+    pub updated: u64,
+    pub vaults: Vec<Vault>,
+    /// id vault -> elementi.
+    pub items: std::collections::HashMap<String, Vec<IndexItem>>,
+}
+
+impl OpCache {
+    /// Elementi di un vault (None = tutti), se sono in cache.
+    pub fn items_of(&self, vault: Option<&str>) -> Option<Vec<IndexItem>> {
+        match vault {
+            Some(v) => self.items.get(v).cloned(),
+            None => {
+                if self.vaults.is_empty() || self.vaults.iter().any(|v| !self.items.contains_key(&v.id)) {
+                    return None;
+                }
+                let mut all: Vec<IndexItem> = self.vaults.iter().flat_map(|v| self.items[&v.id].iter().cloned()).collect();
+                all.sort_by_key(|i| i.title.to_lowercase());
+                Some(all)
+            }
         }
     }
-    pub fn find(&self, link: &OpLink) -> Option<&IndexItem> {
-        self.items.iter().find(|i| i.id == link.item && i.vault == link.vault)
+}
+
+static CACHE: std::sync::Mutex<Option<std::collections::HashMap<u8, OpCache>>> = std::sync::Mutex::new(None);
+/// Aggiornamenti in background in corso (uno per modalità).
+static REFRESHING: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+/// Finestre da avvisare (WM_COMMAND con `CACHE_NOTIFY`) quando un aggiornamento finisce.
+static LISTENERS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+/// Id del WM_COMMAND inviato alle finestre in ascolto.
+pub const CACHE_NOTIFY: u16 = 0x7E01;
+
+fn cache_path(mode: OpMode) -> std::path::PathBuf {
+    let tag = match mode {
+        OpMode::Desktop => "app",
+        OpMode::ServiceAccount => "sa",
+        OpMode::Connect => "connect",
+    };
+    crate::store::Store::local_dir().join(format!("op-cache-{tag}.json"))
+}
+
+fn with_cache<T>(mode: OpMode, f: impl FnOnce(&mut OpCache) -> T) -> T {
+    let mut g = CACHE.lock().unwrap();
+    let map = g.get_or_insert_with(Default::default);
+    let c = map.entry(mode.code()).or_insert_with(|| std::fs::read(cache_path(mode)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    f(c)
+}
+
+fn save_cache(mode: OpMode) {
+    let bytes = with_cache(mode, |c| serde_json::to_vec(c).ok());
+    if let Some(b) = bytes {
+        let _ = std::fs::create_dir_all(crate::store::Store::local_dir());
+        let _ = std::fs::write(cache_path(mode), b);
     }
+}
+
+/// Copia della cache di una modalità (letta dal disco la prima volta).
+pub fn cache(mode: OpMode) -> OpCache {
+    with_cache(mode, |c| c.clone())
+}
+
+/// Nome utente di un elemento dalla cache dei metadati (nessuna chiamata a 1Password).
+pub fn cached_username(mode: OpMode, vault: &str, item: &str) -> Option<String> {
+    with_cache(mode, |c| {
+        c.items.get(vault).and_then(|v| v.iter().find(|i| i.id == item)).map(|i| i.username.trim().to_string()).filter(|u| !u.is_empty())
+    })
+}
+
+/// Svuota la cache (cambiati token o server).
+pub fn clear_cache(mode: OpMode) {
+    with_cache(mode, |c| *c = OpCache::default());
+    let _ = std::fs::remove_file(cache_path(mode));
+}
+
+/// Rilegge l'elenco dei vault (bloccante).
+pub fn refresh_vaults(mode: OpMode) -> Result<Vec<Vault>, String> {
+    let vaults = with_access(mode, || list_vaults(None))?;
+    with_cache(mode, |c| {
+        c.items.retain(|id, _| vaults.iter().any(|v| &v.id == id));
+        c.vaults = vaults.clone();
+    });
+    save_cache(mode);
+    Ok(vaults)
+}
+
+/// Rilegge gli elementi di un vault, o di tutti con `None` (bloccante).
+pub fn refresh_items(mode: OpMode, vault: Option<&Vault>) -> Result<Vec<IndexItem>, String> {
+    if vault.is_none() && cache(mode).vaults.is_empty() {
+        refresh_vaults(mode)?;
+    }
+    let items = with_access(mode, || list_items(vault))?;
+    with_cache(mode, |c| match vault {
+        Some(v) => {
+            c.items.insert(v.id.clone(), items.clone());
+        }
+        None => {
+            let mut by: std::collections::HashMap<String, Vec<IndexItem>> = c.vaults.iter().map(|v| (v.id.clone(), Vec::new())).collect();
+            for it in &items {
+                by.entry(it.vault.clone()).or_default().push(it.clone());
+            }
+            c.items = by;
+            c.updated = now();
+        }
+    });
+    save_cache(mode);
+    Ok(items)
+}
+
+/// Rilegge vault ed elementi (bloccante).
+pub fn refresh_all(mode: OpMode) -> Result<(), String> {
+    refresh_vaults(mode)?;
+    refresh_items(mode, None).map(|_| ())
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Aggiorna la cache in un thread separato, se non è già in corso e se è più vecchia di
+/// `min_age` secondi. Alla fine avvisa le finestre in ascolto.
+pub fn refresh_in_background(mode: OpMode, min_age: u64) {
+    if now().saturating_sub(cache(mode).updated) < min_age {
+        return;
+    }
+    {
+        let mut r = REFRESHING.lock().unwrap();
+        if r.contains(&mode.code()) {
+            return;
+        }
+        r.push(mode.code());
+    }
+    std::thread::spawn(move || {
+        let _ = refresh_all(mode);
+        REFRESHING.lock().unwrap().retain(|m| *m != mode.code());
+        let hwnds = LISTENERS.lock().unwrap().clone();
+        for h in hwnds {
+            unsafe {
+                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(HWND(h as *mut std::ffi::c_void)),
+                    windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+                    WPARAM(CACHE_NOTIFY as usize),
+                    LPARAM(0),
+                );
+            }
+        }
+    });
+}
+
+/// La finestra `hwnd` riceve `CACHE_NOTIFY` a ogni aggiornamento finito (fino a `unlisten`).
+pub fn listen(hwnd: isize) {
+    LISTENERS.lock().unwrap().push(hwnd);
+}
+
+pub fn unlisten(hwnd: isize) {
+    LISTENERS.lock().unwrap().retain(|h| *h != hwnd);
 }
 
 // ------------------------------------------------------------------ token e CLI
 
-pub fn token() -> Option<String> {
-    cred_read(TOKEN_TARGET).filter(|t| !t.trim().is_empty())
+fn token_target(mode: OpMode) -> &'static str {
+    if mode == OpMode::Connect {
+        CONNECT_TOKEN_TARGET
+    } else {
+        TOKEN_TARGET
+    }
 }
 
-pub fn set_token(token: Option<&str>) {
+/// Token salvato per il Service Account o per Connect.
+pub fn token(mode: OpMode) -> Option<String> {
+    cred_read(token_target(mode)).filter(|t| !t.trim().is_empty())
+}
+
+pub fn set_token(mode: OpMode, token: Option<&str>) {
+    let label = if mode == OpMode::Connect { "1Password Connect" } else { "1Password Service Account" };
     match token {
-        Some(t) if !t.trim().is_empty() => cred_write(TOKEN_TARGET, "1Password Service Account", t.trim()),
-        _ => cred_delete(TOKEN_TARGET),
+        Some(t) if !t.trim().is_empty() => cred_write(token_target(mode), label, t.trim()),
+        _ => cred_delete(token_target(mode)),
+    }
+}
+
+/// Le versioni precedenti usavano lo stesso token per Service Account e Connect: con Connect
+/// lo si copia nella sua voce.
+pub fn migrate_token(old_mode: OpMode) {
+    if old_mode == OpMode::Connect && token(OpMode::Connect).is_none() {
+        if let Some(t) = cred_read(TOKEN_TARGET).filter(|t| !t.trim().is_empty()) {
+            set_token(OpMode::Connect, Some(&t));
+        }
     }
 }
 
 static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 static CONNECT: std::sync::Mutex<(String, bool)> = std::sync::Mutex::new((String::new(), false));
 
-/// Modalità d'accesso in uso (impostata all'avvio e quando cambiano le impostazioni).
+/// Modalità attiva e server Connect (impostati all'avvio e quando cambiano le impostazioni).
 pub fn configure(s: &OpSettings) {
-    let m = match s.mode {
-        OpMode::Desktop => 0,
-        OpMode::ServiceAccount => 1,
-        OpMode::Connect => 2,
-    };
-    MODE.store(m, std::sync::atomic::Ordering::Relaxed);
+    MODE.store(s.mode.code(), std::sync::atomic::Ordering::Relaxed);
     *CONNECT.lock().unwrap() = (s.connect_url.trim().trim_end_matches('/').to_string(), s.connect_insecure);
 }
 
+/// Modalità attiva in Impostazioni › 1Password.
+pub fn active_mode() -> OpMode {
+    OpMode::from_code(MODE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+const NO_OVERRIDE: u8 = u8::MAX;
+
+thread_local! {
+    static ACCESS: std::cell::Cell<u8> = const { std::cell::Cell::new(NO_OVERRIDE) };
+}
+
+/// Esegue `f` con l'accesso indicato invece della modalità attiva (es. l'app per un profilo
+/// personale o per gli elementi collegati alle connessioni).
+pub fn with_access<T>(mode: OpMode, f: impl FnOnce() -> T) -> T {
+    let prev = ACCESS.with(|c| c.replace(mode.code()));
+    let r = f();
+    ACCESS.with(|c| c.set(prev));
+    r
+}
+
+fn access() -> OpMode {
+    match ACCESS.with(|c| c.get()) {
+        NO_OVERRIDE => active_mode(),
+        c => OpMode::from_code(c),
+    }
+}
+
+/// Accesso in uso adesso (dentro `with_access` quello indicato, altrimenti la modalità attiva).
+pub fn current_access() -> OpMode {
+    access()
+}
+
 fn service_account() -> bool {
-    MODE.load(std::sync::atomic::Ordering::Relaxed) == 1
+    access() == OpMode::ServiceAccount
 }
 
 /// true se si usa un server 1Password Connect.
 pub fn connect_mode() -> bool {
-    MODE.load(std::sync::atomic::Ordering::Relaxed) == 2
+    access() == OpMode::Connect
+}
+
+/// Riferimento passato ad askpass (SSH, altro processo): porta con sé l'accesso da usare.
+pub fn tag_ref(mode: OpMode, reference: &str) -> String {
+    let tag = match mode {
+        OpMode::Desktop => "app",
+        OpMode::ServiceAccount => "sa",
+        OpMode::Connect => "connect",
+    };
+    format!("{tag}|{reference}")
+}
+
+/// Inverso di `tag_ref`; senza prefisso si usa la modalità attiva.
+pub fn untag_ref(s: &str) -> (OpMode, &str) {
+    for m in OpMode::ALL {
+        if let Some(r) = tag_ref(m, "").strip_suffix('|').and_then(|t| s.strip_prefix(t)).and_then(|r| r.strip_prefix('|')) {
+            return (m, r);
+        }
+    }
+    (active_mode(), s)
 }
 
 // ------------------------------------------------------------------ 1Password Connect (REST)
@@ -190,7 +412,7 @@ impl ConnectServer {
         if url.is_empty() {
             return Err(t!("Manca l'indirizzo del server 1Password Connect (Impostazioni › 1Password).", "The 1Password Connect server address is missing (Settings › 1Password).").into());
         }
-        let token = token().ok_or_else(|| t!("Manca il token di 1Password Connect (Impostazioni › 1Password).", "The 1Password Connect token is missing (Settings › 1Password).").to_string())?;
+        let token = token(OpMode::Connect).ok_or_else(|| t!("Manca il token di 1Password Connect (Impostazioni › 1Password).", "The 1Password Connect token is missing (Settings › 1Password).").to_string())?;
         Ok(ConnectServer { url, token, insecure })
     }
 
@@ -260,7 +482,7 @@ pub fn op_command() -> Command {
     let mut c = Command::new("op");
     c.creation_flags(CREATE_NO_WINDOW);
     if service_account() {
-        if let Some(t) = token() {
+        if let Some(t) = token(OpMode::ServiceAccount) {
             c.env("OP_SERVICE_ACCOUNT_TOKEN", t);
         }
     }
@@ -350,32 +572,33 @@ fn parse_items(v: &serde_json::Value) -> Vec<IndexItem> {
         .unwrap_or_default()
 }
 
-/// Indice degli elementi dei vault scelti (solo metadati).
-pub fn build_index(vaults: &[Vault]) -> Result<OpIndex, String> {
+/// Elementi (solo metadati) di un vault, o di tutti con `None`, con l'accesso in uso.
+pub fn list_items(vault: Option<&Vault>) -> Result<Vec<IndexItem>, String> {
     let mut items = Vec::new();
     if connect_mode() {
         let srv = ConnectServer::configured()?;
-        for v in vaults {
+        let vaults = match vault {
+            Some(v) => vec![v.clone()],
+            None => srv.vaults()?,
+        };
+        for v in &vaults {
             items.extend(srv.items(v)?);
         }
-        items.sort_by_key(|i| i.title.to_lowercase());
-        return Ok(OpIndex { updated: now(), items });
-    }
-    for v in vaults {
+    } else {
         let mut cmd = op_command();
-        cmd.args(["item", "list", "--vault", &v.id, "--format", "json"]);
-        let mut got = parse_items(&run(cmd)?);
-        for it in got.iter_mut().filter(|i| i.vault_name.is_empty()) {
-            it.vault_name = v.name.clone();
+        cmd.args(["item", "list", "--format", "json"]);
+        if let Some(v) = vault {
+            cmd.args(["--vault", &v.id]);
         }
-        items.extend(got);
+        items = parse_items(&run(cmd)?);
+        if let Some(v) = vault {
+            for it in items.iter_mut().filter(|i| i.vault_name.is_empty()) {
+                it.vault_name = v.name.clone();
+            }
+        }
     }
     items.sort_by_key(|i| i.title.to_lowercase());
-    Ok(OpIndex { updated: now(), items })
-}
-
-fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    Ok(items)
 }
 
 /// Utente e password dai campi dell'elemento (JSON di `op item get`): prima per scopo
@@ -489,13 +712,13 @@ fn specific(key: &str) -> bool {
 }
 
 /// Elementi candidati per la connessione, dal più probabile.
-pub fn candidates<'a>(c: &Connection, index: &'a OpIndex) -> Vec<(Score, &'a IndexItem)> {
+pub fn candidates<'a>(c: &Connection, items: &'a [IndexItem]) -> Vec<(Score, &'a IndexItem)> {
     let keys = keys(c);
     if keys.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<(Score, &IndexItem)> = Vec::new();
-    for it in &index.items {
+    for it in items {
         let title = it.title.trim().to_lowercase();
         let mut best: Option<Score> = None;
         let mut bump = |s: Score| {
@@ -522,8 +745,9 @@ pub fn candidates<'a>(c: &Connection, index: &'a OpIndex) -> Vec<(Score, &'a Ind
     out
 }
 
-/// L'unico elemento con corrispondenza esatta (per l'abbinamento automatico).
-pub fn unique_exact<'a>(c: &Connection, index: &'a OpIndex) -> Option<&'a IndexItem> {
+/// L'unico elemento con corrispondenza esatta.
+#[cfg(test)]
+fn unique_exact<'a>(c: &Connection, index: &'a [IndexItem]) -> Option<&'a IndexItem> {
     let cands = candidates(c, index);
     let exact: Vec<&IndexItem> = cands.iter().filter(|(s, _)| *s == Score::Exact).map(|(_, i)| *i).collect();
     (exact.len() == 1).then(|| exact[0])
@@ -547,17 +771,14 @@ mod tests {
 
     #[test]
     fn matching() {
-        let index = OpIndex {
-            updated: 0,
-            items: vec![
-                item("1", "APP-SRV01", &[]),
-                item("2", "APP-SRV01 administrator", &[]),
-                item("3", "APP-SRV01 - sqlsvc", &[]),
-                item("4", "APP-SRV01-NEW", &[]),
-                item("5", "Database cluster", &["rdp://sql-cluster.contoso.local"]),
-                item("6", "admin@k8s-node1", &[]),
-            ],
-        };
+        let index = vec![
+            item("1", "APP-SRV01", &[]),
+            item("2", "APP-SRV01 administrator", &[]),
+            item("3", "APP-SRV01 - sqlsvc", &[]),
+            item("4", "APP-SRV01-NEW", &[]),
+            item("5", "Database cluster", &["rdp://sql-cluster.contoso.local"]),
+            item("6", "admin@k8s-node1", &[]),
+        ];
         let c = vm("APP-SRV01", "app-srv01.contoso.local");
         let cands = candidates(&c, &index);
         let mut ids: Vec<&str> = cands.iter().map(|(_, i)| i.id.as_str()).collect();
@@ -577,16 +798,35 @@ mod tests {
         assert_eq!(url_host("https://user@Host.Example.com:8443/path"), "host.example.com");
         // Schema "ITC VM | NOME - IP": l'IP nel titolo rende l'abbinamento esatto; un IP che ne
         // contiene un altro (10.0.99.20 / 10.0.99.200) non conta.
-        let itc = OpIndex {
-            updated: 0,
-            items: vec![item("p", "ITC VM | HO-PAMSRV-PRD - 10.0.99.20", &[]), item("q", "ITC VM | HO-OTHER - 10.0.99.200", &[])],
-        };
+        let itc = vec![item("p", "ITC VM | HO-PAMSRV-PRD - 10.0.99.20", &[]), item("q", "ITC VM | HO-OTHER - 10.0.99.200", &[])];
         let pam = vm("HO-PAMSRV-PRD", "10.0.99.20");
         assert_eq!(unique_exact(&pam, &itc).map(|i| i.id.as_str()), Some("p"));
         assert_eq!(candidates(&pam, &itc).len(), 1);
         // Nomi brevi e generici ("sql") non vanno cercati dentro i titoli.
-        let generic = OpIndex { updated: 0, items: vec![item("9", "Cluster SQL produzione", &[])] };
+        let generic = vec![item("9", "Cluster SQL produzione", &[])];
         assert!(candidates(&vm("Northwind SQL", "sql.northwind.local"), &generic).is_empty());
+    }
+
+    #[test]
+    fn cache_items() {
+        let mut c = OpCache { vaults: vec![Vault { id: "a".into(), name: "A".into() }, Vault { id: "b".into(), name: "B".into() }], ..Default::default() };
+        c.items.insert("a".into(), vec![item("2", "Zeta", &[])]);
+        assert_eq!(c.items_of(Some("a")).map(|v| v.len()), Some(1));
+        assert!(c.items_of(Some("b")).is_none(), "vault non ancora letto");
+        assert!(c.items_of(None).is_none(), "tutti: manca un vault");
+        c.items.insert("b".into(), vec![item("1", "Alfa", &[])]);
+        let all: Vec<String> = c.items_of(None).unwrap().into_iter().map(|i| i.title).collect();
+        assert_eq!(all, ["Alfa", "Zeta"]);
+    }
+
+    #[test]
+    fn tagged_refs() {
+        for m in OpMode::ALL {
+            let t = tag_ref(m, "op://v/i/password");
+            assert_eq!(untag_ref(&t), (m, "op://v/i/password"));
+        }
+        assert!(with_access(OpMode::Connect, connect_mode));
+        assert_eq!(current_access(), active_mode(), "fuori da with_access: la modalità attiva");
     }
 
     #[test]

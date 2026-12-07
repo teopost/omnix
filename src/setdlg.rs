@@ -7,7 +7,8 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::creds::{op_list_items, CredSource, Credential};
+use crate::creds::{CredSource, Credential};
+use crate::onepass::OpMode;
 use crate::dialogs::PasswordChange;
 use crate::form::*;
 use crate::store::Store;
@@ -29,7 +30,6 @@ const ID_PASS: i32 = 214;
 const ID_OPITEM: i32 = 215;
 const ID_OPBROWSE: i32 = 216;
 const ID_TEST: i32 = 217;
-const ID_SEARCH: i32 = 218;
 
 const ID_URL: i32 = 230;
 const ID_VCCRED: i32 = 231;
@@ -37,6 +37,8 @@ const ID_IGNCERT: i32 = 232;
 const ID_GROUPBY: i32 = 233;
 const ID_ROOT: i32 = 234;
 const ID_INCLOFF: i32 = 235;
+const ID_HIDEOFF: i32 = 256;
+const ID_HIDEOFFS: i32 = 257;
 const ID_USEIP: i32 = 236;
 const ID_NOTES: i32 = 237;
 const ID_ONSTART: i32 = 238;
@@ -55,7 +57,8 @@ fn set_cue(h: HWND, text: &str) {
     send(h, EM_SETCUEBANNER, 1, t.0.as_ptr() as isize);
 }
 
-/// Voci combo "credenziale" e ids corrispondenti (indice 0 = nessuna).
+/// Voci combo "credenziale" e ids corrispondenti (indice 0 = nessuna). Il tipo di profilo si
+/// vede dall'icona (`cred_icons`).
 pub fn cred_choices(store: &Store, none_label: &str) -> (Vec<String>, Vec<u64>) {
     let mut list: Vec<&Credential> = store.credentials.iter().collect();
     list.sort_by_key(|c| c.name.to_lowercase());
@@ -66,6 +69,26 @@ pub fn cred_choices(store: &Store, none_label: &str) -> (Vec<String>, Vec<u64>) 
         ids.push(c.id);
     }
     (names, ids)
+}
+
+/// Icona di ogni voce di `cred_choices`: 1Password o chiave (profilo locale); nessuna per la
+/// voce 0.
+pub fn cred_icons(store: &Store, ids: &[u64]) -> Vec<Option<char>> {
+    ids.iter()
+        .map(|&id| {
+            store.credential(id).map(|c| if c.source == CredSource::OnePassword { crate::gfx::glyph::ONEPASSWORD } else { crate::gfx::glyph::KEY })
+        })
+        .collect()
+}
+
+/// Elemento dei profili 1Password (id profilo -> "Vault › Titolo"), mostrato nella connessione.
+pub fn op_profile_items(store: &Store) -> std::collections::HashMap<u64, String> {
+    store
+        .credentials
+        .iter()
+        .filter(|c| c.source == CredSource::OnePassword)
+        .map(|c| (c.id, if c.op_label.is_empty() { t!("(nessun elemento)", "(no item)").to_string() } else { c.op_label.clone() }))
+        .collect()
 }
 
 fn index_of(ids: &[u64], id: u64) -> usize {
@@ -174,6 +197,7 @@ pub fn edit_gateway(owner: HWND, store: &Store, g: &crate::store::Gateway, is_ne
     f.section(t!("Accesso", "Sign-in"));
     let creds = cred_choices(store, t!("Utente e password qui sotto", "Username and password below"));
     f.row_combo_s(t!("Credenziale", "Credential"), ID_GCRED, &creds.0, index_of(&creds.1, g.credential));
+    f.set_combo_icons(ID_GCRED, cred_icons(store, &creds.1));
     let u = f.row_edit(t!("Utente", "Username"), ID_USER, &g.username, 0);
     set_cue(u, t!("vuoto = quello della credenziale", "empty = the credential's"));
     let pw = f.row_edit("Password", ID_PASS, "", ES_PASSWORD as u32);
@@ -190,6 +214,7 @@ pub fn edit_gateway(owner: HWND, store: &Store, g: &crate::store::Gateway, is_ne
         via_ids.push(o.id);
     }
     f.row_combo_s(t!("Passa da", "Go through"), ID_GVIA, &via_names, index_of(&via_ids, g.via));
+    f.set_combo_icons(ID_GVIA, via_ids.iter().map(|&i| (i != 0).then_some(crate::gfx::glyph::NETWORK)).collect());
     f.note_line(t!(
         "Le connessioni che usano questo gateway passano da qui: SSH con ProxyJump, RDP e VNC con un tunnel locale aperto in automatico. «Passa da» serve se anche il gateway si raggiunge solo da un altro gateway.",
         "Connections that use this gateway go through it: SSH with ProxyJump, RDP and VNC with a local tunnel opened automatically. \"Go through\" is for when the gateway itself is only reachable from another gateway."
@@ -304,14 +329,40 @@ pub fn edit_credential_id(owner: HWND, store: &mut Store, id: u64) -> bool {
 
 /// Elimina il profilo `id` dopo la conferma: true se eliminato.
 pub fn delete_credential(owner: HWND, store: &mut Store, id: u64) -> bool {
-    let Some(c) = store.credential(id).cloned() else { return false };
-    let used = store.connections.iter().filter(|x| store.effective_credential(x).0 == c.id).count();
-    let rules = store.rules.iter().filter(|r| r.credential == c.id).count();
-    let mut msg = tf!("Eliminare il profilo \"{}\"?", "Delete the profile \"{}\"?", c.name);
+    delete_credentials(owner, store, &[id])
+}
+
+/// Elimina uno o più profili credenziali (una sola conferma con gli effetti di tutti).
+pub fn delete_credentials(owner: HWND, store: &mut Store, ids: &[u64]) -> bool {
+    let list: Vec<Credential> = ids.iter().filter_map(|id| store.credential(*id).cloned()).collect();
+    if list.is_empty() {
+        return false;
+    }
+    let has = |id: u64| list.iter().any(|c| c.id == id);
+    let used = store.connections.iter().filter(|x| has(store.effective_credential(x).0)).count();
+    let rules = store.rules.iter().filter(|r| has(r.credential)).count();
+    let mut msg = if list.len() == 1 {
+        tf!("Eliminare il profilo \"{}\"?", "Delete the profile \"{}\"?", list[0].name)
+    } else {
+        let mut names: Vec<String> = list.iter().take(12).map(|c| format!("- {}", c.name)).collect();
+        if list.len() > 12 {
+            names.push(tf!("- e altri {}", "- and {} more", list.len() - 12));
+        }
+        tf!("Eliminare {} profili credenziali?\n\n{}", "Delete {} credential profiles?\n\n{}", list.len(), names.join("\n"))
+    };
+    let one = list.len() == 1;
     if used == 1 {
-        msg.push_str(t!("\n\nÈ usato da 1 connessione, che tornerà a credenziali proprie.", "\n\nIt is used by 1 connection, which will go back to its own credentials."));
+        msg.push_str(if one {
+            t!("\n\nÈ usato da 1 connessione, che tornerà a credenziali proprie.", "\n\nIt is used by 1 connection, which will go back to its own credentials.")
+        } else {
+            t!("\n\nSono usati da 1 connessione, che tornerà a credenziali proprie.", "\n\nThey are used by 1 connection, which will go back to its own credentials.")
+        });
     } else if used > 1 {
-        msg.push_str(&tf!("\n\nÈ usato da {used} connessioni, che torneranno a credenziali proprie.", "\n\nIt is used by {used} connections, which will go back to their own credentials."));
+        msg.push_str(&if one {
+            tf!("\n\nÈ usato da {used} connessioni, che torneranno a credenziali proprie.", "\n\nIt is used by {used} connections, which will go back to their own credentials.")
+        } else {
+            tf!("\n\nSono usati da {used} connessioni, che torneranno a credenziali proprie.", "\n\nThey are used by {used} connections, which will go back to their own credentials.")
+        });
     }
     if rules == 1 {
         msg.push_str(t!("\n1 regola smetterà di assegnare una credenziale.", "\n1 rule will stop assigning a credential."));
@@ -319,7 +370,7 @@ pub fn delete_credential(owner: HWND, store: &mut Store, id: u64) -> bool {
         msg.push_str(&tf!("\n{rules} regole smetteranno di assegnare una credenziale.", "\n{rules} rules will stop assigning a credential."));
     }
     // Accesso API delle sorgenti vCenter: senza credenziale la sincronizzazione si ferma.
-    let vcs: Vec<String> = store.vcenters.iter().filter(|v| v.credential == c.id).map(|v| v.name.clone()).collect();
+    let vcs: Vec<String> = store.vcenters.iter().filter(|v| has(v.credential)).map(|v| v.name.clone()).collect();
     if !vcs.is_empty() {
         msg.push_str(&tf!(
             "\n\nATTENZIONE: è l'accesso API di vCenter «{}». Senza credenziale la sincronizzazione smetterà di funzionare finché non ne scegli un'altra (Sorgenti vCenter).",
@@ -327,7 +378,7 @@ pub fn delete_credential(owner: HWND, store: &mut Store, id: u64) -> bool {
             vcs.join("», «")
         ));
     }
-    let gws = store.gateways.iter().filter(|g| g.credential == c.id).count();
+    let gws = store.gateways.iter().filter(|g| has(g.credential)).count();
     if gws > 0 {
         msg.push_str(&tf!("\n{gws} gateway SSH passeranno a utente e password propri.", "\n{gws} SSH gateways will switch to their own username and password."));
     }
@@ -335,7 +386,9 @@ pub fn delete_credential(owner: HWND, store: &mut Store, id: u64) -> bool {
     if message_box(owner, &msg, "Omnix", flags) != IDYES {
         return false;
     }
-    store.remove_credential(c.id);
+    for c in &list {
+        store.remove_credential(c.id);
+    }
     true
 }
 
@@ -349,7 +402,23 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
     f.section(t!("Profilo", "Profile"));
     let name = f.row_edit(t!("Nome", "Name"), ID_NAME, &cred.name, 0);
     set_cue(name, t!("es. CONTOSO admin", "e.g. CONTOSO admin"));
-    f.row_combo(t!("Origine", "Source"), ID_KIND, &[t!("Locale (Windows Credential Manager)", "Local (Windows Credential Manager)"), "1Password"], if cred.source == CredSource::OnePassword { 1 } else { 0 }, false);
+    // Origine: 0 = locale, 1 = 1Password con la modalità attiva, 2 = 1Password sempre con l'app.
+    // La terza voce serve solo se la modalità attiva non è già l'app.
+    let mut kinds = vec![t!("Locale (Windows Credential Manager)", "Local (Windows Credential Manager)").to_string(), "1Password".to_string()];
+    if crate::onepass::active_mode() != OpMode::Desktop || cred.op_app() {
+        kinds[1] = tf!("1Password ({})", "1Password ({})", crate::onepass::active_mode().label());
+        kinds.push(t!("1Password, sempre con l'app (Windows Hello)", "1Password, always with the app (Windows Hello)").to_string());
+    }
+    let kind0 = match cred.source {
+        CredSource::Local => 0,
+        CredSource::OnePassword if cred.op_app() && kinds.len() > 2 => 2,
+        CredSource::OnePassword => 1,
+    };
+    f.row_combo_s(t!("Origine", "Source"), ID_KIND, &kinds, kind0);
+    {
+        use crate::gfx::glyph;
+        f.set_combo_icons(ID_KIND, vec![Some(glyph::KEY), Some(glyph::ONEPASSWORD), Some(glyph::ONEPASSWORD)]);
+    }
     f.section("Account");
     let u = f.row_edit(t!("Utente", "Username"), ID_USER, &cred.username, 0);
     set_cue(u, if cred.source == CredSource::OnePassword { t!("vuoto = dall'elemento 1Password", "empty = from the 1Password item") } else { t!("utente", "username") });
@@ -365,7 +434,7 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
     let g_op = f.begin_group();
     let op = f.row_edit_button(t!("Elemento", "Item"), ID_OPITEM, &cred.op_label, ID_OPBROWSE);
     send(op, EM_SETREADONLY, 1, 0);
-    set_cue(op, t!("scegli con … dall'elenco di 1Password", "choose with … from the 1Password list"));
+    set_cue(op, t!("scegli con … (vault ed elemento)", "choose with … (vault and item)"));
     f.end_group();
     f.set_y(y1.max(f.y()));
     f.button_bar(&[(ID_TEST, t!("Verifica", "Test"), 100)]);
@@ -383,22 +452,29 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
     let build = move |f: &Form, op: &(String, String)| -> Credential {
         let mut c = base.clone();
         c.name = f.text(ID_NAME).trim().to_string();
-        c.source = if f.combo_sel(ID_KIND) == 1 { CredSource::OnePassword } else { CredSource::Local };
+        c.source = if f.combo_sel(ID_KIND) >= 1 { CredSource::OnePassword } else { CredSource::Local };
         c.username = f.text(ID_USER).trim().to_string();
         c.domain = f.text(ID_DOMAIN).trim().to_string();
         c.op_ref = op.0.clone();
         c.op_label = op.1.clone();
+        c.op_access = (f.combo_sel(ID_KIND) == 2).then_some(OpMode::Desktop);
         c
     };
+    let access = |f: &Form| if f.combo_sel(ID_KIND) == 2 { OpMode::Desktop } else { crate::onepass::active_mode() };
     let build2 = build.clone();
     f.set_command(Box::new(move |f: &Form, id, code| match id {
         ID_KIND if code == CBN_SELCHANGE => {
-            let op = f.combo_sel(ID_KIND) == 1;
+            let op = f.combo_sel(ID_KIND) >= 1;
             show(f, op);
             set_cue(f.item(ID_USER), if op { t!("vuoto = dall'elemento 1Password", "empty = from the 1Password item") } else { t!("utente", "username") });
         }
         ID_OPBROWSE => {
-            if let Some((r, l)) = pick_op_item(f.hwnd) {
+            // Il selettore parte dal vault dell'elemento attuale (op://vault/elemento).
+            let cur = op2.borrow().0.trim().trim_start_matches("op://").split('/').next().unwrap_or("").to_string();
+            let vault = (!cur.is_empty()).then_some(cur.as_str());
+            let pick = crate::onepass::with_access(access(f), || crate::opdlg::pick_item(f.hwnd, None, None, vault, false));
+            if let Some(Some(link)) = pick {
+                let (r, l) = (link.reference(), link.label());
                 set_text(f.item(ID_OPITEM), &l);
                 *op2.borrow_mut() = (r, l);
             }
@@ -430,7 +506,7 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
                 message_box(f.hwnd, t!("Dai un nome al profilo.", "Give the profile a name."), "Omnix", MB_ICONWARNING);
                 return;
             }
-            if f.combo_sel(ID_KIND) == 1 && op2.borrow().0.is_empty() {
+            if f.combo_sel(ID_KIND) >= 1 && op2.borrow().0.is_empty() {
                 message_box(f.hwnd, t!("Scegli l'elemento di 1Password con il pulsante \"…\".", "Choose the 1Password item with the \"…\" button."), "Omnix", MB_ICONWARNING);
                 return;
             }
@@ -454,75 +530,13 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
     Some((c, change))
 }
 
-fn with_wait_cursor<T>(f: impl FnOnce() -> T) -> T {
+pub fn with_wait_cursor<T>(f: impl FnOnce() -> T) -> T {
     unsafe {
         let old = SetCursor(Some(LoadCursorW(None, IDC_WAIT).unwrap()));
         let r = f();
         SetCursor(Some(old));
         r
     }
-}
-
-/// Selettore di un elemento 1Password (elenco filtrabile).
-pub fn pick_op_item(owner: HWND) -> Option<(String, String)> {
-    let items = match with_wait_cursor(op_list_items) {
-        Ok(i) => i,
-        Err(e) => {
-            message_box(
-                owner,
-                &tf!(
-                    "{e}\n\nVerifica che l'app 1Password sia aperta e che in Impostazioni › Sviluppatore sia attiva l'integrazione con la CLI.",
-                    "{e}\n\nMake sure the 1Password app is open and that CLI integration is turned on in Settings › Developer."
-                ),
-                "1Password",
-                MB_ICONWARNING,
-            );
-            return None;
-        }
-    };
-    let items = Rc::new(items);
-    let label = |i: &crate::creds::OpItem| if i.username.is_empty() { i.label.clone() } else { format!("{}    ({})", i.label, i.username) };
-    const W: i32 = 560;
-    let mut f = Form::new(owner, t!("Scegli elemento 1Password", "Choose 1Password item"), W, 420);
-    f.section(&if items.len() == 1 { t!("1 elemento", "1 item").to_string() } else { tf!("{} elementi", "{} items", items.len()) });
-    let search = f.row_edit(t!("Cerca", "Search"), ID_SEARCH, "", 0);
-    f.row_list(ID_LIST, 300);
-    let all: Vec<String> = items.iter().map(label).collect();
-    f.list_set(ID_LIST, &all, if all.is_empty() { None } else { Some(0) });
-    f.buttons(t!("Scegli", "Choose"), W);
-    f.fit_height(W);
-    let visible = Rc::new(RefCell::new((0..items.len()).collect::<Vec<usize>>()));
-    let chosen = Rc::new(RefCell::new(None::<usize>));
-    let (v2, it2, c2) = (visible.clone(), items.clone(), chosen.clone());
-    f.set_command(Box::new(move |f: &Form, id, code| match id {
-        ID_SEARCH if code == EN_CHANGE => {
-            let q = f.text(ID_SEARCH).to_lowercase();
-            let vis: Vec<usize> = it2
-                .iter()
-                .enumerate()
-                .filter(|(_, i)| q.is_empty() || i.label.to_lowercase().contains(&q) || i.username.to_lowercase().contains(&q))
-                .map(|(n, _)| n)
-                .collect();
-            let names: Vec<String> = vis.iter().map(|&n| label(&it2[n])).collect();
-            f.list_set(ID_LIST, &names, if names.is_empty() { None } else { Some(0) });
-            *v2.borrow_mut() = vis;
-        }
-        _ if id == IDOK_ || (id == ID_LIST && code == LBN_DBLCLK) => {
-            // Il valore va letto prima che la finestra venga distrutta.
-            let pick = f.list_sel(ID_LIST).and_then(|s| v2.borrow().get(s).copied());
-            if pick.is_some() {
-                *c2.borrow_mut() = pick;
-                f.close(IDOK_);
-            }
-        }
-        IDCANCEL_ => f.close(IDCANCEL_),
-        _ => {}
-    }));
-    if f.run_modal(owner, search) != IDOK_ {
-        return None;
-    }
-    let n = (*chosen.borrow())?;
-    Some((items[n].reference.clone(), items[n].label.clone()))
 }
 
 // ------------------------------------------------------------------ vCenter
@@ -649,6 +663,7 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     let url = f.row_edit(t!("Indirizzo", "Address"), ID_URL, &src.url, 0);
     set_cue(url, t!("es. vcenter.contoso.local", "e.g. vcenter.contoso.local"));
     f.row_combo_s(t!("Credenziale", "Credential"), ID_VCCRED, &cnames, index_of(&cids, src.credential));
+    f.set_combo_icons(ID_VCCRED, cred_icons(store, &cids));
     f.row_check(t!("Ignora errori del certificato (self-signed)", "Ignore certificate errors (self-signed)"), ID_IGNCERT, src.ignore_cert);
 
     f.section(t!("Importazione", "Import"));
@@ -661,6 +676,8 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     let root = f.row_edit(t!("Cartella radice", "Root folder"), ID_ROOT, &src.root, 0);
     set_cue(root, t!("vuoto = direttamente nella radice", "empty = directly in the root"));
     f.row_check(t!("Includi le VM spente", "Include powered-off VMs"), ID_INCLOFF, src.include_powered_off);
+    f.row_check(t!("Nascondi le VM spente nel pannello", "Hide powered-off VMs in the panel"), ID_HIDEOFF, src.hide_powered_off);
+    f.row_check(t!("Nascondile anche dalla ricerca e da Ctrl+K", "Hide them from search and Ctrl+K too"), ID_HIDEOFFS, src.hide_powered_off_search);
     f.row_check(t!("Connetti per indirizzo IP invece che per nome DNS", "Connect by IP address instead of DNS name"), ID_USEIP, src.use_ip);
     f.row_check(t!("Importa le annotazioni come note (rischio password)", "Import annotations as notes (password risk)"), ID_NOTES, src.import_notes);
     f.row_check(t!("Sincronizza all'avvio di Omnix", "Sync when Omnix starts"), ID_ONSTART, src.sync_on_start);
@@ -673,12 +690,14 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     f.buttons(t!("Salva", "Save"), W);
     f.fit_height(W);
     apply_groupby(&f);
+    apply_hideoff(&f);
 
     let all_creds = store.credentials.clone();
     let cids2 = cids.clone();
     let base = src.clone();
     f.set_command(Box::new(move |f: &Form, id, code| match id {
         ID_GROUPBY if code == 1 => apply_groupby(f),
+        ID_INCLOFF | ID_HIDEOFF => apply_hideoff(f),
         ID_ATTRBTN => pick_attribute(f, &base, &all_creds, &cids2),
         IDOK_ => {
             if f.text(ID_URL).trim().is_empty() {
@@ -730,10 +749,19 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     v.missing_attr = MissingAttr::ALL[f.combo_sel(ID_MISSING).min(1)];
     v.root = f.text(ID_ROOT).trim().to_string();
     v.include_powered_off = f.checked(ID_INCLOFF);
+    v.hide_powered_off = f.checked(ID_HIDEOFF);
+    v.hide_powered_off_search = f.checked(ID_HIDEOFFS);
     v.use_ip = f.checked(ID_USEIP);
     v.import_notes = f.checked(ID_NOTES);
     v.sync_on_start = f.checked(ID_ONSTART);
     Some(v)
+}
+
+/// "Nascondi" ha senso solo se le VM spente si importano; "anche dalla ricerca" solo se si nascondono.
+fn apply_hideoff(f: &Form) {
+    let incl = f.checked(ID_INCLOFF);
+    f.enable(ID_HIDEOFF, incl);
+    f.enable(ID_HIDEOFFS, incl && f.checked(ID_HIDEOFF));
 }
 
 /// Attributi e "se manca" hanno senso solo con il raggruppamento per custom attribute.

@@ -102,6 +102,13 @@ const RETRY_FOR_SECS: u64 = 15 * 60;
 static AUTO_RECONNECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 static DROP_PASTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static SERVER_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Verifica dell'identità del server: se disattivata ci si collega senza l'avviso sul
+/// certificato (AuthenticationLevel 0 invece di 2).
+pub fn set_server_check(on: bool) {
+    SERVER_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// File trascinati sulla sessione: incollati subito nel punto di rilascio (clic + Ctrl+V),
 /// altrimenti restano negli appunti e l'utente preme Ctrl+V.
@@ -840,7 +847,8 @@ impl RdpSession {
         if let Some(adv) = advanced(&d, "AdvancedSettings", 9) {
             put(&adv, "RDPPort", Arg::I32(port as i32));
             put(&adv, "EnableCredSspSupport", Arg::Bool(true));
-            put(&adv, "AuthenticationLevel", Arg::I32(2));
+            let check = SERVER_CHECK.load(std::sync::atomic::Ordering::Relaxed);
+            put(&adv, "AuthenticationLevel", Arg::I32(if check { 2 } else { 0 }));
             put(&adv, "EnableAutoReconnect", Arg::Bool(true));
             put(&adv, "MaxReconnectAttempts", Arg::I32(20));
             put(&adv, "SmartSizing", Arg::Bool(false));
@@ -859,6 +867,19 @@ impl RdpSession {
                 if !put(&adv, "ConnectToAdministerServer", Arg::Bool(true)) {
                     put(&adv, "ConnectToServerConsole", Arg::Bool(true));
                 }
+            }
+        }
+
+        // Programma all'avvio (alternate shell): al posto del desktop si apre solo quello.
+        if !c.start_program.trim().is_empty() {
+            match advanced(&d, "SecuredSettings", 3) {
+                Some(sec) => {
+                    put(&sec, "StartProgram", Arg::Str(c.start_program.trim()));
+                    if !c.start_dir.trim().is_empty() {
+                        put(&sec, "WorkDir", Arg::Str(c.start_dir.trim()));
+                    }
+                }
+                None => log("SecuredSettings non disponibile: programma all'avvio ignorato"),
             }
         }
 

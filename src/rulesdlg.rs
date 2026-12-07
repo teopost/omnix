@@ -48,11 +48,14 @@ struct Ctx {
     /// Chiavi dei campi nelle tendine ("" = nessuno) ed etichette corrispondenti.
     field_keys: Vec<String>,
     field_labels: Vec<String>,
+    /// Icona dei profili (1Password o chiave), per id.
+    cred_icons: std::collections::HashMap<u64, char>,
 }
 
 impl Ctx {
     fn new(store: &Store) -> Ctx {
         let mut creds: Vec<(u64, String)> = store.credentials.iter().map(|c| (c.id, c.name.clone())).collect();
+        let cred_icons = store.credentials.iter().map(|c| (c.id, if c.source == crate::creds::CredSource::OnePassword { crate::gfx::glyph::ONEPASSWORD } else { crate::gfx::glyph::KEY })).collect();
         creds.sort_by_key(|c| c.1.to_lowercase());
         let mut field_keys = vec![String::new()];
         field_keys.extend(FIELDS.iter().map(|f| f.0.to_string()));
@@ -64,7 +67,7 @@ impl Ctx {
             }
         }
         let field_labels = field_keys.iter().map(|k| if k.is_empty() { t!("(nessuna condizione)", "(no condition)").to_string() } else { rules::field_label(k) }).collect();
-        Ctx { conns: store.connections.clone(), creds, field_keys, field_labels }
+        Ctx { conns: store.connections.clone(), creds, cred_icons, field_keys, field_labels }
     }
 
     fn cred_name(&self, id: u64) -> String {
@@ -238,12 +241,21 @@ fn edit_rule(owner: HWND, ctx: &Rc<Ctx>, all: &[Rule], idx: Option<usize>, rule:
     cred_items.extend(ctx.creds.iter().map(|c| c.1.clone()));
     let cred_sel = ctx.creds.iter().position(|c| c.0 == rule.credential).map(|p| p + 1).unwrap_or(0);
     f.row_combo_s(t!("Credenziale", "Credential"), ID_CRED, &cred_items, cred_sel);
+    let mut ci = vec![None];
+    ci.extend(ctx.creds.iter().map(|c| ctx.cred_icons.get(&c.0).copied()));
+    f.set_combo_icons(ID_CRED, ci);
     let mut color_items = vec![t!("(non cambiare)", "(don't change)").to_string()];
     color_items.extend(COLORS.iter().map(|c| c.label().to_string()));
     f.row_combo_s(t!("Colore", "Color"), ID_COLOR, &color_items, COLORS.iter().position(|c| c.key == rule.color).map(|p| p + 1).unwrap_or(0));
+    let mut sw = vec![None];
+    sw.extend(COLORS.iter().map(|c| Some(c.rgb)));
+    f.set_combo_swatches(ID_COLOR, sw);
     let mut icon_items = vec![t!("(non cambiare)", "(don't change)").to_string()];
     icon_items.extend(ICONS.iter().map(|i| i.label().to_string()));
     f.row_combo_s(t!("Icona", "Icon"), ID_ICON, &icon_items, ICONS.iter().position(|i| i.key == rule.icon).map(|p| p + 1).unwrap_or(0));
+    let mut gi = vec![None];
+    gi.extend(ICONS.iter().map(|i| Some(i.glyph)));
+    f.set_combo_icons(ID_ICON, gi);
 
     f.section(t!("Anteprima", "Preview"));
     f.custom(ID_SUMMARY, 20.0, Box::new(|_, _| {}));

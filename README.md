@@ -24,6 +24,9 @@ icona sul desktop e avvio con Windows. La disinstallazione lascia i dati in `%AP
 - **RDP integrato** nelle schede tramite il controllo ActiveX di Microsoft (`mstscax.dll`, lo
   stesso motore di `mstsc.exe`): NLA/CredSSP, RD Gateway, sessione admin, redirezione appunti e
   dischi, adattamento automatico della risoluzione al ridimensionamento, schermo intero.
+  **Programma all'avvio** (Opzioni): al posto del desktop si apre solo quel programma, es.
+  `mmc.exe dsa.msc` per Utenti e computer di Active Directory; chiudendolo la sessione termina.
+  Il server può ignorarlo se una policy lo impedisce.
 - **SSH integrato**: `ssh.exe` di Windows (OpenSSH) in una ConPTY con emulatore VT
   (`alacritty_terminal`): 256 colori/truecolor, mouse (mc, htop, vim), bracketed paste,
   scrollback da 20.000 righe. Usa `~/.ssh/config`, chiavi, `ssh-agent` e `known_hosts`.
@@ -66,10 +69,14 @@ Impostazioni (⚙) › **Credenziali…**: profili riutilizzabili (es. "CONTOSO 
 connessioni possono usare al posto di utente/password propri.
 
 - **Locale**: password nel Windows Credential Manager.
-- **1Password**: si sceglie l'elemento dall'elenco; utente e password vengono letti al momento
-  con la CLI `op`. Serve l'app 1Password con *Impostazioni › Sviluppatore › Integrazione con la
-  CLI* attiva: alla connessione l'app chiede conferma (Windows Hello). Per SSH la password non
-  passa mai da Omnix: è `ssh.exe` a chiederla, tramite askpass, direttamente a `op`.
+- **1Password**: si sceglie l'**Elemento** con «…» (nella finestra prima il vault, poi
+  l'elemento); utente e password vengono letti al momento della connessione con la modalità
+  attiva in Impostazioni › 1Password (vedi sotto).
+  - Se la modalità attiva è un token condiviso (Service Account o Connect), l'Origine propone
+    anche **1Password, sempre con l'app (Windows Hello)**: il profilo usa il tuo account, utile
+    per la tua utenza amministrativa che il token del team non vede.
+  - Per SSH la password non passa mai da Omnix: è `ssh.exe` a chiederla, tramite askpass,
+    direttamente a 1Password.
 
 I profili compaiono anche nella sezione **Credenziali** in fondo al pannello, ognuno con il
 numero di connessioni che lo usano (in arancio se non lo usa nessuno, nemmeno una sorgente
@@ -82,32 +89,51 @@ connessioni Omnix chiede conferma. La scelta a mano vale sulle regole e resta an
 sincronizzazioni vCenter. Dal tasto destro su una o più connessioni, **Credenziale** permette di
 sceglierla o di tornare ad «Automatica».
 
-## 1Password per le singole VM
+**Cartelle delle credenziali**: tasto destro sull'intestazione Credenziali (o su un profilo, o su
+una cartella) › «Nuova cartella…» per organizzare i profili come preferisci, anche con
+sottocartelle. Trascina un profilo su una cartella per spostarlo, sull'intestazione Credenziali
+per toglierlo dalle cartelle, oppure fra due profili per metterlo lì (passa nella loro cartella).
+Sulla cartella: «Rinomina cartella…» (F2), «Elimina cartella» (Canc: i profili non vengono
+eliminati, salgono di un livello) e «Nuova credenziale…», che la crea già lì dentro. Le cartelle
+servono solo a organizzare il pannello: non cambiano quali credenziali usano le connessioni.
 
-Impostazioni › **1Password…**:
+**Selezione multipla delle credenziali**: Ctrl+clic, Maiusc+clic (o Maiusc+frecce) e Ctrl+A con
+il pannello sulle credenziali. Canc o tasto destro › «Elimina N credenziali» le elimina tutte con una
+sola conferma (che riepiloga connessioni, regole, vCenter e gateway coinvolti); trascinandole su
+una cartella si spostano insieme. Esc annulla la selezione.
 
-- **Accesso**: app 1Password (Windows Hello), **Service Account** (token `ops_…` in sola lettura)
-  oppure **1Password Connect** (indirizzo del server + token JWT, tramite la sua API REST; opzione
-  per i certificati self-signed). I token restano nel Windows Credential Manager, mai nel file
-  delle connessioni.
-- **Vault** da usare (es. «CORP ITC | Virtual Machines»): Omnix ne indicizza solo titoli, URL e
-  utente - mai le password - in `op-index.json`, aggiornato all'avvio e con «Aggiorna indice».
-  Con **Tutti i vault accessibili** non serve sceglierli: a ogni aggiornamento dell'indice Omnix
-  legge l'elenco dei vault che l'account (o il token) può vedere.
-- **Abbina connessioni…**: per ogni connessione propone l'elemento il cui titolo o URL
-  corrisponde a nome VM, host, nome DNS o IP. ★ esatto (titolo o URL uguale), ☆ probabile (il
-  titolo inizia con il nome o lo contiene, es. «APP-SRV01 administrator»), ⚠ più elementi (es.
-  utenze diverse della stessa VM): scegli tu. «Collega gli esatti» li conferma in blocco.
-- Nella connessione, Modifica › **Credenziali** › Profilo «**Elemento 1Password**» e pulsante «…» per
-  sceglierlo (candidati in cima, ricerca); oppure tasto destro › **Elemento 1Password…**.
-- Opzione «Usa da solo l'elemento quando la corrispondenza è esatta e unica»: le VM nuove del
-  vCenter usano subito il loro elemento.
+## 1Password
+
+Impostazioni › **1Password…**: la **Modalità attiva** con cui si leggono le credenziali dei
+profili:
+
+- **App 1Password (Windows Hello)**: il tuo account; serve l'app con *Impostazioni ›
+  Sviluppatore › Integrazione con la CLI* attiva. Non c'è altro da configurare.
+- **Service Account**: token `ops_…` condiviso, in sola lettura sui vault del team, senza
+  conferme.
+- **Server 1Password Connect**: indirizzo e token del server (opzione per i certificati
+  self-signed).
+
+Sono modificabili solo i campi della modalità scelta; i valori dell'altra restano salvati e
+tornano utili cambiando modalità. I token restano nel Windows Credential Manager, mai nel file delle connessioni; i pulsanti «…» li
+verificano.
+
+Una connessione può anche usare direttamente un elemento 1Password, senza profilo: Modifica ›
+**Credenziali** › «**Elemento 1Password**» e «…», oppure tasto destro › **Elemento 1Password…**.
+L'elenco (vault, ricerca) mostra in cima i candidati: ★ titolo o URL uguale a nome VM, host,
+nome DNS o IP; ☆ il titolo inizia con il nome o lo contiene (es. «APP-SRV01 administrator»). Questi
+elementi si leggono sempre con l'app 1Password.
+
+Elenchi di vault ed elementi (solo titoli, utenti e URL, mai password) restano in una cache sul
+PC (`op-cache-*.json` in `%APPDATA%\Omnix`), una per modalità: la finestra di scelta si apre
+subito e intanto si aggiorna da sola in background. «Aggiorna» la rilegge subito. Con Service
+Account e Connect la cache si aggiorna anche all'avvio e ogni 45 minuti; con l'app solo quando
+apri la finestra di scelta, così Windows Hello non compare all'improvviso.
 
 Ordine con cui si sceglie la credenziale: scelta a mano sulla connessione › elemento 1Password
-collegato › elemento abbinato automaticamente › regole › utente e password della connessione.
-Utente e password si leggono al momento della connessione dai campi dell'elemento («Nome
-utente»/«username» e «password»). Nelle regole c'è la condizione «Elemento 1Password» (es. «è
-vuoto» per trovare le VM ancora senza credenziali).
+collegato › regole › utente e password della connessione. Utente e password si leggono dai campi
+dell'elemento («Nome utente»/«username» e «password»). Nelle regole c'è la condizione «Elemento
+1Password» (es. «è vuoto» per trovare le VM ancora senza credenziali).
 
 ## VNC
 
@@ -176,6 +202,12 @@ migrazione»). Compaiono nella sezione «Spazi di lavoro» in cima al pannello.
 - **Ultima sessione**: alla chiusura Omnix ricorda le sessioni aperte. Si riaprono con un clic,
   oppure da sole all'avvio con Impostazioni › «Riapri le sessioni all'avvio» (non quando Omnix
   parte nascosto nell'area di notifica con Windows).
+- **Cartelle**: tasto destro sull'intestazione «Spazi di lavoro» (o su uno spazio di lavoro, o su
+  una cartella) › «Nuova cartella…», anche con sottocartelle. Trascina uno spazio di lavoro su una
+  cartella per spostarlo, sull'intestazione per toglierlo dalle cartelle, oppure fra due spazi di
+  lavoro per metterlo lì. Sulla cartella: «Rinomina cartella…» (F2) ed «Elimina cartella» (Canc:
+  gli spazi di lavoro che contiene salgono di un livello). Uno spazio di lavoro salvato con una
+  cartella selezionata nasce dentro di essa. «Ultima sessione» resta sempre fuori dalle cartelle.
 
 Gli spazi di lavoro sono nel file dati, quindi seguono la cartella dati (es. Dropbox).
 
@@ -186,6 +218,11 @@ Trascina file o cartelle sulla sessione RDP: Omnix li passa alla sessione tramit
 clic e Ctrl+V nella sessione. Rilasciali su una cartella aperta o sul desktop remoto, non sopra un
 pulsante. Con Impostazioni › «RDP: incolla subito i file trascinati» disattivato restano solo
 negli appunti: li incolli tu con Ctrl+V nella cartella remota.
+
+Se il server usa un certificato autofirmato, o lo raggiungi per IP, Windows mostra l'avviso
+«Impossibile verificare l'identità del computer remoto». Disattivando Impostazioni › «RDP: avvisa
+se l'identità del server non è verificabile» le sessioni si collegano senza chiederlo. Fallo solo
+su reti di cui ti fidi: senza la verifica non ti accorgi di un server che si spaccia per un altro.
 
 ## Riconnessione automatica
 
@@ -206,7 +243,15 @@ Impostazioni › **Sorgenti vCenter…** (o "Aggiungi vCenter" nella Dashboard):
   (es. `Company, Business Unit`), scelti dall'elenco letto dal vCenter con il pulsante «…».
   Le VM senza il primo attributo vanno in «Senza <attributo>» o nelle cartelle vCenter;
   se manca un livello successivo ci si ferma al precedente;
-- Windows → RDP, Linux/altro → SSH; host = nome DNS del guest (o IP, a scelta).
+- Windows → RDP, Linux/altro → SSH; host = IP del guest (predefinito) o nome DNS;
+- VM con più schede di rete: nella connessione il campo **Host** propone tutti gli IP della VM
+  e il suo nome DNS, oppure si scrive a mano un altro indirizzo. L'host scelto o scritto a mano
+  resta anche dopo le sincronizzazioni; rimettendo quello deciso da vCenter torna automatico.
+- **Nascondi le VM spente nel pannello**: le VM spente (quelle in grigio) restano importate, con
+  credenziali, preferiti e cronologia, ma non compaiono nell'albero; la ricerca del pannello e
+  Ctrl+K le trovano ancora (salvo **Nascondile anche dalla ricerca e da Ctrl+K**) e ricompaiono
+  da sole quando la VM viene accesa (alla sincronizzazione).
+  Diverso da togliere «Includi le VM spente», che non le importa affatto e le rimuove.
 
 La sincronizzazione aggiunge le VM nuove, aggiorna nome/host/cartella/dati di quelle esistenti e
 rimuove quelle cancellate da vCenter. Non tocca le connessioni create a mano. Le credenziali delle
@@ -272,7 +317,9 @@ regole equivalenti al primo avvio.
   (es. due sessioni della stessa connessione), finché resta aperta.
 - **Ricerca rapida (Alt+Spazio)**: le connessioni già aperte hanno l'etichetta «aperta» (verde se
   connessa). Invio porta alla sessione già aperta (scheda o finestra separata); **Ctrl+Invio**
-  (o Ctrl+clic) ne apre comunque un'altra.
+  (o Ctrl+clic) ne apre comunque un'altra. **Maiusc+frecce** o **Maiusc+clic** selezionano più
+  risultati e Invio li apre tutti; il **tasto destro** su un risultato mostra il menu della
+  connessione (o di tutte quelle selezionate).
 - **Preferiti**: tasto destro su una connessione › Aggiungi ai preferiti. Le connessioni
   (manuali o VM del vCenter) compaiono anche nella sezione ★ Preferiti in cima al pannello,
   restando nella loro cartella; il segno sopravvive alle sincronizzazioni.
@@ -356,6 +403,15 @@ gira su questo PC.
 - Lo storico dello schermo lo tiene tmux: per scorrerlo con la rotellina attiva il mouse di tmux
   (`set -g mouse on` in `~/.tmux.conf`). Con il mouse di tmux attivo, Maiusc+trascina seleziona
   il testo come al solito.
+
+**File da e verso il server SSH**: trascina file o cartelle sul terminale per copiarli sul server
+(scp, chiede la cartella remota). Per scaricare, tieni premuto Ctrl e passa il mouse su un nome
+di file (es. nell'output di `ls`): si sottolinea; Ctrl+clic apre il menu «Scarica in Download» /
+«Scarica in…» / «Copia nome». Una cartella arriva come archivio `.tar`. Omnix trova la cartella
+remota dal percorso completo, se lo clicchi, dalla sessione tmux persistente o dal titolo del
+terminale che bash imposta su Debian, Ubuntu e RHEL («utente@host: /cartella»); altrimenti la
+chiede. Il trasferimento usa un collegamento ssh separato con le stesse credenziali e lo stesso
+gateway della sessione; avanzamento ed esito compaiono nella barra di stato.
 
 **Notifica della fine dei comandi**: se un comando SSH dura almeno 10 secondi e intanto non stai
 guardando quella sessione (finestra ridotta, altra scheda o altra applicazione), alla sua fine -
@@ -453,8 +509,8 @@ in `backup`). **Riporta i dati nella cartella predefinita** torna a `%APPDATA%\O
 - Se all'avvio la cartella non è raggiungibile (es. Drive non ancora avviato) Omnix chiede se
   riprovare, usare per quella volta i dati locali o uscire; un file illeggibile (sincronizzazione
   in corso) non viene mai sovrascritto con un elenco vuoto.
-- Restano sempre sul PC, in `%APPDATA%\Omnix`: la scelta della cartella (`location.json`),
-  l'indice 1Password e il registro VNC.
+- Restano sempre sul PC, in `%APPDATA%\Omnix`: la scelta della cartella (`location.json`)
+  e il registro VNC.
 
 ## Build
 

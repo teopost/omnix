@@ -512,6 +512,9 @@ pub struct TermSession {
     focused: bool,
     selecting: bool,
     mouse_btn: Option<u8>,
+    /// Nome di file sotto il mouse con Ctrl premuto (riga della griglia, prima e ultima
+    /// colonna, testo): sottolineato, con Ctrl+clic apre il menu di download.
+    hover: Option<(i32, usize, usize, String)>,
     backbuf: Option<(HDC, HBITMAP, HGDIOBJ, i32, i32)>,
     /// Comandi dopo la connessione ancora da inviare.
     post_queue: std::collections::VecDeque<String>,
@@ -571,6 +574,30 @@ pub fn command_of(line: &str) -> String {
         }
     }
     l.trim().to_string()
+}
+
+/// Cartella corrente dal titolo del terminale come lo imposta bash ("utente@host: /var/log",
+/// "utente@host:~/progetti"). None se il titolo non ha questa forma.
+pub fn title_dir(title: &str) -> Option<String> {
+    let at = title.find('@')?;
+    let colon = at + title[at..].find(':')?;
+    let host = &title[at + 1..colon];
+    if host.is_empty() || host.contains(char::is_whitespace) {
+        return None;
+    }
+    let d = title[colon + 1..].trim();
+    if d.starts_with('/') {
+        return Some(d.to_string());
+    }
+    // "~" è la home dell'utente del titolo, che può non essere quello della connessione
+    // (es. dopo `su - altro`): diventa "~utente/...".
+    let rest = d.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/'))?;
+    let user = title[..at].rsplit(|c: char| c.is_whitespace() || c == '[').next().unwrap_or("");
+    if !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+        Some(format!("~{user}{rest}"))
+    } else {
+        Some(d.to_string())
+    }
 }
 
 /// "3 min 12 s", "45 s", "1 h 05 min".
@@ -651,6 +678,7 @@ impl TermSession {
             focused: false,
             selecting: false,
             mouse_btn: None,
+            hover: None,
             backbuf: None,
             post_queue: std::collections::VecDeque::new(),
             last_out: None,
@@ -1689,8 +1717,156 @@ impl TermSession {
         true
     }
 
+    /// Parola sotto il punto, intesa come nome o percorso di file: (riga, prima e ultima
+    /// colonna, testo). Si ferma a spazi, apici e parentesi; toglie la punteggiatura in fondo
+    /// e i segni di `ls -F` (`*`, `/` finale resta: è una cartella).
+    fn word_at(&self, pt: Point) -> Option<(i32, usize, usize, String)> {
+        let st = self.state.as_ref()?;
+        let g = st.lock().unwrap();
+        let grid = g.term.grid();
+        let cols = {
+            use alacritty_terminal::grid::Dimensions;
+            self.cols.min(g.term.columns())
+        };
+        if pt.column.0 >= cols {
+            return None;
+        }
+        let row = &grid[pt.line];
+        let cells: Vec<(usize, char)> = (0..cols)
+            .filter(|&c| !row[Column(c)].flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER))
+            .map(|c| (c, row[Column(c)].c))
+            .collect();
+        let stop = |ch: char| ch.is_whitespace() || ch == '\0' || "\"'`()<>[]{}|;,".contains(ch);
+        let i = cells.iter().rposition(|&(c, _)| c <= pt.column.0)?;
+        if stop(cells[i].1) {
+            return None;
+        }
+        let mut a = i;
+        while a > 0 && !stop(cells[a - 1].1) {
+            a -= 1;
+        }
+        let mut b = i;
+        while b + 1 < cells.len() && !stop(cells[b + 1].1) {
+            b += 1;
+        }
+        while b > a && ":.,*=@".contains(cells[b].1) {
+            b -= 1;
+        }
+        let text: String = cells[a..=b].iter().map(|c| c.1).collect();
+        // Il prompt ("utente@host:~$") e la sola punteggiatura non sono file.
+        if text.chars().all(|c| !c.is_alphanumeric()) || text.ends_with('$') || text.ends_with('#') {
+            return None;
+        }
+        Some((pt.line.0, cells[a].0, cells[b].0, text))
+    }
+
+    /// Aggiorna il nome di file evidenziato (solo con Ctrl premuto e senza selezione in corso).
+    fn update_hover(&mut self, pt: Option<Point>) {
+        let new = match pt {
+            Some(pt) if key_down(VK_CONTROL) && !self.selecting && self.mouse_btn.is_none() && self.can_download() => self.word_at(pt),
+            _ => None,
+        };
+        if new.as_ref().map(|h| (h.0, h.1, h.2)) != self.hover.as_ref().map(|h| (h.0, h.1, h.2)) {
+            self.hover = new;
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+                // Cursore a manina (o di nuovo I-beam) senza aspettare un movimento.
+                let mut p = POINT::default();
+                let _ = GetCursorPos(&mut p);
+                let _ = SetCursorPos(p.x, p.y);
+            }
+        }
+    }
+
+    /// Ricalcola l'evidenziazione con il mouse dov'è adesso (Ctrl premuto o rilasciato).
+    fn refresh_hover(&mut self) {
+        let mut p = POINT::default();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut p);
+            let _ = ScreenToClient(self.hwnd, &mut p);
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        let inside = p.x >= 0 && p.y >= 0 && p.x < rc.right && p.y < rc.bottom;
+        let pt = inside.then(|| self.cell_at(p.x, p.y).0);
+        self.update_hover(pt);
+    }
+
+    /// Download possibile: connessione SSH con un host (serve un ssh separato).
+    fn can_download(&self) -> bool {
+        self.conn.launcher == Launcher::Ssh && !self.conn.host.trim().is_empty()
+    }
+
+    /// Ctrl+clic su un nome di file: menu con download e copia del nome.
+    fn file_menu(&mut self, name: String, x: i32, y: i32) {
+        const DL: u16 = 1;
+        const DL_TO: u16 = 2;
+        const COPY: u16 = 3;
+        use crate::gfx::glyph;
+        let items = vec![
+            crate::menu::Item::new(0, &name, false, false),
+            crate::menu::Item::separator(),
+            crate::menu::Item::new(DL, t!("Scarica in Download", "Download to Downloads"), true, false).with_glyph(glyph::DOWNLOAD),
+            crate::menu::Item::new(DL_TO, t!("Scarica in…", "Download to…"), true, false).with_glyph(glyph::FOLDER),
+            crate::menu::Item::separator(),
+            crate::menu::Item::new(COPY, t!("Copia nome", "Copy name"), true, false).with_glyph(glyph::COPY),
+        ];
+        let mut p = POINT { x, y };
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut p);
+        }
+        let owner = unsafe { GetAncestor(self.hwnd, GA_ROOT) };
+        let choice = crate::menu::popup(owner, items, p.x, p.y, 0.0);
+        self.hover = None;
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+        match choice {
+            Some(DL) => self.download(name, crate::transfer::downloads_dir()),
+            Some(DL_TO) => {
+                if let Some(dir) = crate::mainwin::pick_folder(owner, t!("Scarica in", "Download to")) {
+                    self.download(name, dir);
+                }
+            }
+            Some(COPY) => clipboard_set(self.hwnd, &name),
+            _ => {}
+        }
+        self.focus();
+    }
+
+    /// Cartella remota del file: percorso assoluto, sessione tmux (la chiede a tmux), titolo del
+    /// terminale ("utente@host: /cartella", impostato da bash su Debian, Ubuntu, RHEL...) o,
+    /// se non si sa, chiesta all'utente.
+    fn download(&mut self, name: String, dest: std::path::PathBuf) {
+        use crate::transfer::RemoteDir;
+        let dir = if name.starts_with('/') || name.starts_with("~/") {
+            RemoteDir::None
+        } else if let (Some(t), Persist::Tmux, false) = (&self.tmux, self.tool, self.tmux_phase == TmuxPhase::Missing) {
+            RemoteDir::Tmux(t.clone())
+        } else if let Some(d) = self.title.lock().unwrap().as_deref().and_then(title_dir) {
+            RemoteDir::Dir(d)
+        } else {
+            let owner = unsafe { GetAncestor(self.hwnd, GA_ROOT) };
+            match crate::transfer::ask_download_dir(owner, &self.conn, &name, None, None) {
+                Some(d) => RemoteDir::Dir(d),
+                None => return,
+            }
+        };
+        crate::transfer::ssh_download(self.hwnd, self.conn.clone(), self.askpass.clone(), self.gw.clone(), name, dir, dest);
+    }
+
     fn on_mouse(&mut self, msg: u32, x: i32, y: i32) {
         let (pt, side, col, row) = self.cell_at(x, y);
+        // Ctrl+clic su un nome di file: menu di download (anche con le app che usano il mouse).
+        if msg == WM_LBUTTONDOWN && key_down(VK_CONTROL) && !self.selecting && self.can_download() {
+            if let Some(w) = self.word_at(pt) {
+                self.file_menu(w.3, x, y);
+                return;
+            }
+        }
+        if msg == WM_MOUSEMOVE {
+            self.update_hover(Some(pt));
+        }
         let btn = match msg {
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK => 0,
             WM_MBUTTONDOWN | WM_MBUTTONUP => 1,
@@ -2002,6 +2178,22 @@ impl TermSession {
             }
         }
 
+        // Nome di file sotto il mouse con Ctrl: sottolineato.
+        if let Some((line, a, b, _)) = &self.hover {
+            let row = line + offset;
+            if row >= 0 && (row as usize) < self.rows {
+                let y = PAD + row * ch + ch - 1;
+                unsafe {
+                    let pen = CreatePen(PS_SOLID, 1, rgb_ref(self.pal.fg));
+                    let old = SelectObject(dc, pen.into());
+                    let _ = MoveToEx(dc, PAD + *a as i32 * cw, y, None);
+                    let _ = LineTo(dc, PAD + (*b as i32 + 1) * cw, y);
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(pen.into());
+                }
+            }
+        }
+
         // Indicatore di scrollback
         if offset > 0 {
             let txt = format!(" ↑ {offset} ");
@@ -2151,6 +2343,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_TERM_TITLE => LRESULT(0),
+            crate::transfer::WM_DOWNLOAD_RETRY => {
+                let r = Box::from_raw(lp.0 as *mut crate::transfer::DownloadRetry);
+                let owner = GetAncestor(hwnd, GA_ROOT);
+                if let Some(d) = crate::transfer::ask_download_dir(owner, &s.conn, &r.name, Some(&r.why), Some(&r.dir)) {
+                    crate::transfer::ssh_download(hwnd, s.conn.clone(), s.askpass.clone(), s.gw.clone(), r.name.clone(), crate::transfer::RemoteDir::Dir(d), r.dest_dir.clone());
+                }
+                s.focus();
+                LRESULT(0)
+            }
             WM_DROPFILES => {
                 let files = crate::transfer::dropped_files(wp);
                 s.on_drop(files);
@@ -2203,7 +2404,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = EndPaint(hwnd, &ps);
                 LRESULT(0)
             }
+            WM_SETCURSOR if s.hover.is_some() && (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(c));
+                }
+                LRESULT(1)
+            }
+            WM_KEYUP | WM_SYSKEYUP if wp.0 as u16 == VK_CONTROL.0 => {
+                s.update_hover(None);
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_SETFOCUS | WM_KILLFOCUS => {
+                if msg == WM_KILLFOCUS {
+                    s.update_hover(None);
+                }
                 s.focused = msg == WM_SETFOCUS;
                 if s.mode().contains(TermMode::FOCUS_IN_OUT) {
                     s.write(if s.focused { b"\x1b[I" } else { b"\x1b[O" });
@@ -2213,6 +2427,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_GETDLGCODE => LRESULT((DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTTAB) as isize),
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if wp.0 as u16 == VK_CONTROL.0 && lp.0 & (1 << 30) == 0 {
+                    // Ctrl appena premuto: evidenzia subito il nome di file sotto il mouse.
+                    s.refresh_hover();
+                }
                 if s.on_keydown(wp.0 as u16) {
                     return LRESULT(0);
                 }
@@ -2290,7 +2508,10 @@ pub fn askpass_main() -> i32 {
                 None
             } else {
                 let _ = std::fs::write(&marker, b"");
-                if kind == "O" { crate::creds::op_read(value).ok() } else { crate::store::cred_read(value) }
+                if kind == "O" {
+                    let (mode, r) = crate::onepass::untag_ref(value);
+                    crate::onepass::with_access(mode, || crate::creds::op_read(r).ok())
+                } else { crate::store::cred_read(value) }
             };
             return match saved.or_else(|| crate::transfer::askpass_dialog(&prompt)) {
                 Some(pw) => {
@@ -2303,6 +2524,11 @@ pub fn askpass_main() -> i32 {
     }
     let target = std::env::var("OMNIX_ASKPASS_TARGET").unwrap_or_default();
     let op_ref = std::env::var("OMNIX_ASKPASS_OP").unwrap_or_default();
+    // Accesso a 1Password del profilo (app, Service Account o Connect).
+    let (access, op_ref) = {
+        let (m, r) = crate::onepass::untag_ref(&op_ref);
+        (m, r.to_string())
+    };
     if target.is_empty() && op_ref.is_empty() {
         // Nessuna password salvata (es. upload scp): la si chiede con una finestra.
         return match crate::transfer::askpass_dialog(&prompt) {
@@ -2324,9 +2550,11 @@ pub fn askpass_main() -> i32 {
     let pw = if !op_ref.is_empty() {
         // "op://vault/elemento/password"; se il campo non si chiama così, lo si cerca tra quelli
         // dell'elemento ("password", campo nascosto…).
-        crate::creds::op_read(&op_ref).ok().or_else(|| {
-            let base = op_ref.trim_end_matches('/').rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_default();
-            crate::onepass::read_item(&base).ok().and_then(|(_, pw)| pw)
+        crate::onepass::with_access(access, || {
+            crate::creds::op_read(&op_ref).ok().or_else(|| {
+                let base = op_ref.trim_end_matches('/').rsplit_once('/').map(|(b, _)| b.to_string()).unwrap_or_default();
+                crate::onepass::read_item(&base).ok().and_then(|(_, pw)| pw)
+            })
         })
     } else {
         crate::store::cred_read(&target)
@@ -2343,6 +2571,17 @@ pub fn askpass_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dir_from_title() {
+        assert_eq!(title_dir("root@srv: /var/backup").as_deref(), Some("/var/backup"));
+        assert_eq!(title_dir("admin@web01:~/progetti").as_deref(), Some("~admin/progetti"));
+        assert_eq!(title_dir("admin@web01: ~").as_deref(), Some("~admin"));
+        assert_eq!(title_dir("legalarchive@la01-prd:~/LA").as_deref(), Some("~legalarchive/LA"));
+        assert_eq!(title_dir("admin@web01:~x"), None);
+        assert_eq!(title_dir("vim export.txt"), None);
+        assert_eq!(title_dir("omnix-42"), None);
+    }
 
     const SAMPLE: &str = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n\
 @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n\

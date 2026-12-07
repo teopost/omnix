@@ -75,6 +75,13 @@ pub struct Connection {
     pub redirect_drives: bool,
     /// Solo RDP: redireziona gli appunti (default sì).
     pub redirect_clipboard: bool,
+    /// Solo RDP: programma da avviare all'accesso al posto del desktop (es. "mmc.exe dsa.msc");
+    /// chiudendolo la sessione termina.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub start_program: String,
+    /// Solo RDP: cartella di lavoro del programma all'avvio.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub start_dir: String,
     /// Solo VNC: colori ridotti (16 bit) per avere meno dati da trasferire.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub vnc_fast: bool,
@@ -106,6 +113,9 @@ pub struct Connection {
     /// toccano. false = "Automatica": decide la prima regola che corrisponde, altrimenti
     /// `credential`.
     pub credential_manual: bool,
+    /// Solo VM di vCenter: host scelto o scritto a mano, la sincronizzazione non lo cambia.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub host_manual: bool,
     /// Origine della connessione, es. "vc:<id sorgente>:<instance uuid>" (vuoto = manuale).
     pub source: String,
     /// Dati della VM se importata da vCenter.
@@ -319,6 +329,9 @@ pub struct Workspace {
     /// Compare anche nei Preferiti.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub favorite: bool,
+    /// Cartella nella sezione Spazi di lavoro ("" = radice, "A/B" = sottocartella).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -352,6 +365,12 @@ pub struct Store {
     /// connessioni).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub folder_list: Vec<String>,
+    /// Cartelle del pannello Credenziali create a mano (restano anche vuote).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cred_folders: Vec<String>,
+    /// Cartelle della sezione Spazi di lavoro create a mano (restano anche vuote).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ws_folders: Vec<String>,
     /// Ordine dei Preferiti ("c:<id>" connessione, "w:<id>" spazio di lavoro).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fav_order: Vec<String>,
@@ -362,7 +381,7 @@ pub struct Store {
 /// 1 = regole automatiche (prima: credenziali per dominio nelle sorgenti vCenter).
 /// 2 = credenziali, gateway e spazi di lavoro si mostrano nell'ordine salvato (riordinabile):
 ///     una volta si mettono in ordine alfabetico, com'erano mostrati prima.
-const DATA_VERSION: u32 = 2;
+const DATA_VERSION: u32 = 3;
 
 /// Stato della finestra salvato tra un avvio e l'altro.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -389,6 +408,9 @@ pub struct UiState {
     pub rdp_no_retry: bool,
     /// File trascinati su una sessione RDP: niente incolla automatico (solo negli appunti).
     pub rdp_drop_manual: bool,
+    /// RDP: niente avviso "Impossibile verificare l'identità del computer remoto"
+    /// (certificato autofirmato o host indicato per IP).
+    pub rdp_no_server_check: bool,
     /// All'avvio si riaprono le sessioni aperte alla chiusura.
     pub reopen_last: bool,
     /// Sessioni aperte all'ultima chiusura di Omnix ("Ultima sessione").
@@ -543,8 +565,21 @@ impl Store {
             self.gateways.sort_by_key(|g| g.name.to_lowercase());
             self.workspaces.sort_by_key(|w| w.name.to_lowercase());
         }
+        if self.data_version < 3 {
+            self.migrate_op_access();
+        }
         self.data_version = DATA_VERSION;
         true
+    }
+
+    /// "Usa l'app 1Password" dei profili diventa `op_access`; il token di Connect passa nella
+    /// sua voce (Service Account e Connect ora si possono configurare entrambi).
+    fn migrate_op_access(&mut self) {
+        let mode = self.onepassword.mode;
+        for c in self.credentials.iter_mut().filter(|c| c.op_desktop && mode != crate::onepass::OpMode::Desktop) {
+            c.op_access = Some(crate::onepass::OpMode::Desktop);
+        }
+        crate::onepass::migrate_token(mode);
     }
 
     /// Le "credenziali automatiche per dominio" delle sorgenti vCenter diventano regole.
@@ -790,6 +825,30 @@ mod date_tests {
 #[cfg(test)]
 mod persist_tests {
     use super::*;
+
+    #[test]
+    fn op_access_from_old_mode() {
+        use crate::creds::{CredSource, Credential};
+        use crate::onepass::OpMode;
+        let mut s: Store = serde_json::from_str(
+            r#"{"data_version":2,"onepassword":{"mode":"service_account","vaults":[{"id":"v","name":"VM"}],"auto_match":true},
+                "credentials":[{"id":1,"name":"team","source":"1password","op_ref":"op://v/i"},
+                               {"id":2,"name":"mio","source":"1password","op_ref":"op://p/j","op_desktop":true},
+                               {"id":3,"name":"locale"}]}"#,
+        )
+        .unwrap();
+        assert!(s.upgrade());
+        let acc = |id: u64| s.credentials.iter().find(|c| c.id == id).unwrap().op_access;
+        assert_eq!(acc(1), None, "segue la modalità attiva");
+        assert_eq!(acc(2), Some(OpMode::Desktop), "chi chiedeva l'app la tiene");
+        assert_eq!(acc(3), None);
+        assert_eq!(s.onepassword.mode, OpMode::ServiceAccount);
+        // Salvato: modalità sì, vault e abbinamento automatico no.
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("auto_match") && json.contains("\"mode\"") && !json.contains("op_desktop"));
+        let c = Credential { source: CredSource::OnePassword, op_access: Some(OpMode::Desktop), ..Default::default() };
+        assert_eq!(c.access(), OpMode::Desktop);
+    }
 
     /// Il vecchio "tmux": true diventa "persist": "tmux" e non viene più salvato.
     #[test]

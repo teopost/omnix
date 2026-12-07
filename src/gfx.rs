@@ -455,6 +455,10 @@ impl Painter {
             self.vmware(r, font, c);
             return;
         }
+        if glyph == glyph::ONEPASSWORD {
+            self.onepassword(r, font, c);
+            return;
+        }
         self.text(&glyph.to_string(), r, font, c, Align::Center);
     }
 
@@ -476,6 +480,22 @@ impl Painter {
             let q = R::new(x0 + off, y0 + off, side, side);
             self.round_stroke(q, s * 0.08, c, width);
         }
+    }
+
+    /// Simbolo 1Password (non c'è nei font di icone): anello con la barra verticale al centro.
+    fn onepassword(&self, r: R, font: Font, c: u32) {
+        let s: f32 = match font {
+            Font::IconSmall => 12.0,
+            Font::IconLarge => 28.0,
+            _ => 16.0,
+        };
+        let s = s.min(r.w).min(r.h);
+        let (x0, y0) = (r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0);
+        let width = (s * 0.11).max(1.2);
+        let inset = width / 2.0;
+        self.round_stroke(R::new(x0 + inset, y0 + inset, s - width, s - width), (s - width) / 2.0, c, width);
+        let bw = (s * 0.17).max(2.0);
+        self.round(R::new(x0 + (s - bw) / 2.0, y0 + s * 0.25, bw, s * 0.5), bw / 2.0, c);
     }
 
     /// Disegna `f` spostato di (dx, dy) (es. un pannello che scorre dentro).
@@ -505,6 +525,8 @@ impl Painter {
 pub mod glyph {
     /// Simbolo VMware, disegnato a mano da `Painter::icon` (carattere privato, fuori dai font).
     pub const VMWARE: char = '\u{F0E01}';
+    /// Simbolo 1Password, disegnato a mano da `Painter::icon`.
+    pub const ONEPASSWORD: char = '\u{F0E02}';
     pub const MONITOR: char = '\u{E7F4}';
     /// VNC (schermo remoto condiviso).
     pub const VNC: char = '\u{E8AF}';
@@ -532,8 +554,14 @@ pub mod glyph {
     pub const OPEN_EXTERNAL: char = '\u{E8A7}';
     pub const KEY: char = '\u{E8D7}';
     pub const PERSON: char = '\u{E77B}';
+    /// Fulmine: credenziale automatica (regole).
+    pub const AUTO: char = '\u{E945}';
+    pub const LINK: char = '\u{E71B}';
+    /// Lucchetto: vault 1Password.
+    pub const LOCK: char = '\u{E72E}';
     pub const GLOBE: char = '\u{E774}';
     pub const IMPORT: char = '\u{E8B5}';
+    pub const DOWNLOAD: char = '\u{E896}';
     pub const CHECK: char = '\u{E73E}';
     pub const WARNING: char = '\u{E7BA}';
     pub const INFO: char = '\u{E946}';
