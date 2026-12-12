@@ -45,6 +45,7 @@ const ID_VNC_FAST: i32 = 129;
 const ID_TMUX: i32 = 137;
 const ID_STARTPROG: i32 = 138;
 const ID_STARTDIR: i32 = 139;
+const ID_MAC: i32 = 140;
 
 /// Campi delle opzioni SSH secondo il programma di avvio.
 fn apply_launcher(f: &Form, l: Launcher) {
@@ -251,6 +252,11 @@ pub fn edit_connection(
     f.row_edit(t!("Porta", "Port"), ID_PORT, &conn.effective_port().to_string(), ES_NUMBER as u32);
     f.row_combo_s(t!("Gateway SSH", "SSH gateway"), ID_SSHGW, &gws.0, gws.1.iter().position(|&i| i == conn.ssh_gateway).unwrap_or(0));
     f.set_combo_icons(ID_SSHGW, gws.1.iter().map(|&i| (i != 0).then_some(crate::gfx::glyph::NETWORK)).collect());
+    // Per Accendi (Wake-on-LAN); le VM di vCenter si accendono da vCenter.
+    if crate::commands::wol_applies(conn) {
+        let m = f.row_edit(t!("Indirizzo MAC", "MAC address"), ID_MAC, &conn.mac, 0);
+        set_cue(m, t!("per Accendi (Wake-on-LAN), es. 00:11:22:AA:BB:CC", "for Power on (Wake-on-LAN), e.g. 00:11:22:AA:BB:CC"));
+    }
     if conn.vm.is_some() {
         f.note_line(t!(
             "Importata da vCenter: nome, cartella e protocollo li decide la sincronizzazione. L'host scelto o scritto a mano resta; quello di vCenter torna automatico.",
@@ -504,6 +510,12 @@ pub fn edit_connection(
                 message_box(f.hwnd, t!("Specifica l'host (nome o indirizzo IP).", "Enter the host (name or IP address)."), "Omnix", MB_ICONWARNING);
                 return;
             }
+            let mac = f.text(ID_MAC);
+            if !mac.trim().is_empty() && crate::commands::parse_mac(&mac).is_none() {
+                f.select_tab(ID_TABS, 0);
+                message_box(f.hwnd, t!("L'indirizzo MAC non è valido: servono 12 cifre esadecimali, es. 00:11:22:AA:BB:CC.", "The MAC address is not valid: it needs 12 hex digits, e.g. 00:11:22:AA:BB:CC."), "Omnix", MB_ICONWARNING);
+                return;
+            }
             if f.combo_sel(ID_CRED) == CRED_OP && op2.borrow().is_none() {
                 f.select_tab(ID_TABS, 1);
                 message_box(f.hwnd, t!("Scegli l'elemento 1Password con il pulsante «…», oppure un altro profilo.", "Pick the 1Password item with the \"…\" button, or another profile."), "Omnix", MB_ICONWARNING);
@@ -540,6 +552,9 @@ pub fn edit_connection(
     }
     c.port = f.text(ID_PORT).trim().parse().unwrap_or(c.protocol.default_port());
     c.description = f.text(ID_DESC).trim().to_string();
+    if crate::commands::wol_applies(conn) {
+        c.mac = crate::commands::parse_mac(&f.text(ID_MAC)).map(|m| crate::commands::format_mac(&m)).unwrap_or_default();
+    }
     // Con i valori mostrati solo come informazione si salvano quelli propri messi da parte.
     let (user, domain) = if showing_own.get() { (f.text(ID_USER), f.text(ID_DOMAIN)) } else { own_vals.borrow().clone() };
     c.username = user.trim().to_string();

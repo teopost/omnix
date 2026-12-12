@@ -189,6 +189,11 @@ const TABLE_ROW_H: f32 = 34.0;
 const WM_TRAY: u32 = WM_APP + 320;
 const HOTKEY_SPOTLIGHT: i32 = 1;
 const M_SPOTLIGHT: u16 = 1601;
+/// Menu delle connessioni › Comandi: M_CMD + indice in `store.commands`.
+const M_CMD: u16 = 2600;
+const M_CMD_MAX: u16 = 200;
+const M_CMD_WOL: u16 = 1971;
+const M_CMDS: u16 = 1972;
 const M_TRAY_OPEN: u16 = 1602;
 const M_EXIT: u16 = 1603;
 
@@ -832,6 +837,7 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_TOGGLE_NAV => glyph::OPEN_PANE,
         M_CREDS => glyph::KEY,
         M_RULES => glyph::FILTER,
+        M_CMDS => glyph::TERMINAL,
         M_VCENTER => glyph::CLOUD,
         M_SYNC => glyph::SYNC,
         M_OPTIONS => glyph::SETTINGS,
@@ -4928,6 +4934,7 @@ impl App {
             (M_CREDS, t!("Credenziali…", "Credentials…"), true, false),
             (M_ONEPASS, "1Password…", true, false),
             (M_RULES, t!("Regole…", "Rules…"), true, false),
+            (M_CMDS, t!("Comandi…", "Commands…"), true, false),
             (M_VCENTER, t!("Sorgenti vCenter…", "vCenter sources…"), true, false),
             (M_SYNC, t!("Sincronizza vCenter ora", "Sync vCenter now"), !self.store.vcenters.is_empty() && self.syncing.is_empty(), false),
         ])
@@ -5211,6 +5218,8 @@ impl App {
                 it.glyph = Some(glyph::UNSTAR);
             }
         }
+        // Comandi, subito dopo i modi di connettersi.
+        items.insert(2, crate::menu::Item::submenu(t!("Comandi", "Commands"), is_conn, self.command_items(&ids)).with_glyph(glyph::TERMINAL));
         items.push(crate::menu::Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), one, Self::copy_items(M_COPY_USER)).with_glyph(glyph::COPY));
         {
             use crate::menu::Item;
@@ -5302,6 +5311,112 @@ impl App {
             out.pop();
         }
         self.popup_items(out);
+    }
+
+    /// Voci del sottomenu "Comandi" per le connessioni `ids`: i comandi personalizzati (con una
+    /// sola connessione), Accendi (Wake-on-LAN), in grigio finché manca il MAC, e la gestione.
+    fn command_items(&self, ids: &[u64]) -> Vec<crate::menu::Item> {
+        use crate::menu::Item;
+        let conns: Vec<&Connection> = ids.iter().filter_map(|id| self.store.get(*id)).collect();
+        let mut v = Vec::new();
+        if let [c] = conns.as_slice() {
+            for (i, cmd) in self.store.commands.iter().enumerate().take(M_CMD_MAX as usize) {
+                if cmd.applies(c) {
+                    let label = if cmd.confirm { format!("{}…", cmd.name) } else { cmd.name.clone() };
+                    v.push(Item::new(M_CMD + i as u16, &label, true, false).with_glyph(if cmd.kind.remote() { glyph::TERMINAL } else { glyph::MONITOR }));
+                }
+            }
+        }
+        if !conns.is_empty() && conns.iter().all(|c| crate::commands::wol_applies(c)) {
+            if !v.is_empty() {
+                v.push(Item::separator());
+            }
+            let missing = conns.iter().filter(|c| crate::commands::parse_mac(&c.mac).is_none()).count();
+            let label = match (missing, conns.len()) {
+                (0, _) => t!("Accendi (Wake-on-LAN)", "Power on (Wake-on-LAN)").to_string(),
+                (_, 1) => t!("Accendi (Wake-on-LAN)\tMAC mancante", "Power on (Wake-on-LAN)\tNo MAC address").to_string(),
+                (n, _) => tf!("Accendi (Wake-on-LAN)\tMAC mancante su {n}", "Power on (Wake-on-LAN)\tNo MAC address on {n}"),
+            };
+            v.push(Item::new(M_CMD_WOL, &label, missing == 0, false).with_glyph(glyph::PLAY));
+        }
+        if !v.is_empty() {
+            v.push(Item::separator());
+        }
+        v.push(Item::new(M_CMDS, t!("Gestisci comandi…", "Manage commands…"), true, false).with_glyph(glyph::SETTINGS));
+        v
+    }
+
+    /// Esegue il comando `idx` di `store.commands` sulla connessione.
+    fn run_command(&mut self, idx: usize, conn_id: u64) {
+        use crate::commands::Kind;
+        let (Some(cmd), Some(c)) = (self.store.commands.get(idx).cloned(), self.store.get(conn_id).cloned()) else { return };
+        if cmd.confirm
+            && message_box(self.hwnd, &tf!("Eseguire «{}» su {}?", "Run \"{}\" on {}?", cmd.name, c.display_name()), "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES
+        {
+            return;
+        }
+        match cmd.kind {
+            Kind::RemoteOutput => {
+                let gw = match crate::gateway::spec_for(&self.store, c.ssh_gateway) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        self.set_status(&e, pal().err);
+                        return;
+                    }
+                };
+                let cred = self.cred_for(&c).0;
+                self.set_status(&tf!("{} su {} in corso…", "{} on {}…", cmd.name, c.display_name()), pal().warn);
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_STATUS, 600_000, None);
+                }
+                crate::commands::run_remote(self.hwnd, crate::commands::RemoteJob { cmd_index: idx, cmd, conn: c, cred, gw });
+            }
+            Kind::RemoteTerminal => {
+                // Nuova scheda SSH: il comando si digita quando la shell è pronta, dopo gli
+                // eventuali "comandi dopo la connessione".
+                let mut c2 = c.clone();
+                if c2.protocol != Protocol::Ssh {
+                    c2.protocol = Protocol::Ssh;
+                    c2.port = 0;
+                }
+                c2.persist = crate::store::Persist::None;
+                let line = crate::commands::expand(&c, &cmd.template);
+                c2.post_commands = [c2.post_commands.trim(), line.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("\n");
+                self.open_session(c2);
+            }
+            Kind::LocalOutput => {
+                self.set_status(&tf!("{} per {} in corso…", "{} for {}…", cmd.name, c.display_name()), pal().warn);
+                unsafe {
+                    let _ = SetTimer(Some(self.hwnd), TIMER_STATUS, 600_000, None);
+                }
+                crate::commands::run_local_output(self.hwnd, idx, &cmd, &c);
+            }
+            Kind::LocalConsole | Kind::LocalLaunch => {
+                if let Err(e) = crate::commands::run_local(&cmd, &c) {
+                    self.set_status(&e, pal().err);
+                }
+            }
+        }
+    }
+
+    /// Accendi (Wake-on-LAN) le connessioni selezionate.
+    fn wake_selected(&mut self) {
+        let conns: Vec<Connection> = self.selected_ids().iter().filter_map(|id| self.store.get(*id).cloned()).collect();
+        let mut ok = Vec::new();
+        let mut errs = Vec::new();
+        for c in &conns {
+            match crate::commands::wake(c) {
+                Ok(to) => ok.push((c.display_name(), to)),
+                Err(e) => errs.push(format!("{}: {e}", c.display_name())),
+            }
+        }
+        if !errs.is_empty() {
+            self.set_status(&tf!("Wake-on-LAN non riuscito - {}", "Wake-on-LAN failed - {}", errs.join("; ")), pal().err);
+        } else if let [(name, to)] = ok.as_slice() {
+            self.set_status(&tf!("Wake-on-LAN inviato a {name} ({to}): l'avvio può richiedere qualche minuto.", "Wake-on-LAN sent to {name} ({to}): startup may take a few minutes."), pal().ok);
+        } else {
+            self.set_status(&tf!("Wake-on-LAN inviato a {} connessioni.", "Wake-on-LAN sent to {} connections.", ok.len()), pal().ok);
+        }
     }
 
     /// Voci del sottomenu "Copia negli appunti" (id da `first`: utente, password, IP, host).
@@ -7864,6 +7979,17 @@ shell working directory:s:{}
                     self.invalidate();
                 }
             }
+            M_CMDS => {
+                if crate::cmddlg::manage_commands(self.hwnd, &mut self.store) {
+                    self.save();
+                }
+            }
+            M_CMD_WOL => self.wake_selected(),
+            n if (M_CMD..M_CMD + M_CMD_MAX).contains(&n) => {
+                if let Some(id) = self.selected_conn() {
+                    self.run_command((n - M_CMD) as usize, id);
+                }
+            }
             M_TOGGLE_NAV => self.toggle_nav(),
             M_COLOR => self.pick_look(true),
             M_VNC_CAD => {
@@ -8680,6 +8806,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SESSION_EVENT => {
                 app.on_session_event(wp.0 as u64, lp.0);
+                LRESULT(0)
+            }
+            crate::commands::WM_CMD_DONE => {
+                let out = Box::from_raw(lp.0 as *mut crate::commands::Output);
+                app.clear_status();
+                if crate::cmddlg::show_output(hwnd, &out) {
+                    app.run_command(out.cmd_index, out.conn_id);
+                }
                 LRESULT(0)
             }
             WM_CRED_DONE => {

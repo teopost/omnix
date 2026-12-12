@@ -69,6 +69,9 @@ pub struct Connection {
     /// Gateway SSH da cui passare (0 = collegamento diretto).
     #[serde(skip_serializing_if = "is_zero")]
     pub ssh_gateway: u64,
+    /// MAC address per Accendi (Wake-on-LAN), es. "00:11:22:AA:BB:CC" (vuoto = non noto).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mac: String,
     /// Solo RDP: sessione console/admin.
     pub admin: bool,
     /// Solo RDP: redireziona i dischi locali.
@@ -374,6 +377,9 @@ pub struct Store {
     /// Ordine dei Preferiti ("c:<id>" connessione, "w:<id>" spazio di lavoro).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fav_order: Vec<String>,
+    /// Comandi del menu delle connessioni (menu contestuale › Comandi), nell'ordine del menu.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<crate::commands::Command>,
     /// Versione dei dati, per le migrazioni una tantum.
     pub data_version: u32,
 }
@@ -381,7 +387,8 @@ pub struct Store {
 /// 1 = regole automatiche (prima: credenziali per dominio nelle sorgenti vCenter).
 /// 2 = credenziali, gateway e spazi di lavoro si mostrano nell'ordine salvato (riordinabile):
 ///     una volta si mettono in ordine alfabetico, com'erano mostrati prima.
-const DATA_VERSION: u32 = 3;
+/// 4 = comandi delle connessioni: si aggiungono una volta quelli predefiniti.
+const DATA_VERSION: u32 = 4;
 
 /// Stato della finestra salvato tra un avvio e l'altro.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -627,6 +634,9 @@ impl Store {
         }
         if self.data_version < 3 {
             self.migrate_op_access();
+        }
+        if self.data_version < 4 && self.commands.is_empty() {
+            self.commands = crate::commands::defaults();
         }
         self.data_version = DATA_VERSION;
         true

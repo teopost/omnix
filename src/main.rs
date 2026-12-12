@@ -4,6 +4,8 @@
 #[macro_use]
 mod i18n;
 mod aboutdlg;
+mod commands;
+mod cmddlg;
 mod creds;
 mod dialogs;
 mod form;

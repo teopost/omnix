@@ -5,7 +5,7 @@
 **🇬🇧 English** - Omnix is a native, lightweight **RDP and SSH connection manager for Windows**
 (Rust + Win32, Direct2D/DirectWrite, a single 2 MB executable). Remote desktops and SSH terminals
 live in tabs; VMs sync from vCenter; rules assign the right credentials (Windows Credential Manager
-or 1Password); Alt+Space quick search, detachable tabs, auto-hide panel, command-done
+or 1Password); custom commands and Wake-on-LAN from the connection menu; Alt+Space quick search, detachable tabs, auto-hide panel, command-done
 notifications. The UI is available in **English and Italian** (follows Windows, or Settings ›
 Options › Language). Website: **https://teopost.github.io/omnix/**
 
@@ -33,6 +33,8 @@ icona sul desktop e avvio con Windows. La disinstallazione lascia i dati in `%AP
 - **Password nel Windows Credential Manager** (DPAPI), mai su disco o su riga di comando.
   Per SSH la password salvata viene fornita a `ssh.exe` tramite `SSH_ASKPASS`.
 - Cartelle annidate, ricerca istantanea, connessione rapida (`utente@host` → SSH, `host` → RDP).
+- **Comandi dal menu della connessione** (spazio disco, CPU, ping, riavvio…), personalizzabili,
+  e **Accendi (Wake-on-LAN)**: vedi [Comandi e Wake-on-LAN](#comandi-e-wake-on-lan).
 - Dashboard con la scheda della connessione o della cartella selezionata.
 - Tema scuro/chiaro (segue il sistema), importazione da Remote Desktop Manager (`.rdm`) e da CSV.
 
@@ -182,6 +184,37 @@ Gateway SSH) e compaiono in fondo al pannello.
   configurazione OpenSSH generato (`%APPDATA%\Omnix\ssh`) contiene solo host, porta, utente e
   chiave, e include il tuo `~/.ssh/config`.
 - Il client esterno (mstsc, ecc.) si collega direttamente, senza gateway.
+
+## Comandi e Wake-on-LAN
+
+Tasto destro su una connessione › **Comandi**: comandi pronti da lanciare senza aprire la
+sessione. Si gestiscono in **Impostazioni › Comandi…** (o «Gestisci comandi…» in fondo al
+sottomenu): nuovi, modifica, elimina, ordine del menu; «Aggiungi i predefiniti» rimette quelli
+iniziali (Spazio disco, CPU e processi, Memoria, Uptime e carico, htop, Riavvia, Ping,
+Verifica la porta).
+
+Per ogni comando si sceglie **dove** gira:
+
+- **Sul server, risultato in una finestra**: `ssh` senza terminale, con le stesse credenziali
+  (password salvata, profilo, 1Password) e lo stesso gateway SSH della connessione. La finestra
+  mostra esito, codice di uscita, durata e output (Copia, Riesegui); si può ridimensionare e
+  ingrandire. Per comandi che stampano e finiscono (`df -h`, `free -h`, `top -b -n 1`); dopo 60
+  secondi il comando viene interrotto. `sudo` funziona solo senza password.
+- **Sul server, in una nuova scheda terminale**: si apre una scheda SSH e il comando viene
+  digitato quando la shell è pronta: per `htop`, `vim` o `sudo` con password.
+- **Su questo PC**: con il risultato in una finestra, in un prompt dei comandi che resta aperto
+  (`ping -t {host}`) oppure avviando un programma (`winbox.exe {host}`).
+
+Segnaposto: `{host}`, `{user}`, `{port}`, `{name}`, `{target}` (= utente@host), `{mac}`. Si
+sceglie anche su quali connessioni compare (RDP, SSH, VNC) e se chiedere conferma prima di
+eseguirlo. Sulle connessioni RDP e VNC i comandi «sul server» passano comunque da `ssh`
+(porta 22), utile con OpenSSH Server su Windows.
+
+**Accendi (Wake-on-LAN)** è sempre nel sottomenu: usa l'**Indirizzo MAC** della connessione
+(scheda Generale; accetta `00:11:22:AA:BB:CC`, `00-11-…`, `0011.2233.4455`). Finché il MAC
+manca la voce è grigia con la scritta «MAC mancante». Il pacchetto magico va al broadcast della
+rete locale e a quello della rete /24 dell'host (passa i router solo se permettono il directed
+broadcast); con più connessioni selezionate le accende tutte. Non compare sulle VM di vCenter.
 
 ## Spazi di lavoro
 

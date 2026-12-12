@@ -133,6 +133,14 @@ pub struct Form {
     /// Scorrimento corrente e massimo del contenuto (DIP); 0 = la finestra contiene tutto.
     scroll: Cell<f32>,
     max_scroll: Cell<f32>,
+    /// Finestra ridimensionabile: indice del widget che si allarga con la finestra (vedi
+    /// [`Form::set_resizable`]).
+    stretch: Option<usize>,
+    /// Spazio in più rispetto alla dimensione iniziale (larghezza, altezza; DIP).
+    extra: Cell<(f32, f32)>,
+    /// Altezza dell'area client data da `fit_height` e dimensione minima della finestra (px).
+    base_h: Cell<f32>,
+    min_track: Cell<(i32, i32)>,
 }
 
 impl Form {
@@ -166,6 +174,10 @@ impl Form {
             footer_from: None,
             scroll: Cell::new(0.0),
             max_scroll: Cell::new(0.0),
+            stretch: None,
+            extra: Cell::new((0.0, 0.0)),
+            base_h: Cell::new(0.0),
+            min_track: Cell::new((0, 0)),
         });
         unsafe {
             let face = w("Segoe UI Variable Text");
@@ -305,7 +317,23 @@ impl Form {
     /// Rettangolo del widget in coordinate della finestra (tiene conto dello scorrimento).
     fn vr(&self, wd: &Widget) -> R {
         let dy = self.collapsed_above(wd.r.y) + if wd.fixed { self.shift() } else { self.scroll.get() };
-        R::new(wd.r.x, wd.r.y - dy, wd.r.w, wd.r.h)
+        let mut r = R::new(wd.r.x, wd.r.y - dy, wd.r.w, wd.r.h);
+        if let Some(si) = self.stretch {
+            let (ew, eh) = self.extra.get();
+            let s = &self.widgets[si];
+            if std::ptr::eq(s, wd) {
+                r.w += ew;
+                r.h += eh;
+            } else if wd.r.y >= s.r.bottom() {
+                // Sotto il widget che si allunga: scende; i pulsanti in fondo seguono anche il
+                // bordo destro.
+                r.y += eh;
+                if wd.fixed {
+                    r.x += ew;
+                }
+            }
+        }
+        r
     }
 
     /// Il widget è (almeno in parte) nell'area visibile?
@@ -488,6 +516,55 @@ impl Form {
         h
     }
 
+    /// Testo di sola lettura su più righe a tutta larghezza (senza etichetta), con il font
+    /// indicato (es. monospace per l'output di un comando; il chiamante lo distrugge dopo).
+    pub fn text_block(&mut self, id: i32, value: &str, lines: i32, font: Option<HFONT>) -> HWND {
+        let hgt = 17.0 * lines as f32 + 16.0;
+        let style = (ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_READONLY) as u32 | WS_VSCROLL.0 | WS_HSCROLL.0;
+        let h = self.create_edit(id, &value.replace("\r\n", "\n").replace('\n', "\r\n"), style);
+        if let Some(fnt) = font {
+            send(h, WM_SETFONT, fnt.0 as usize, 1);
+        }
+        let r = R::new(MARGIN, self.y, self.width - MARGIN * 2.0, hgt);
+        self.place_edit(h, r, true, 0.0);
+        self.push(id, Kind::Text { hwnd: h, multiline: true }, r);
+        self.y += hgt + 10.0;
+        h
+    }
+
+    /// Rende la finestra ridimensionabile (bordo e pulsante Ingrandisci): il widget `id` si
+    /// allarga e si allunga con la finestra, ciò che sta sotto scende. La dimensione iniziale
+    /// (quella di `fit_height`, da chiamare dopo) è anche la minima.
+    pub fn set_resizable(&mut self, id: i32) {
+        self.stretch = self.widgets.iter().position(|w| w.id == id);
+        unsafe {
+            let style = GetWindowLongW(self.hwnd, GWL_STYLE) as u32 | WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0;
+            SetWindowLongW(self.hwnd, GWL_STYLE, style as i32);
+            let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        }
+    }
+
+    /// Nuova dimensione dell'area client (finestra ridimensionabile).
+    fn on_resize(&self) {
+        if self.stretch.is_none() || self.base_h.get() <= 0.0 {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        if rc.right <= 0 || rc.bottom <= 0 {
+            return;
+        }
+        let ew = (self.dip(rc.right) - self.width).max(0.0);
+        let eh = (self.dip(rc.bottom) - self.base_h.get()).max(0.0);
+        if (ew, eh) != self.extra.get() {
+            self.extra.set((ew, eh));
+            self.sync_edits();
+            self.invalidate();
+        }
+    }
+
     /// Elenco a tutta larghezza.
     pub fn row_list(&mut self, id: i32, height: i32) -> HWND {
         let r = R::new(MARGIN, self.y, self.width - MARGIN * 2.0, height as f32);
@@ -637,6 +714,9 @@ impl Form {
             let mut wr = RECT::default();
             let _ = GetWindowRect(self.hwnd, &mut wr);
             let top = if wr.top + wh > work.bottom { (work.bottom - wh).max(work.top) } else { wr.top.max(work.top) };
+            self.base_h.set(client);
+            self.extra.set((0.0, 0.0));
+            self.min_track.set((ww, wh));
             let _ = SetWindowPos(self.hwnd, None, wr.left, top, ww, wh, SWP_NOZORDER);
         }
         self.sync_edits();
@@ -1168,7 +1248,7 @@ impl Form {
         self.canvas.borrow_mut().draw(rc.right as u32, rc.bottom as u32, self.dpi, |p| {
             p.clear(pal().content);
             let scrolling = self.max_scroll.get() > 0.0;
-            let view = R::new(0.0, 0.0, self.width, if scrolling { self.content_h() } else { 1.0e6 });
+            let view = R::new(0.0, 0.0, self.width + self.extra.get().0, if scrolling { self.content_h() } else { 1.0e6 });
             p.clip(view, || {
                 for (i, wd) in self.widgets.iter().enumerate() {
                     if wd.visible.get() && !wd.fixed && self.in_view(wd) {
@@ -1477,6 +1557,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 f.invalidate();
+                LRESULT(0)
+            }
+            WM_SIZE if f.stretch.is_some() => {
+                f.on_resize();
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO if f.stretch.is_some() => {
+                let (mw, mh) = f.min_track.get();
+                if mw > 0 {
+                    let mmi = &mut *(lp.0 as *mut MINMAXINFO);
+                    mmi.ptMinTrackSize = POINT { x: mw, y: mh };
+                }
                 LRESULT(0)
             }
             WM_CLOSE => {
