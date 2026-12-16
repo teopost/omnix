@@ -38,6 +38,8 @@ const SEARCH_H: f32 = 34.0;
 const LIST_Y: f32 = HEADER_H + SEARCH_H + 12.0;
 const ROW_H: f32 = 30.0;
 const TABBAR_H: f32 = 42.0;
+/// Scheda più stretta: solo icona e pulsante di chiusura.
+const TAB_MIN_W: f32 = 64.0;
 const STATUS_H: f32 = 28.0;
 
 // Comandi (menu e scorciatoie)
@@ -194,6 +196,7 @@ const M_CMD: u16 = 2600;
 const M_CMD_MAX: u16 = 200;
 const M_CMD_WOL: u16 = 1971;
 const M_CMDS: u16 = 1972;
+const M_NEW_LOCAL: u16 = 1973;
 const M_TRAY_OPEN: u16 = 1602;
 const M_EXIT: u16 = 1603;
 
@@ -825,6 +828,7 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_NEW_RDP => glyph::MONITOR,
         M_NEW_SSH => glyph::TERMINAL,
         M_NEW_VNC => glyph::VNC,
+        M_NEW_LOCAL => glyph::LOCAL_TERM,
         M_VNC_CAD => glyph::KEY,
         M_ADD_VC => glyph::CLOUD,
         M_IMPORT | M_IMPORT_RDM => glyph::IMPORT,
@@ -872,6 +876,7 @@ fn proto_color(p: Protocol) -> u32 {
         Protocol::Rdp => pal().rdp,
         Protocol::Ssh => pal().ssh,
         Protocol::Vnc => pal().vnc,
+        Protocol::Local => pal().local,
     }
 }
 
@@ -880,6 +885,7 @@ fn proto_glyph(p: Protocol) -> char {
         Protocol::Rdp => glyph::MONITOR,
         Protocol::Ssh => glyph::TERMINAL,
         Protocol::Vnc => glyph::VNC,
+        Protocol::Local => glyph::LOCAL_TERM,
     }
 }
 
@@ -1686,6 +1692,19 @@ impl App {
         }
         let c = self.content_rect();
         let rc = RECT { left: self.px(c.x), top: self.px(c.y), right: self.px(c.right()), bottom: self.px(c.bottom()) };
+        if self.dock_anim {
+            // Animazione del pannello agganciato: la sessione attiva scorre senza cambiare
+            // dimensione, larga quanto il contenuto senza pannello (la finestra ritaglia la parte
+            // che esce a destra). Ridimensionarla a ogni passo costringerebbe ogni controllo RDP
+            // a ridisegnarsi e a chiedere una nuova risoluzione; le sessioni nascoste non si
+            // toccano. A fine animazione layout() le rimette tutte alla misura giusta.
+            if self.active > 0 {
+                let (w, _) = self.client_dip();
+                let full = RECT { left: rc.left, top: rc.top, right: rc.left + self.px((w - 1.0).max(0.0)), bottom: rc.bottom };
+                self.sessions[self.active - 1].show(&full, true);
+            }
+            return;
+        }
         // Pannello sopra il contenuto: la sessione non si ridimensiona (una sessione RDP
         // cambierebbe risoluzione), viene solo ritagliata dove c'è il pannello.
         let cut = if self.autohide_on() && self.peek_visible() > 0.0 { self.px(self.peek_visible() + 1.0) - rc.left } else { 0 };
@@ -1789,7 +1808,7 @@ impl App {
                         key: Key::Conn(c.id),
                         depth,
                         label: c.display_name(),
-                        sub: if c.name.trim().is_empty() || c.name.eq_ignore_ascii_case(&c.host) { String::new() } else { c.host.clone() },
+                        sub: if !c.protocol.is_remote() || c.name.trim().is_empty() || c.name.eq_ignore_ascii_case(&c.host) { String::new() } else { c.host.clone() },
                         proto: Some(c.protocol),
                         expanded: false,
                         count: 0,
@@ -1824,7 +1843,7 @@ impl App {
                     key: Key::Fav(c.id),
                     depth: 1,
                     label: c.display_name(),
-                    sub: if c.name.trim().is_empty() || c.name.eq_ignore_ascii_case(&c.host) { String::new() } else { c.host.clone() },
+                    sub: if !c.protocol.is_remote() || c.name.trim().is_empty() || c.name.eq_ignore_ascii_case(&c.host) { String::new() } else { c.host.clone() },
                     proto: Some(c.protocol),
                     expanded: false,
                     count: 0,
@@ -2731,10 +2750,13 @@ impl App {
         let (w, _) = self.client_dip();
         // Pulsante pannello (+ ingranaggio quando il pannello è nascosto).
         let x0 = self.reserve() + 1.0 + 8.0 + if self.reserve() > 0.0 { 36.0 } else { 72.0 };
-        let dash_w = 132.0;
         let n = self.sessions.len() as f32;
-        let avail = (w - x0 - dash_w - 16.0).max(0.0);
-        let tw = if n > 0.0 { (avail / n).clamp(90.0, 230.0) } else { 0.0 };
+        // Ogni scheda occupa la sua larghezza più 4 DIP di spazio prima; 8 di margine a destra.
+        let per_tab = |dash: f32| if n > 0.0 { ((w - x0 - dash - 8.0) / n - 4.0).max(0.0) } else { 0.0 };
+        // Con molte schede la Dashboard resta solo icona, poi le schede si stringono fino a
+        // mostrare solo icona e pulsante di chiusura.
+        let dash_w = if per_tab(132.0) >= 90.0 { 132.0 } else { 40.0 };
+        let tw = per_tab(dash_w).clamp(TAB_MIN_W, 230.0);
         let mut out = vec![(0usize, R::new(x0, 6.0, dash_w, TABBAR_H - 6.0))];
         for i in 0..self.sessions.len() {
             out.push((i + 1, R::new(x0 + dash_w + 4.0 + i as f32 * (tw + 4.0), 6.0, tw, TABBAR_H - 6.0)));
@@ -2776,8 +2798,10 @@ impl App {
             let ty = R::new(r.x, r.y, r.w, r.h - 2.0);
             if idx == 0 {
                 p.icon(glyph::HOME, R::new(r.x + 10.0, ty.y, 20.0, ty.h), Font::Icon, if active { c.accent } else { fg });
-                let label = if self.overview && !self.sessions.is_empty() { "Overview" } else { "Dashboard" };
-                p.text(label, R::new(r.x + 36.0, ty.y, r.w - 44.0, ty.h), Font::Body, fg, Align::Left);
+                if r.w > 80.0 {
+                    let label = if self.overview && !self.sessions.is_empty() { "Overview" } else { "Dashboard" };
+                    p.text(label, R::new(r.x + 36.0, ty.y, r.w - 44.0, ty.h), Font::Body, fg, Align::Left);
+                }
                 self.hit(r, Act::Tab(0));
                 continue;
             }
@@ -2808,7 +2832,9 @@ impl App {
             }
             let show_close = active || self.is_hover(&Act::Tab(idx)) || self.is_hover(&Act::CloseTab(idx));
             let title_w = r.w - 36.0 - if show_close { 30.0 } else { 10.0 };
-            p.text(&s.title(), R::new(r.x + 36.0, ty.y, title_w, ty.h), Font::Body, fg, Align::Left);
+            if title_w >= 16.0 {
+                p.text(&s.title(), R::new(r.x + 36.0, ty.y, title_w, ty.h), Font::Body, fg, Align::Left);
+            }
             let cr = R::new(r.right() - 28.0, ty.y + (ty.h - 22.0) / 2.0, 22.0, 22.0);
             if show_close {
                 if self.is_hover(&Act::CloseTab(idx)) {
@@ -2848,7 +2874,7 @@ impl App {
             let user = if cn.username.is_empty() { String::new() } else { format!("{}@", cn.username) };
             let desc = self.store.get(cn.id).map(|c| c.description.trim().to_string()).filter(|d| !d.is_empty()).map(|d| format!("{d}  ·  ")).unwrap_or_default();
             let persist = s.persist_status().map(|p| format!("  ·  {p}")).unwrap_or_default();
-            let txt = format!("{}  ·  {desc}{}  ·  {}{}:{}{persist}", status_label(st), cn.protocol.label(), user, cn.host, cn.effective_port());
+            let txt = format!("{}  ·  {desc}{}  ·  {}{}{persist}", status_label(st), cn.protocol.label(), user, cn.address());
             p.text(&txt, R::new(r.x + 28.0, r.y, r.w - rw - 36.0, r.h), Font::Small, c.text_dim, Align::Left);
         } else if let Some((msg, color)) = &self.status {
             p.circle(r.x + 16.0, r.y + r.h / 2.0, 4.0, *color);
@@ -3059,7 +3085,7 @@ impl App {
         p.round_a(badge, 16.0, pc, 0.16);
         p.icon(proto_glyph(conn.protocol), badge, Font::IconLarge, pc);
         p.text(&conn.display_name(), R::new(x + 78.0, y + 2.0, cw - 78.0 - 160.0, 34.0), Font::Title, c.text, Align::Left);
-        let mut sub = format!("{}  ·  {}:{}", conn.protocol.label(), conn.host, conn.effective_port());
+        let mut sub = format!("{}  ·  {}", conn.protocol.label(), conn.address());
         if !conn.description.trim().is_empty() {
             sub = format!("{}  ·  {sub}", conn.description.trim());
         }
@@ -3095,34 +3121,37 @@ impl App {
         self.button(p, R::new(x + 266.0, y, 150.0, 36.0), glyph::OPEN_EXTERNAL, t!("Client esterno", "External client"), false, Act::External(conn.id));
         y += 60.0;
 
-        let mut rows: Vec<(char, String, String)> = vec![(glyph::GLOBE, "Host".into(), format!("{}:{}", conn.host, conn.effective_port()))];
-        if conn.ssh_gateway != 0 {
-            let route = match crate::gateway::spec_for(&self.store, conn.ssh_gateway) {
-                Ok(Some(s)) => s.label,
-                Ok(None) => String::new(),
-                Err(e) => e,
-            };
-            rows.push((glyph::NETWORK, t!("Gateway SSH", "SSH gateway").into(), route));
-        }
-        let (cred, origin) = self.cred_for(conn);
-        match cred.as_ref() {
-            Some(cr) => {
-                let how = if origin.is_empty() { String::new() } else { format!("  ({origin})") };
-                rows.push((glyph::KEY, t!("Credenziale", "Credential").into(), format!("{}{how}", cr.name)));
-                rows.push((glyph::PERSON, t!("Utente", "User").into(), cr.user_label()));
-                rows.push((glyph::KEY, t!("Origine", "Source").into(), cr.source_label()));
-            }
-            None => {
-                let user = if conn.username.is_empty() {
-                    "-".to_string()
-                } else if conn.domain.is_empty() {
-                    conn.username.clone()
-                } else {
-                    format!("{}\\{}", conn.domain, conn.username)
+        let mut rows: Vec<(char, String, String)> = Vec::new();
+        if conn.protocol.is_remote() {
+            rows.push((glyph::GLOBE, "Host".into(), format!("{}:{}", conn.host, conn.effective_port())));
+            if conn.ssh_gateway != 0 {
+                let route = match crate::gateway::spec_for(&self.store, conn.ssh_gateway) {
+                    Ok(Some(s)) => s.label,
+                    Ok(None) => String::new(),
+                    Err(e) => e,
                 };
-                rows.push((glyph::PERSON, t!("Utente", "User").into(), user));
-                let has_pw = conn.password().is_some();
-                rows.push((glyph::KEY, "Password".into(), if has_pw { t!("Salvata nel Credential Manager", "Saved in Credential Manager").into() } else { t!("Richiesta alla connessione", "Asked when connecting").into() }));
+                rows.push((glyph::NETWORK, t!("Gateway SSH", "SSH gateway").into(), route));
+            }
+            let (cred, origin) = self.cred_for(conn);
+            match cred.as_ref() {
+                Some(cr) => {
+                    let how = if origin.is_empty() { String::new() } else { format!("  ({origin})") };
+                    rows.push((glyph::KEY, t!("Credenziale", "Credential").into(), format!("{}{how}", cr.name)));
+                    rows.push((glyph::PERSON, t!("Utente", "User").into(), cr.user_label()));
+                    rows.push((glyph::KEY, t!("Origine", "Source").into(), cr.source_label()));
+                }
+                None => {
+                    let user = if conn.username.is_empty() {
+                        "-".to_string()
+                    } else if conn.domain.is_empty() {
+                        conn.username.clone()
+                    } else {
+                        format!("{}\\{}", conn.domain, conn.username)
+                    };
+                    rows.push((glyph::PERSON, t!("Utente", "User").into(), user));
+                    let has_pw = conn.password().is_some();
+                    rows.push((glyph::KEY, "Password".into(), if has_pw { t!("Salvata nel Credential Manager", "Saved in Credential Manager").into() } else { t!("Richiesta alla connessione", "Asked when connecting").into() }));
+                }
             }
         }
         match conn.protocol {
@@ -3150,6 +3179,15 @@ impl App {
                     _ => ssh_command_line(conn),
                 };
                 rows.push((glyph::TERMINAL, t!("Comando", "Command").into(), cmd));
+            }
+            Protocol::Local => {
+                rows.push((glyph::LOCAL_TERM, "Shell".into(), conn.shell.label().to_string()));
+                let dir = if conn.shell == crate::store::LocalShell::Wsl && conn.start_dir.trim().is_empty() { "~".to_string() } else { crate::term::local_dir(conn) };
+                rows.push((glyph::FOLDER, t!("Cartella", "Folder").into(), dir));
+                if !conn.post_commands.trim().is_empty() {
+                    rows.push((glyph::PLAY, t!("Comandi iniziali", "Startup commands").into(), conn.post_commands.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("  ·  ")));
+                }
+                rows.push((glyph::TERMINAL, t!("Comando", "Command").into(), ssh_command_line(conn)));
             }
             Protocol::Vnc => {
                 rows.push((glyph::VNC, t!("Schermo", "Screen").into(), t!("adattato alla finestra · tastiera, mouse e appunti", "fitted to the window · keyboard, mouse and clipboard").into()));
@@ -3575,6 +3613,9 @@ impl App {
     }
 
     fn user_of(&self, c: &Connection) -> String {
+        if !c.protocol.is_remote() {
+            return String::new();
+        }
         if let Some(cr) = self.cred_for(c).0 {
             return cr.user_label();
         }
@@ -3586,6 +3627,9 @@ impl App {
     }
 
     fn credential_of(&self, c: &Connection) -> String {
+        if !c.protocol.is_remote() {
+            return String::new();
+        }
         if let Some(cr) = self.cred_for(c).0 {
             return cr.name;
         }
@@ -3769,7 +3813,7 @@ impl App {
                             p.text(&d, R::new(cr.x + 24.0 + nw, ry, cr.w - 24.0 - nw, TABLE_ROW_H), Font::Body, c.text_dim, Align::Left);
                         }
                     }
-                    1 => p.text(&cn.host, cr, Font::Body, c.text_dim, Align::Left),
+                    1 => p.text(if cn.protocol.is_remote() { &cn.host } else { cn.shell.label() }, cr, Font::Body, c.text_dim, Align::Left),
                     2 => p.text(cn.protocol.label(), cr, Font::Body, c.text_dim, Align::Left),
                     3 => {
                         let (label, dot) = match self.conn_status(cn.id) {
@@ -4906,6 +4950,7 @@ impl App {
             (M_NEW_RDP, t!("Nuova connessione RDP…", "New RDP connection…"), true, false),
             (M_NEW_SSH, t!("Nuova connessione SSH…", "New SSH connection…"), true, false),
             (M_NEW_VNC, t!("Nuova connessione VNC…", "New VNC connection…"), true, false),
+            (M_NEW_LOCAL, t!("Nuovo terminale locale…", "New local terminal…"), true, false),
             (M_NEW_FOLDER, t!("Nuova cartella…", "New folder…"), true, false),
             (0, "", true, false),
             (M_GW_NEW, t!("Nuovo gateway SSH…", "New SSH gateway…"), true, false),
@@ -5199,6 +5244,8 @@ impl App {
         let is_conn = !ids.is_empty();
         let one = is_conn && !multi;
         let is_fav = is_conn && ids.iter().all(|id| self.store.get(*id).is_some_and(|c| c.favorite));
+        // Almeno una connessione verso un altro computer (non solo terminali locali).
+        let remote = is_conn && ids.iter().any(|id| self.store.get(*id).is_some_and(|c| c.protocol.is_remote()));
         let connect_label = if multi { tf!("Connetti tutte ({})\tInvio", "Connect all ({})\tEnter", ids.len()) } else { t!("Connetti\tInvio", "Connect\tEnter").to_string() };
         let delete_label = if multi { tf!("Elimina {} connessioni\tCanc", "Delete {} connections\tDel", ids.len()) } else { t!("Elimina\tCanc", "Delete\tDel").to_string() };
         let mut items: Vec<crate::menu::Item> = Self::menu_items(&[
@@ -5211,7 +5258,7 @@ impl App {
             (M_DELETE, &delete_label, is_conn, false),
             (0, "", true, false),
             (M_FAVORITE, if is_fav { t!("Rimuovi dai preferiti", "Remove from favorites") } else { t!("Aggiungi ai preferiti", "Add to favorites") }, is_conn, false),
-            (M_OP_LINK, t!("Elemento 1Password…", "1Password item…"), one, false),
+            (M_OP_LINK, t!("Elemento 1Password…", "1Password item…"), one && remote, false),
         ]);
         if is_fav {
             if let Some(it) = items.iter_mut().find(|i| i.id == M_FAVORITE) {
@@ -5220,7 +5267,7 @@ impl App {
         }
         // Comandi, subito dopo i modi di connettersi.
         items.insert(2, crate::menu::Item::submenu(t!("Comandi", "Commands"), is_conn, self.command_items(&ids)).with_glyph(glyph::TERMINAL));
-        items.push(crate::menu::Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), one, Self::copy_items(M_COPY_USER)).with_glyph(glyph::COPY));
+        items.push(crate::menu::Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), one && remote, Self::copy_items(M_COPY_USER)).with_glyph(glyph::COPY));
         {
             use crate::menu::Item;
             let all_manual = |cid: u64| is_conn && ids.iter().all(|id| self.store.get(*id).is_some_and(|c| c.credential_manual && c.credential == cid));
@@ -5238,7 +5285,7 @@ impl App {
             for (i, cr) in creds {
                 cl.push(Item::new(M_SET_CRED + i as u16, &cr.name, true, all_manual(cr.id)));
             }
-            items.push(Item::submenu(t!("Credenziale", "Credential"), is_conn, cl).with_glyph(glyph::KEY));
+            items.push(Item::submenu(t!("Credenziale", "Credential"), remote, cl).with_glyph(glyph::KEY));
             // Gateway SSH.
             let all_gw = |gid: u64| is_conn && ids.iter().all(|id| self.store.get(*id).is_some_and(|c| c.ssh_gateway == gid));
             let mut gl = vec![Item::new(M_SET_GW_NONE, t!("Nessuno (collegamento diretto)", "None (direct connection)"), true, all_gw(0))];
@@ -5252,7 +5299,7 @@ impl App {
             }
             gl.push(Item::separator());
             gl.push(Item::new(M_GW_NEW, t!("Nuovo gateway SSH…", "New SSH gateway…"), true, false).with_glyph(glyph::NETWORK));
-            items.push(Item::submenu(t!("Gateway SSH", "SSH gateway"), is_conn, gl).with_glyph(glyph::NETWORK));
+            items.push(Item::submenu(t!("Gateway SSH", "SSH gateway"), remote, gl).with_glyph(glyph::NETWORK));
         }
         {
             use crate::menu::Item;
@@ -5297,6 +5344,7 @@ impl App {
             (M_NEW_RDP, t!("Nuova connessione RDP…", "New RDP connection…"), true, false),
             (M_NEW_SSH, t!("Nuova connessione SSH…", "New SSH connection…"), true, false),
             (M_NEW_VNC, t!("Nuova connessione VNC…", "New VNC connection…"), true, false),
+            (M_NEW_LOCAL, t!("Nuovo terminale locale…", "New local terminal…"), true, false),
         ]));
         // Le voci che non valgono per ciò che è selezionato (es. quelle delle connessioni su una
         // cartella) non si mostrano; niente separatori doppi, in testa o in coda.
@@ -5460,7 +5508,8 @@ impl App {
             (M_VNC_CAD, t!("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del"), is_vnc, false),
             (0, "", true, false),
         ]);
-        items.push(Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), self.active > 0, Self::copy_items(M_TAB_COPY)).with_glyph(glyph::COPY));
+        let remote_tab = self.active.checked_sub(1).and_then(|i| self.sessions.get(i)).is_some_and(|s| s.conn().protocol.is_remote());
+        items.push(Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), remote_tab, Self::copy_items(M_TAB_COPY)).with_glyph(glyph::COPY));
         items.push(Item::submenu(t!("Colore scheda", "Tab color"), self.active > 0, colors).with_glyph(glyph::PALETTE));
         items.extend(Self::menu_items(&[
             (0, "", true, false),
@@ -5489,7 +5538,7 @@ impl App {
     fn new_connection(&mut self, proto: Protocol) {
         let mut c = Connection::new(proto);
         c.group = self.selected_folder();
-        let title = tf!("Nuova connessione {}", "New {} connection", proto.label());
+        let title = if proto == Protocol::Local { t!("Nuovo terminale locale", "New local terminal").to_string() } else { tf!("Nuova connessione {}", "New {} connection", proto.label()) };
         let creds = setdlg::cred_choices(&self.store, t!("Utente e password propri", "Own username and password"));
         if let Some((mut c, pw)) = dialogs::edit_connection(self.hwnd, &title, &c, &self.groups(), &creds, &self.store.terminal, &setdlg::op_profile_items(&self.store), &self.gw_choices(), &self.store.credentials, self.auto_profile(&c)) {
             c.id = self.store.alloc_id();
@@ -5689,6 +5738,10 @@ impl App {
         if self.nav_peek {
             self.set_peek(false, false);
         }
+        if c.protocol == Protocol::Local {
+            self.open_with(c, None, Ok(Resolved::default()));
+            return;
+        }
         let cred = self.cred_for(&c).0;
         c.credential = cred.as_ref().map(|cr| cr.id).unwrap_or(0);
         c.credential_manual = true;
@@ -5742,8 +5795,8 @@ impl App {
             }
             let _ = self.store.save();
         }
-        // Gateway SSH della connessione (catena risolta adesso).
-        let gw = match crate::gateway::spec_for(&self.store, c.ssh_gateway) {
+        // Gateway SSH della connessione (catena risolta adesso; non per il terminale locale).
+        let gw = match crate::gateway::spec_for(&self.store, if c.protocol.is_remote() { c.ssh_gateway } else { 0 }) {
             Ok(g) => g,
             Err(e) => {
                 self.set_status(&e, pal().err);
@@ -5843,6 +5896,10 @@ impl App {
                 };
                 let style = self.store.terminal.with(&c.term);
                 Session::Ssh(TermSession::new(self.hwnd, sid, c, askpass, style))
+            }
+            Protocol::Local => {
+                let style = self.store.terminal.with(&c.term);
+                Session::Ssh(TermSession::new(self.hwnd, sid, c, AskPass::None, style))
             }
             Protocol::Vnc => {
                 // La password si chiede solo se il server la vuole (molti VNC non ne hanno).
@@ -7048,6 +7105,25 @@ shell working directory:s:{}
             // Il visualizzatore VNC installato che gestisce gli indirizzi vnc:// (TightVNC,
             // RealVNC, TigerVNC…).
             Protocol::Vnc => shell_open(&format!("vnc://{}:{}", c.host, c.effective_port()), ""),
+            Protocol::Local => {
+                use std::os::windows::process::CommandExt;
+                let line = crate::term::local_command_line(&c);
+                let dir = crate::term::local_dir(&c);
+                let dir_ok = c.shell != crate::store::LocalShell::Wsl && std::path::Path::new(&dir).is_dir();
+                let wt = std::env::var("LOCALAPPDATA").map(|p| format!("{p}\\Microsoft\\WindowsApps\\wt.exe")).unwrap_or_default();
+                if std::path::Path::new(&wt).exists() {
+                    let d = if dir_ok { format!("-d \"{dir}\" ") } else { String::new() };
+                    shell_open(&wt, &format!("--title \"{}\" {d}{line}", c.display_name()));
+                } else {
+                    let title = c.display_name().replace(['"', '&', '|', '<', '>', '^'], " ");
+                    let mut cmd = std::process::Command::new("cmd.exe");
+                    cmd.creation_flags(0x0800_0000).raw_arg(format!("/d /s /c \"start \"{title}\" {line}\""));
+                    if dir_ok {
+                        cmd.current_dir(&dir);
+                    }
+                    let _ = cmd.spawn();
+                }
+            }
         }
     }
 
@@ -7958,6 +8034,7 @@ shell working directory:s:{}
             M_NEW_RDP => self.new_connection(Protocol::Rdp),
             M_NEW_SSH => self.new_connection(Protocol::Ssh),
             M_NEW_VNC => self.new_connection(Protocol::Vnc),
+            M_NEW_LOCAL => self.new_connection(Protocol::Local),
             M_NEW_MENU => self.new_menu(),
             M_SPOTLIGHT => self.open_spotlight(),
             M_TRAY_OPEN => self.restore(),
@@ -8387,15 +8464,19 @@ shell working directory:s:{}
     fn on_close(&mut self) -> bool {
         let active = self.sessions.len() + self.external.len();
         if active > 0 && !self.quitting_update {
-            let r = message_box(
+            // La casella è la stessa preferenza "Riapri all'avvio le sessioni aperte alla
+            // chiusura" delle Opzioni: si decide qui, al momento di uscire.
+            let (r, reopen) = crate::form::confirm_check(
                 self.hwnd,
                 &tf!("Ci sono {active} sessioni aperte. Chiuderle e uscire?", "There are {active} open sessions. Close them and exit?"),
                 "Omnix",
-                MB_YESNO | MB_ICONQUESTION,
+                t!("Riapri queste sessioni al prossimo avvio", "Reopen these sessions at next startup"),
+                self.store.ui.reopen_last,
             );
             if r != IDYES {
                 return false;
             }
+            self.store.ui.reopen_last = reopen;
         }
         unsafe {
             let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
@@ -8837,7 +8918,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_EVERY_MS, None);
                 }
                 if app.store.ui.reopen_last && !app.store.ui.last_session.is_empty() && IsWindowVisible(hwnd).as_bool() {
-                    app.open_workspace(LAST_WS, false);
+                    let n = app.store.ui.last_session.len();
+                    let q = if n == 1 {
+                        t!("All'ultima chiusura era aperta una sessione. Riaprirla?", "One session was open when Omnix was last closed. Reopen it?").to_string()
+                    } else {
+                        tf!("All'ultima chiusura erano aperte {n} sessioni. Riaprirle?", "{n} sessions were open when Omnix was last closed. Reopen them?")
+                    };
+                    // "No" non cancella nulla: restano in «Ultima sessione» fino alla prossima chiusura.
+                    if message_box(hwnd, &q, "Omnix", MB_YESNO | MB_ICONQUESTION) == IDYES {
+                        app.open_workspace(LAST_WS, false);
+                    }
                 }
                 let ids: Vec<u64> = app.store.vcenters.iter().filter(|v| v.sync_on_start).map(|v| v.id).collect();
                 for id in ids {

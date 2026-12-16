@@ -623,6 +623,8 @@ pub struct RdpSession {
     pub state: RdpState,
     message: String,
     logged_in: bool,
+    /// Nuova risoluzione da chiedere al server quando la scheda torna visibile.
+    res_pending: bool,
     canvas: Option<crate::gfx::Canvas>,
     button: crate::gfx::R,
     /// Riconnessione automatica in corso e pulsante per interromperla.
@@ -669,6 +671,7 @@ impl RdpSession {
             state: RdpState::Disconnected,
             message: String::new(),
             logged_in: false,
+            res_pending: false,
             canvas: None,
             button: crate::gfx::R::default(),
             retry: None,
@@ -925,15 +928,24 @@ impl RdpSession {
 
     /// Ogni secondo: aggiorna il conto alla rovescia e, allo scadere, riprova.
     fn retry_tick(&mut self) {
-        let Some(r) = &mut self.retry else {
+        let Some((next_at, until)) = self.retry.as_ref().map(|r| (r.next_at, r.until)) else {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), TIMER_RETRY);
             }
             return;
         };
-        if self.state == RdpState::Disconnected && std::time::Instant::now() >= r.next_at {
-            r.attempt += 1;
-            self.connect();
+        let now = std::time::Instant::now();
+        if self.state == RdpState::Disconnected && now >= next_at {
+            if now >= until {
+                self.stop_retry();
+                self.message.push_str(t!("\n\nRiconnessione automatica interrotta dopo 15 minuti.", "\n\nAutomatic reconnection stopped after 15 minutes."));
+            } else if let Some(r) = &mut self.retry {
+                r.attempt += 1;
+                // Il prossimo tentativo si fissa subito: se questo fallisce senza passare
+                // dall'evento di disconnessione (es. errore all'avvio) non si riprova ogni secondo.
+                r.next_at = now + std::time::Duration::from_secs(RETRY_EVERY_SECS);
+                self.connect();
+            }
         }
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
@@ -966,6 +978,8 @@ impl RdpSession {
     }
 
     pub fn disconnect(&mut self) {
+        // Disconnessione chiesta dall'utente: niente più tentativi automatici.
+        self.stop_retry();
         if let Some(d) = &self.disp {
             if self.state != RdpState::Disconnected {
                 call(d, "Disconnect", &[]);
@@ -1172,6 +1186,13 @@ impl RdpSession {
             return;
         }
         let Some(d) = &self.disp else { return };
+        // Scheda nascosta: la risoluzione si chiede quando torna visibile. Con molte sessioni
+        // aperte, un ridimensionamento della finestra non fa cambiare risoluzione a tutte insieme.
+        if !self.full_screen && !unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+            self.res_pending = true;
+            return;
+        }
+        self.res_pending = false;
         let mut rc = RECT::default();
         unsafe {
             if self.full_screen {
@@ -1265,7 +1286,9 @@ impl RdpSession {
                 // Sessione caduta (non chiusa dall'utente: 1 = disconnessione locale, 2 = logoff):
                 // si riprova ogni 15 secondi, es. mentre la VM si riavvia.
                 // Anche disconnessione/logoff fatti dentro la sessione e una connessione subentrata.
-                let user_ended = kind == EV_DISCONNECTED && (arg == 1 || arg == 2 || matches!(ext, 1..=5 | 11 | 12));
+                // Durante i tentativi automatici ogni caduta è un tentativo fallito: un server che si
+                // sta spegnendo o riavviando può rispondere anche "disconnessione" o "logoff".
+                let user_ended = self.retry.is_none() && kind == EV_DISCONNECTED && (arg == 1 || arg == 2 || matches!(ext, 1..=5 | 11 | 12));
                 if AUTO_RECONNECT.load(std::sync::atomic::Ordering::Relaxed) && !user_ended && (was_in || self.retry.is_some()) {
                     let now = std::time::Instant::now();
                     let r = self.retry.get_or_insert(Retry { attempt: 0, next_at: now, until: now + std::time::Duration::from_secs(RETRY_FOR_SECS) });
@@ -1401,6 +1424,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             WM_SIZE => {
                 s.on_size(loword(lp.0 as usize) as i32, hiword(lp.0 as usize) as i32);
                 LRESULT(0)
+            }
+            WM_WINDOWPOSCHANGED => {
+                let pos = &*(lp.0 as *const WINDOWPOS);
+                if s.res_pending && pos.flags.contains(SWP_SHOWWINDOW) {
+                    SetTimer(Some(hwnd), TIMER_RESIZE, 150, None);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_TIMER if wp.0 == TIMER_RETRY => {
                 s.retry_tick();

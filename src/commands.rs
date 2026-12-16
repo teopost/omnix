@@ -79,6 +79,14 @@ impl Command {
 
     /// Compare nel menu di questa connessione?
     pub fn applies(&self, c: &Connection) -> bool {
+        if c.protocol == Protocol::Local {
+            // Sul terminale locale non c'è un computer remoto: niente comandi via SSH né quelli
+            // che usano host, porta o utente.
+            let remote_ph = ["{target}", "{user}", "{host}", "{port}", "{mac}"].iter().any(|p| self.template.contains(p));
+            if self.kind.remote() || remote_ph {
+                return false;
+            }
+        }
         self.protocols.is_empty() || self.protocols.contains(&c.protocol)
     }
 
@@ -202,7 +210,7 @@ pub fn wake(c: &Connection) -> Result<String, String> {
 
 /// Il Wake-on-LAN ha senso per la connessione? (Non per le VM di vCenter.)
 pub fn wol_applies(c: &Connection) -> bool {
-    !(c.is_synced() && c.vm.is_some())
+    c.protocol.is_remote() && !(c.is_synced() && c.vm.is_some())
 }
 
 // ------------------------------------------------------------------ esecuzione

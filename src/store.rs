@@ -19,17 +19,20 @@ pub enum Protocol {
     Rdp,
     Ssh,
     Vnc,
+    /// Terminale locale: una shell di questo PC (PowerShell, cmd, WSL…) in una scheda.
+    Local,
 }
 
 impl Protocol {
     /// Ordine nelle tendine.
-    pub const ALL: [Protocol; 3] = [Protocol::Rdp, Protocol::Ssh, Protocol::Vnc];
+    pub const ALL: [Protocol; 4] = [Protocol::Rdp, Protocol::Ssh, Protocol::Vnc, Protocol::Local];
 
     pub fn default_port(self) -> u16 {
         match self {
             Protocol::Rdp => 3389,
             Protocol::Ssh => 22,
             Protocol::Vnc => 5900,
+            Protocol::Local => 0,
         }
     }
     pub fn label(self) -> &'static str {
@@ -37,7 +40,12 @@ impl Protocol {
             Protocol::Rdp => "RDP",
             Protocol::Ssh => "SSH",
             Protocol::Vnc => "VNC",
+            Protocol::Local => t!("Locale", "Local"),
         }
+    }
+    /// Si collega a un altro computer (host, porta, credenziali, gateway)?
+    pub fn is_remote(self) -> bool {
+        self != Protocol::Local
     }
     pub fn index(self) -> usize {
         Self::ALL.iter().position(|&p| p == self).unwrap_or(0)
@@ -95,6 +103,11 @@ pub struct Connection {
     /// Solo SSH: programma che apre la sessione nel terminale integrato.
     #[serde(skip_serializing_if = "Launcher::is_default")]
     pub launcher: Launcher,
+    /// Solo terminale locale: shell da avviare. La cartella di partenza è `start_dir`, i comandi
+    /// iniziali `post_commands`; `launch` è la distribuzione (WSL) o la riga di comando
+    /// (personalizzata).
+    #[serde(skip_serializing_if = "LocalShell::is_default")]
+    pub shell: LocalShell,
     /// herdr: nome della sessione (facoltativo); personalizzato: modello del comando.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub launch: String,
@@ -212,14 +225,51 @@ impl Launcher {
     }
 }
 
+/// Shell di un terminale locale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalShell {
+    /// Windows PowerShell 5 (sempre presente).
+    #[default]
+    PowerShell,
+    /// PowerShell 7 (pwsh.exe).
+    Pwsh,
+    /// Prompt dei comandi.
+    Cmd,
+    /// Linux con WSL (wsl.exe).
+    Wsl,
+    /// Riga di comando a scelta (`launch`).
+    Custom,
+}
+
+impl LocalShell {
+    pub const ALL: [LocalShell; 5] = [LocalShell::PowerShell, LocalShell::Pwsh, LocalShell::Cmd, LocalShell::Wsl, LocalShell::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            LocalShell::PowerShell => "Windows PowerShell",
+            LocalShell::Pwsh => "PowerShell 7 (pwsh)",
+            LocalShell::Cmd => t!("Prompt dei comandi (cmd)", "Command Prompt (cmd)"),
+            LocalShell::Wsl => "WSL (Linux)",
+            LocalShell::Custom => t!("Comando personalizzato", "Custom command"),
+        }
+    }
+    fn is_default(&self) -> bool {
+        *self == LocalShell::PowerShell
+    }
+}
+
 impl Connection {
     pub fn new(protocol: Protocol) -> Self {
-        Connection {
+        let mut c = Connection {
             protocol,
             port: protocol.default_port(),
             redirect_clipboard: true,
             ..Default::default()
+        };
+        if protocol == Protocol::Local && crate::term::pwsh_path().is_some() {
+            c.shell = LocalShell::Pwsh;
         }
+        c
     }
 
     pub fn effective_port(&self) -> u16 {
@@ -235,8 +285,19 @@ impl Connection {
         self.source.starts_with("vc:")
     }
 
+    /// Indirizzo da mostrare: "host:porta", oppure la shell per un terminale locale.
+    pub fn address(&self) -> String {
+        if self.protocol == Protocol::Local {
+            return self.shell.label().to_string();
+        }
+        format!("{}:{}", self.host, self.effective_port())
+    }
+
     pub fn display_name(&self) -> String {
         if self.name.trim().is_empty() {
+            if self.protocol == Protocol::Local {
+                return t!("Terminale locale", "Local terminal").to_string();
+            }
             self.host.clone()
         } else {
             self.name.clone()

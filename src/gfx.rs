@@ -531,6 +531,8 @@ pub mod glyph {
     /// VNC (schermo remoto condiviso).
     pub const VNC: char = '\u{E8AF}';
     pub const TERMINAL: char = '\u{E756}';
+    /// Terminale locale ("Code": </>).
+    pub const LOCAL_TERM: char = '\u{E943}';
     pub const FOLDER: char = '\u{E8B7}';
     pub const FOLDER_OPEN: char = '\u{E838}';
     pub const CHEVRON_DOWN: char = '\u{E96E}';

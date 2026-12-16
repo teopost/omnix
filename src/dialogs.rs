@@ -5,7 +5,7 @@ use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::form::*;
-use crate::store::{Connection, Launcher, Protocol};
+use crate::store::{Connection, Launcher, LocalShell, Protocol};
 use crate::util::*;
 
 const ID_NAME: i32 = 100;
@@ -37,6 +37,13 @@ const ID_T_SCHEME: i32 = 120;
 const ID_T_FONT: i32 = 121;
 const ID_T_SIZE: i32 = 122;
 const TERM_IDS: (i32, i32, i32) = (ID_T_SCHEME, ID_T_FONT, ID_T_SIZE);
+// Terminale locale.
+const ID_SHELL: i32 = 141;
+const ID_LOCAL_ARG: i32 = 142;
+const ID_LOCAL_DIR: i32 = 143;
+const ID_LOCAL_DIRBTN: i32 = 144;
+const ID_LOCAL_CMDS: i32 = 145;
+const TERM_IDS_LOCAL: (i32, i32, i32) = (146, 147, 148);
 const ID_LAUNCHER: i32 = 123;
 const ID_LAUNCH: i32 = 124;
 const ID_POSTCMD: i32 = 125;
@@ -86,11 +93,47 @@ fn set_cue(h: HWND, text: &str) {
     send(h, EM_SETCUEBANNER, 1, t.0.as_ptr() as isize);
 }
 
-fn apply_proto(f: &Form, p: Protocol, g_rdp: usize, g_ssh: usize, g_rdp_cred: usize, g_vnc: usize) {
-    f.show_group(g_rdp, p == Protocol::Rdp);
-    f.show_group(g_rdp_cred, p == Protocol::Rdp);
-    f.show_group(g_ssh, p == Protocol::Ssh);
-    f.show_group(g_vnc, p == Protocol::Vnc);
+/// Gruppi della finestra di una connessione che dipendono dal protocollo.
+#[derive(Clone, Copy)]
+struct ProtoGroups {
+    rdp: usize,
+    rdp_cred: usize,
+    ssh: usize,
+    vnc: usize,
+    /// Host, porta, gateway (Generale) e credenziali: solo verso altri computer.
+    remote: usize,
+    cred_remote: usize,
+    /// Terminale locale: shell e cartella (Generale), credenziali, opzioni.
+    local: usize,
+    cred_local: usize,
+    local_opt: usize,
+}
+
+fn apply_proto(f: &Form, p: Protocol, g: ProtoGroups) {
+    f.show_group(g.rdp, p == Protocol::Rdp);
+    f.show_group(g.rdp_cred, p == Protocol::Rdp);
+    f.show_group(g.ssh, p == Protocol::Ssh);
+    f.show_group(g.vnc, p == Protocol::Vnc);
+    f.show_group(g.remote, p.is_remote());
+    f.show_group(g.cred_remote, p.is_remote());
+    f.show_group(g.local, !p.is_remote());
+    f.show_group(g.cred_local, !p.is_remote());
+    f.show_group(g.local_opt, !p.is_remote());
+}
+
+/// Campi del terminale locale secondo la shell.
+fn apply_shell(f: &Form, sh: LocalShell) {
+    f.enable(ID_LOCAL_ARG, matches!(sh, LocalShell::Wsl | LocalShell::Custom));
+    let cue = match sh {
+        LocalShell::Wsl => t!("distribuzione (vuoto = predefinita), es. Ubuntu", "distribution (empty = default), e.g. Ubuntu"),
+        LocalShell::Custom => t!("es. pwsh -NoExit -Command \"git status\"", "e.g. pwsh -NoExit -Command \"git status\""),
+        _ => "",
+    };
+    set_cue(f.item(ID_LOCAL_ARG), cue);
+    set_cue(
+        f.item(ID_LOCAL_DIR),
+        if sh == LocalShell::Wsl { t!("vuoto = home di Linux; anche /percorso o C:\\...", "empty = Linux home; also /path or C:\\...") } else { t!("vuoto = cartella dell'utente, es. C:\\Progetti\\sito", "empty = user folder, e.g. C:\\Projects\\site") },
+    );
 }
 
 /// Credenziali VNC (il server le chiede e non ce ne sono di salvate, oppure sono state
@@ -224,11 +267,19 @@ pub fn edit_connection(
     f.set_combo_icons(ID_GROUP, vec![Some(crate::gfx::glyph::FOLDER); group_refs.len()]);
     set_text(g, &conn.group);
     set_cue(g, t!("es. Clienti/ACME (vuoto = radice)", "e.g. Customers/ACME (empty = root)"));
-    f.row_combo(t!("Protocollo", "Protocol"), ID_PROTO, &["RDP (Windows)", "SSH (Linux)", t!("VNC (schermo condiviso)", "VNC (shared screen)")], conn.protocol.index(), false);
+    f.row_combo(
+        t!("Protocollo", "Protocol"),
+        ID_PROTO,
+        &["RDP (Windows)", "SSH (Linux)", t!("VNC (schermo condiviso)", "VNC (shared screen)"), t!("Terminale locale (questo PC)", "Local terminal (this PC)")],
+        conn.protocol.index(),
+        false,
+    );
     {
         use crate::gfx::glyph;
-        f.set_combo_icons(ID_PROTO, vec![Some(glyph::MONITOR), Some(glyph::TERMINAL), Some(glyph::VNC)]);
+        f.set_combo_icons(ID_PROTO, vec![Some(glyph::MONITOR), Some(glyph::TERMINAL), Some(glyph::VNC), Some(glyph::LOCAL_TERM)]);
     }
+    let y_proto = f.y();
+    let g_remote = f.begin_group();
     match conn.vm.as_ref().filter(|_| conn.is_synced()) {
         // VM di vCenter: si sceglie tra i suoi indirizzi (più schede di rete) e il nome DNS.
         Some(vm) => {
@@ -253,7 +304,7 @@ pub fn edit_connection(
     f.row_combo_s(t!("Gateway SSH", "SSH gateway"), ID_SSHGW, &gws.0, gws.1.iter().position(|&i| i == conn.ssh_gateway).unwrap_or(0));
     f.set_combo_icons(ID_SSHGW, gws.1.iter().map(|&i| (i != 0).then_some(crate::gfx::glyph::NETWORK)).collect());
     // Per Accendi (Wake-on-LAN); le VM di vCenter si accendono da vCenter.
-    if crate::commands::wol_applies(conn) {
+    if !(conn.is_synced() && conn.vm.is_some()) {
         let m = f.row_edit(t!("Indirizzo MAC", "MAC address"), ID_MAC, &conn.mac, 0);
         set_cue(m, t!("per Accendi (Wake-on-LAN), es. 00:11:22:AA:BB:CC", "for Power on (Wake-on-LAN), e.g. 00:11:22:AA:BB:CC"));
     }
@@ -264,11 +315,35 @@ pub fn edit_connection(
         ));
     }
     f.end_group();
+    let y_remote = f.y();
+    // Terminale locale, al posto di host e porta.
+    f.set_y(y_proto);
+    let g_local = f.begin_group();
+    let shells: Vec<String> = LocalShell::ALL.iter().map(|s| s.label().to_string()).collect();
+    f.row_combo_s("Shell", ID_SHELL, &shells, LocalShell::ALL.iter().position(|s| *s == conn.shell).unwrap_or(0));
+    let local_arg = if matches!(conn.shell, LocalShell::Wsl | LocalShell::Custom) { conn.launch.as_str() } else { "" };
+    f.row_edit(t!("Comando / distro", "Command / distro"), ID_LOCAL_ARG, local_arg, ES_AUTOHSCROLL as u32);
+    f.row_edit_button(t!("Cartella di partenza", "Start folder"), ID_LOCAL_DIR, if conn.protocol == Protocol::Local { &conn.start_dir } else { "" }, ID_LOCAL_DIRBTN);
+    f.note_line(t!(
+        "Si apre in una scheda di Omnix con l'account Windows con cui è avviato Omnix. Nella cartella valgono ~ e le %VARIABILI%; i comandi da eseguire all'avvio sono in Opzioni.",
+        "Opens in an Omnix tab with the Windows account Omnix runs as. The folder accepts ~ and %VARIABLES%; the commands to run at start are in Options."
+    ));
+    f.end_group();
+    f.set_y(y_remote.max(f.y()));
+    f.end_group();
     bottom = bottom.max(f.y());
 
     // --- Credenziali
     f.set_y(top);
     let p_cred = f.begin_group();
+    let g_cred_local = f.begin_group();
+    f.note_line(t!(
+        "Il terminale locale non usa credenziali: la shell parte con l'account Windows con cui è avviato Omnix.",
+        "The local terminal uses no credentials: the shell starts with the Windows account Omnix runs as."
+    ));
+    f.end_group();
+    f.set_y(top);
+    let g_cred_remote = f.begin_group();
     // 0 = Automatica (regole), 1 = elemento 1Password, 2 = credenziali proprie, 3.. = profili.
     let mut cred_items = vec![t!("Automatica (regole)", "Automatic (rules)").to_string(), t!("Elemento 1Password", "1Password item").to_string()];
     cred_items.extend(creds.0.iter().cloned());
@@ -304,6 +379,7 @@ pub fn edit_connection(
     let g_rdp_cred = f.begin_group();
     let d = f.row_edit(t!("Dominio", "Domain"), ID_DOMAIN, &conn.domain, 0);
     set_cue(d, t!("es. CONTOSO (facoltativo)", "e.g. CONTOSO (optional)"));
+    f.end_group();
     f.end_group();
     f.end_group();
     bottom = bottom.max(f.y());
@@ -364,6 +440,19 @@ pub fn edit_connection(
     f.section(t!("ASPETTO DEL TERMINALE", "TERMINAL APPEARANCE"));
     crate::termdlg::add_override_rows(&mut f, TERM_IDS, term, &conn.term);
     f.end_group();
+    let y_ssh = f.y();
+    f.set_y(top);
+    let g_local_opt = f.begin_group();
+    let lc = f.row_multiline(t!("Comandi all'avvio", "Commands at start"), ID_LOCAL_CMDS, if conn.protocol == Protocol::Local { &conn.post_commands } else { "" }, 4);
+    set_cue(lc, t!("uno per riga, es. git status", "one per line, e.g. git status"));
+    f.note_line(t!(
+        "Digitati uno alla volta quando compare il prompt della shell.",
+        "Typed one at a time once the shell prompt appears."
+    ));
+    f.section(t!("ASPETTO DEL TERMINALE", "TERMINAL APPEARANCE"));
+    crate::termdlg::add_override_rows(&mut f, TERM_IDS_LOCAL, term, &conn.term);
+    f.end_group();
+    f.set_y(y_ssh.max(f.y()));
     f.end_group();
     bottom = bottom.max(y_rdp).max(y_vnc).max(f.y());
 
@@ -378,7 +467,9 @@ pub fn edit_connection(
     f.buttons(t!("Salva", "Save"), W);
     f.fit_height(W);
     f.set_tab_pages(ID_TABS, vec![p_gen, p_cred, p_opt, p_notes]);
-    apply_proto(&f, conn.protocol, g_rdp, g_ssh, g_rdp_cred, g_vnc);
+    let pg = ProtoGroups { rdp: g_rdp, rdp_cred: g_rdp_cred, ssh: g_ssh, vnc: g_vnc, remote: g_remote, cred_remote: g_cred_remote, local: g_local, cred_local: g_cred_local, local_opt: g_local_opt };
+    apply_proto(&f, conn.protocol, pg);
+    apply_shell(&f, conn.shell);
     apply_cred(&f, cred_idx);
     // Utente, dominio e password: modificabili solo se si usano quelli della connessione
     // ("Utente e password propri", o "Automatica" quando nessuna regola decide). Negli altri casi
@@ -462,10 +553,10 @@ pub fn edit_connection(
     f.set_command(Box::new(move |f: &Form, id, code| match id {
         ID_PROTO if code == CBN_SELCHANGE => {
             let p = Protocol::from_index(f.combo_sel(ID_PROTO));
-            apply_proto(f, p, g_rdp, g_ssh, g_rdp_cred, g_vnc);
+            apply_proto(f, p, pg);
             // Aggiorna la porta se era quella predefinita di un altro protocollo.
             let port = f.text(ID_PORT);
-            if port.is_empty() || port == "3389" || port == "22" || port == "5900" {
+            if p.is_remote() && (port.is_empty() || port == "0" || port == "3389" || port == "22" || port == "5900") {
                 set_text(f.item(ID_PORT), &p.default_port().to_string());
             }
         }
@@ -498,11 +589,25 @@ pub fn edit_connection(
                 show_op(f, sel, &op2.borrow());
             }
         }
+        ID_SHELL if code == CBN_SELCHANGE => apply_shell(f, LocalShell::ALL[f.combo_sel(ID_SHELL).min(LocalShell::ALL.len() - 1)]),
+        ID_LOCAL_DIRBTN => {
+            if let Some(d) = crate::mainwin::pick_folder(f.hwnd, t!("Cartella di partenza", "Start folder")) {
+                set_text(f.item(ID_LOCAL_DIR), &d.display().to_string());
+            }
+        }
         ID_LAUNCHER if code == CBN_SELCHANGE => apply_launcher(f, Launcher::ALL[f.combo_sel(ID_LAUNCHER).min(2)]),
         ID_KEYBTN => {
             if let Some(path) = browse_key(f.hwnd) {
                 set_text(f.item(ID_KEY), &path);
             }
+        }
+        IDOK_ if Protocol::from_index(f.combo_sel(ID_PROTO)) == Protocol::Local => {
+            if LocalShell::ALL[f.combo_sel(ID_SHELL).min(LocalShell::ALL.len() - 1)] == LocalShell::Custom && f.text(ID_LOCAL_ARG).trim().is_empty() {
+                f.select_tab(ID_TABS, 0);
+                message_box(f.hwnd, t!("Scrivi il comando da avviare (Comando / distro).", "Enter the command to start (Command / distro)."), "Omnix", MB_ICONWARNING);
+                return;
+            }
+            f.close(IDOK_);
         }
         IDOK_ => {
             if f.text(ID_HOST).trim().is_empty() {
@@ -552,7 +657,7 @@ pub fn edit_connection(
     }
     c.port = f.text(ID_PORT).trim().parse().unwrap_or(c.protocol.default_port());
     c.description = f.text(ID_DESC).trim().to_string();
-    if crate::commands::wol_applies(conn) {
+    if !(conn.is_synced() && conn.vm.is_some()) {
         c.mac = crate::commands::parse_mac(&f.text(ID_MAC)).map(|m| crate::commands::format_mac(&m)).unwrap_or_default();
     }
     // Con i valori mostrati solo come informazione si salvano quelli propri messi da parte.
@@ -575,6 +680,21 @@ pub fn edit_connection(
     c.post_commands = f.text(ID_POSTCMD).replace("\r\n", "\n").trim().to_string();
     c.term = crate::termdlg::read_override(&f, TERM_IDS);
     c.notes = f.text(ID_NOTES).replace("\r\n", "\n");
+    if c.protocol == Protocol::Local {
+        // Niente host, porta, gateway né credenziali: si tengono i valori di prima (servono
+        // se si torna a un protocollo remoto) ma non si toccano password e profili.
+        c.host = conn.host.clone();
+        c.port = conn.port;
+        c.ssh_gateway = 0;
+        c.shell = LocalShell::ALL[f.combo_sel(ID_SHELL).min(LocalShell::ALL.len() - 1)];
+        c.launch = if matches!(c.shell, LocalShell::Wsl | LocalShell::Custom) { f.text(ID_LOCAL_ARG).trim().to_string() } else { String::new() };
+        c.start_dir = f.text(ID_LOCAL_DIR).trim().to_string();
+        c.post_commands = f.text(ID_LOCAL_CMDS).replace("\r\n", "\n").trim().to_string();
+        c.term = crate::termdlg::read_override(&f, TERM_IDS_LOCAL);
+        c.launcher = Launcher::Ssh;
+        c.persist = Default::default();
+        return Some((c, PasswordChange::Keep));
+    }
     match f.combo_sel(ID_CRED) {
         // Automatica: decide la prima regola che corrisponde, altrimenti utente e password qui.
         0 => {

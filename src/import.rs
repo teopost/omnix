@@ -234,6 +234,8 @@ pub fn import_rdm(path: &str, root: &str) -> Result<RdmImport, String> {
                 c.port = text_of(e, "VNC/Port").parse::<u16>().ok().or(Some(p)).filter(|&p| p != 0 && p != 5900).unwrap_or(0);
                 (text_of(e, "VNC/MsUser"), has(e, "VNC/SafePassword") || has(e, "VNC/MsSafePassword"))
             }
+            // Da RDM non arrivano terminali locali.
+            Protocol::Local => continue,
         };
         if c.host.is_empty() {
             *out.skipped.entry(t!("senza host", "no host").to_string()).or_default() += 1;
@@ -362,6 +364,7 @@ pub fn apply_rdm_csv(imp: &mut RdmImport, path: &str) -> Result<CsvMatch, String
             Protocol::Rdp => Cat::Rdp,
             Protocol::Ssh => Cat::Ssh,
             Protocol::Vnc => Cat::Vnc,
+            Protocol::Local => continue,
         };
         let Some(cands) = rows_by_key.get(&c.key) else { continue };
         let row = cands

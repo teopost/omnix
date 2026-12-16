@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::session::{notify_main, SessionEvent};
-use crate::store::{Connection, Launcher, Persist};
+use crate::store::{Connection, Launcher, LocalShell, Persist, Protocol};
 use crate::util::*;
 
 const WM_TERM_DIRTY: u32 = WM_APP + 10;
@@ -188,8 +188,85 @@ fn quote_arg(a: &str) -> String {
     s
 }
 
-/// Riga di comando che apre la connessione nel terminale (ssh, herdr o comando personalizzato).
+/// PowerShell 7 installato (pwsh.exe), se c'è.
+pub fn pwsh_path() -> Option<String> {
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+    let la = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    [format!("{pf}\\PowerShell\\7\\pwsh.exe"), format!("{pf}\\PowerShell\\7-preview\\pwsh.exe"), format!("{la}\\Microsoft\\WindowsApps\\pwsh.exe")]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+}
+
+/// Sostituisce le %VARIABILI% d'ambiente che esistono (le altre restano com'erano).
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('%') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('%') {
+            Some(j) if j > 0 => match std::env::var(&after[..j]) {
+                Ok(v) => {
+                    out.push_str(&v);
+                    rest = &after[j + 1..];
+                }
+                Err(_) => {
+                    out.push('%');
+                    rest = after;
+                }
+            },
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Cartella di partenza di un terminale locale, con ~ e %VARIABILI% espanse (vuota = cartella
+/// dell'utente).
+pub fn local_dir(c: &Connection) -> String {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let d = expand_env(c.start_dir.trim());
+    if d.is_empty() || d == "~" {
+        return home;
+    }
+    match d.strip_prefix("~\\").or_else(|| d.strip_prefix("~/")) {
+        Some(r) => format!("{home}\\{r}"),
+        None => d,
+    }
+}
+
+/// Riga di comando di un terminale locale.
+pub fn local_command_line(c: &Connection) -> String {
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    match c.shell {
+        LocalShell::PowerShell => format!("{} -NoLogo", quote_arg(&format!("{sys}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))),
+        LocalShell::Pwsh => format!("{} -NoLogo", quote_arg(&pwsh_path().unwrap_or_else(|| "pwsh.exe".into()))),
+        LocalShell::Cmd => quote_arg(&format!("{sys}\\System32\\cmd.exe")),
+        LocalShell::Wsl => {
+            let mut cmd = String::from("wsl.exe");
+            if !c.launch.trim().is_empty() {
+                cmd.push_str(&format!(" -d {}", quote_arg(c.launch.trim())));
+            }
+            // WSL accetta sia percorsi Linux sia di Windows; senza cartella, la home Linux.
+            let d = c.start_dir.trim();
+            let d = if d.is_empty() { "~".to_string() } else if d.starts_with('~') || d.starts_with('/') { d.to_string() } else { local_dir(c) };
+            cmd.push_str(&format!(" --cd {}", quote_arg(&d)));
+            cmd
+        }
+        LocalShell::Custom => expand_template(c, &c.launch),
+    }
+}
+
+/// Riga di comando che apre la connessione nel terminale (ssh, herdr, comando personalizzato o
+/// shell locale).
 pub fn ssh_command_line(c: &Connection) -> String {
+    if c.protocol == Protocol::Local {
+        return local_command_line(c);
+    }
     match c.launcher {
         Launcher::Ssh => format!("{} {} {}", quote_arg(&find_ssh()), ssh_options(c), quote_arg(&ssh_target(c))),
         Launcher::Herdr => {
@@ -842,7 +919,7 @@ impl TermSession {
     /// Testo per la barra di stato: persistenza attiva, programma e sessione (None se la
     /// connessione non è OpenSSH, dove la persistenza non si applica).
     pub fn persist_status(&self) -> Option<String> {
-        if self.conn.launcher != Launcher::Ssh {
+        if self.conn.launcher != Launcher::Ssh || self.conn.protocol == Protocol::Local {
             return None;
         }
         let Some(name) = &self.tmux else { return Some(t!("Persistenza: no", "Persistence: off").to_string()) };
@@ -1078,6 +1155,18 @@ impl TermSession {
                 (None, None) => ssh_command_line(&self.conn),
             };
             let mut cmd = w(&line);
+            // Terminale locale: si parte dalla cartella scelta (WSL la riceve con --cd).
+            let mut dir_note = None;
+            let cwd = (self.conn.protocol == Protocol::Local && self.conn.shell != LocalShell::Wsl).then(|| {
+                let d = local_dir(&self.conn);
+                if std::path::Path::new(&d).is_dir() {
+                    d
+                } else {
+                    dir_note = Some(d);
+                    std::env::var("USERPROFILE").unwrap_or_default()
+                }
+            });
+            let cwd_w = cwd.as_deref().map(w);
             let mut pi = PROCESS_INFORMATION::default();
             let r = CreateProcessW(
                 PCWSTR::null(),
@@ -1087,7 +1176,7 @@ impl TermSession {
                 false,
                 EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
                 None,
-                PCWSTR::null(),
+                cwd_w.as_ref().map(|d| d.pcwstr()).unwrap_or(PCWSTR::null()),
                 &si.StartupInfo,
                 &mut pi,
             );
@@ -1102,6 +1191,12 @@ impl TermSession {
                 return Err(e);
             }
             let _ = CloseHandle(pi.hThread);
+            if let Some(d) = dir_note {
+                self.feed_local(&tf!(
+                    "\x1b[33mCartella «{d}» non trovata: si parte dalla cartella dell'utente.\x1b[0m\r\n",
+                    "\x1b[33mFolder \"{d}\" not found: starting from the user folder.\x1b[0m\r\n"
+                ));
+            }
 
             *self.input.lock().unwrap() = Some(SendHandle(in_w.0 as isize));
 
@@ -2571,6 +2666,30 @@ pub fn askpass_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_terminal() {
+        let home = std::env::var("USERPROFILE").unwrap();
+        let mut c = Connection::new(Protocol::Local);
+        c.shell = LocalShell::Cmd;
+        assert!(local_command_line(&c).to_lowercase().ends_with("cmd.exe"));
+        assert_eq!(local_dir(&c), home);
+        c.start_dir = "~\\src".into();
+        assert_eq!(local_dir(&c), format!("{home}\\src"));
+        c.start_dir = "%USERPROFILE%\\x %NON_ESISTE_OMNIX%".into();
+        assert_eq!(local_dir(&c), format!("{home}\\x %NON_ESISTE_OMNIX%"));
+        c.shell = LocalShell::Wsl;
+        c.launch = "Ubuntu".into();
+        c.start_dir = "/var/www".into();
+        assert_eq!(local_command_line(&c), "wsl.exe -d Ubuntu --cd /var/www");
+        c.start_dir.clear();
+        c.launch.clear();
+        assert_eq!(local_command_line(&c), "wsl.exe --cd ~");
+        c.shell = LocalShell::Custom;
+        c.launch = "pwsh -NoExit -Command \"git status\"".into();
+        assert_eq!(ssh_command_line(&c), c.launch);
+        assert_eq!(c.address(), LocalShell::Custom.label());
+    }
 
     #[test]
     fn dir_from_title() {

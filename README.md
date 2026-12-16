@@ -5,7 +5,8 @@
 **🇬🇧 English** - Omnix is a native, lightweight **RDP and SSH connection manager for Windows**
 (Rust + Win32, Direct2D/DirectWrite, a single 2 MB executable). Remote desktops and SSH terminals
 live in tabs; VMs sync from vCenter; rules assign the right credentials (Windows Credential Manager
-or 1Password); custom commands and Wake-on-LAN from the connection menu; Alt+Space quick search, detachable tabs, auto-hide panel, command-done
+or 1Password); custom commands and Wake-on-LAN from the connection menu; local terminals
+(PowerShell, cmd, WSL) that open in a chosen folder and run startup commands; Alt+Space quick search, detachable tabs, auto-hide panel, command-done
 notifications. The UI is available in **English and Italian** (follows Windows, or Settings ›
 Options › Language). Website: **https://teopost.github.io/omnix/**
 
@@ -35,6 +36,9 @@ icona sul desktop e avvio con Windows. La disinstallazione lascia i dati in `%AP
 - Cartelle annidate, ricerca istantanea, connessione rapida (`utente@host` → SSH, `host` → RDP).
 - **Comandi dal menu della connessione** (spazio disco, CPU, ping, riavvio…), personalizzabili,
   e **Accendi (Wake-on-LAN)**: vedi [Comandi e Wake-on-LAN](#comandi-e-wake-on-lan).
+- **Terminale locale**: PowerShell, cmd, WSL o un comando a scelta di questo PC in una scheda,
+  nella cartella indicata e con i comandi da eseguire all'avvio: vedi
+  [Terminale locale](#terminale-locale).
 - Dashboard con la scheda della connessione o della cartella selezionata.
 - Tema scuro/chiaro (segue il sistema), importazione da Remote Desktop Manager (`.rdm`) e da CSV.
 
@@ -216,6 +220,28 @@ manca la voce è grigia con la scritta «MAC mancante». Il pacchetto magico va 
 rete locale e a quello della rete /24 dell'host (passa i router solo se permettono il directed
 broadcast); con più connessioni selezionate le accende tutte. Non compare sulle VM di vCenter.
 
+## Terminale locale
+
+Una "connessione" che apre una shell di questo PC in una scheda di Omnix, invece di collegarsi a un
+altro computer: comoda per tenere a portata di clic le cartelle di lavoro (un progetto, un
+repository) insieme alle connessioni. Si crea da + › **Nuovo terminale locale…** (o scegliendo
+Protocollo › *Terminale locale* nell'editor di una connessione).
+
+- **Shell**: Windows PowerShell, PowerShell 7 (`pwsh`, proposta se installata), Prompt dei
+  comandi (`cmd`), **WSL** (in *Comando / distro* la distribuzione, vuoto = predefinita) oppure
+  **Comando personalizzato** (qualunque riga di comando, es.
+  `pwsh -NoExit -Command "git status"`).
+- **Cartella di partenza**: la cartella in cui si apre la shell (pulsante «…» per sceglierla);
+  valgono `~` e le `%VARIABILI%`, vuota = cartella dell'utente. Per WSL anche un percorso Linux
+  (`/var/www`); vuota = home di Linux.
+- **Comandi all'avvio** (Opzioni): uno per riga, digitati quando compare il prompt, es.
+  `git pull` e `code .`.
+- **Aspetto del terminale** (colori, font, dimensione) come per SSH.
+
+La shell parte con l'account Windows con cui è avviato Omnix: niente host, credenziali né gateway.
+**Client esterno** apre la stessa shell in Windows Terminal (o in una console). Dal menu
+Comandi compaiono solo i comandi «su questo PC» che non usano host, porta o utente.
+
 ## Spazi di lavoro
 
 Uno spazio di lavoro è un gruppo di connessioni da aprire tutte insieme (es. «Cliente X -
@@ -233,8 +259,11 @@ migrazione»). Compaiono nella sezione «Spazi di lavoro» in cima al pannello.
 - **Gestirlo**: selezionandolo, la Dashboard mostra le connessioni (con la ✕ per toglierle) e i
   pulsanti Aggiorna con le sessioni aperte, Rinomina, Elimina.
 - **Ultima sessione**: alla chiusura Omnix ricorda le sessioni aperte. Si riaprono con un clic,
-  oppure da sole all'avvio con Impostazioni › Opzioni › Sessioni › «Riapri all'avvio le sessioni aperte alla chiusura» (non quando Omnix
-  parte nascosto nell'area di notifica con Windows).
+  oppure da sole all'avvio: spunta «Riapri queste sessioni al prossimo avvio» nella domanda di
+  chiusura («Ci sono N sessioni aperte…»), oppure Impostazioni › Opzioni › Sessioni › «Riapri
+  all'avvio le sessioni aperte alla chiusura» (è la stessa preferenza). All'avvio Omnix chiede
+  prima conferma («Riaprirle?»); con «No» restano in «Ultima sessione». Non vale quando Omnix
+  parte nascosto nell'area di notifica con Windows.
 - **Cartelle**: tasto destro sull'intestazione «Spazi di lavoro» (o su uno spazio di lavoro, o su
   una cartella) › «Nuova cartella…», anche con sottocartelle. Trascina uno spazio di lavoro su una
   cartella per spostarlo, sull'intestazione per toglierlo dalle cartelle, oppure fra due spazi di

@@ -1679,3 +1679,32 @@ pub fn message(owner: HWND, text: &str, title: &str, flags: MESSAGEBOX_STYLE) ->
     let r = f.run_modal(owner, f.hwnd);
     MESSAGEBOX_RESULT(r)
 }
+
+/// Domanda Sì/No con una casella di spunta sotto il testo (es. "Riapri queste sessioni al
+/// prossimo avvio"). Restituisce il pulsante scelto (Esc = No) e lo stato della casella.
+pub fn confirm_check(owner: HWND, text: &str, title: &str, check_text: &str, checked: bool) -> (MESSAGEBOX_RESULT, bool) {
+    const W: i32 = 460;
+    const ID_CHECK: i32 = 100;
+    let c = pal();
+    let buttons = [(IDYES.0, t!("Sì", "Yes")), (IDNO.0, "No")];
+    let mut f = Form::new(owner, title, W, 200);
+    f.y = 24.0;
+    f.paragraph(text, Some((glyph::QUESTION, c.accent)));
+    // Casella allineata al testo del paragrafo (che parte dopo l'icona).
+    f.label_w = 50.0;
+    f.y -= 10.0;
+    f.row_check(check_text, ID_CHECK, checked);
+    f.y += 6.0;
+    f.buttons_custom(&buttons, W);
+    f.fit_height(W);
+    f.set_command(Box::new(move |f: &Form, id, _code| match id {
+        ID_CHECK => {}
+        IDCANCEL_ => f.close(IDNO.0),
+        _ => f.close(id),
+    }));
+    if let Some(i) = f.widgets.iter().position(|w| matches!(w.kind, Kind::Button { .. }) && w.id == IDYES.0) {
+        f.focus.set(Some(i));
+    }
+    let r = f.run_modal(owner, f.hwnd);
+    (MESSAGEBOX_RESULT(r), f.checked(ID_CHECK))
+}

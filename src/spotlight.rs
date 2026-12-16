@@ -287,6 +287,7 @@ impl State {
                         Protocol::Rdp => c.rdp,
                         Protocol::Ssh => c.ssh,
                         Protocol::Vnc => c.vnc,
+                        Protocol::Local => c.local,
                     }
                 };
                 let b = R::new(r.x + 12.0, r.y + 8.0, 32.0, 32.0);
@@ -296,6 +297,7 @@ impl State {
                     Protocol::Rdp => glyph::MONITOR,
                     Protocol::Ssh => glyph::TERMINAL,
                     Protocol::Vnc => glyph::VNC,
+                    Protocol::Local => glyph::LOCAL_TERM,
                 };
                 p.icon(g, b, Font::Icon, col);
                 p.text(&e.name, R::new(r.x + 56.0, r.y + 5.0, r.w - 200.0, 22.0), Font::BodyBold, if e.dim { c.text_dim } else { c.text }, Align::Left);
