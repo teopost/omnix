@@ -78,6 +78,9 @@ final class AppModel: ObservableObject {
     @Published var tabs: [SessionTab] = []
     @Published var activeTab: UUID?
     @Published var editing: Conn?
+    /// Gateway e profilo di credenziali aperti in una finestra ("Proprietà…").
+    @Published var editingGateway: Gateway?
+    @Published var editingCredential: CredView?
     @Published var errorText: String?
     @Published var gateways: [Gateway] = []
     @Published var workspaces: [Workspace] = []

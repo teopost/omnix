@@ -23,11 +23,15 @@ struct CredView: Codable, Identifiable, Hashable {
 struct CredentialDetail: View {
     @EnvironmentObject var model: AppModel
     let cred: CredView
+    /// Aperto con "Proprietà…": Salva chiude la finestra, c'è Annulla.
+    var inSheet = false
+    @Environment(\.dismiss) private var dismiss
     @State private var draft: CredView
     @State private var password = ""
 
-    init(cred: CredView) {
+    init(cred: CredView, inSheet: Bool = false) {
         self.cred = cred
+        self.inSheet = inSheet
         _draft = State(initialValue: cred)
     }
 
@@ -63,8 +67,9 @@ struct CredentialDetail: View {
             }
             .formStyle(.grouped)
             HStack {
-                Button(L("Elimina", "Delete"), role: .destructive) { model.deleteCredential(cred) }
+                Button(L("Elimina", "Delete"), role: .destructive) { if inSheet { dismiss() }; model.deleteCredential(cred) }
                 Spacer()
+                if inSheet { Button(L("Annulla", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction) }
                 Button(L("Salva", "Save")) { save() }.keyboardShortcut("s").disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding()
@@ -80,6 +85,7 @@ struct CredentialDetail: View {
         password = ""
         model.reload()
         model.notify(L("Profilo «\(draft.name)» salvato.", "Profile \"\(draft.name)\" saved."))
+        if inSheet { dismiss() }
     }
 }
 

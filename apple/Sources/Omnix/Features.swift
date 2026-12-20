@@ -607,13 +607,17 @@ struct QuickConnectField: View {
 struct GatewayDetail: View {
     @EnvironmentObject var model: AppModel
     let gateway: Gateway
+    /// Aperto con "Proprietà…": Salva chiude la finestra, c'è Annulla.
+    var inSheet = false
+    @Environment(\.dismiss) private var dismiss
     @State private var g: Gateway
     @State private var port = ""
     @State private var password = ""
     @State private var clearPassword = false
 
-    init(gateway: Gateway) {
+    init(gateway: Gateway, inSheet: Bool = false) {
         self.gateway = gateway
+        self.inSheet = inSheet
         _g = State(initialValue: gateway)
         _port = State(initialValue: gateway.port == 0 ? "" : String(gateway.port))
     }
@@ -660,8 +664,9 @@ struct GatewayDetail: View {
             }
             .formStyle(.grouped)
             HStack {
-                Button(L("Elimina", "Delete"), role: .destructive) { model.deleteGateway(gateway) }
+                Button(L("Elimina", "Delete"), role: .destructive) { if inSheet { dismiss() }; model.deleteGateway(gateway) }
                 Spacer()
+                if inSheet { Button(L("Annulla", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction) }
                 Button(L("Salva", "Save")) { save() }.keyboardShortcut("s").disabled(g.host.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding()
@@ -688,6 +693,7 @@ struct GatewayDetail: View {
         clearPassword = false
         model.reload()
         model.notify(L("Gateway «\(g.name)» salvato.", "Gateway \"\(g.name)\" saved."))
+        if inSheet { dismiss() }
     }
 }
 

@@ -4,6 +4,20 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
 
+    private var selectedGateway: Gateway? {
+        guard model.selection.count == 1, let id = model.selection.first, id.hasPrefix("g:") else { return nil }
+        return model.gateway(UInt64(id.dropFirst(2)))
+    }
+    private var selectedCredential: CredView? {
+        guard model.selection.count == 1, let id = model.selection.first, id.hasPrefix("k:") else { return nil }
+        return model.credentials.first { "k:\($0.id)" == id }
+    }
+    private func editSelection() {
+        if let c = model.selectedConn { model.editing = c }
+        else if let g = selectedGateway { model.editingGateway = g }
+        else if let c = selectedCredential { model.editingCredential = c }
+    }
+
     var body: some View {
         NavigationSplitView {
             Sidebar()
@@ -30,11 +44,11 @@ struct ContentView: View {
                     Label(L("Nuovo", "New"), systemImage: "plus")
                 }
                 .help(L("Nuova connessione, cartella, spazio di lavoro…", "New connection, folder, workspace…"))
-                Button { if let c = model.selectedConn { model.editing = c } } label: {
+                Button { editSelection() } label: {
                     Label(L("Modifica", "Edit"), systemImage: "slider.horizontal.3")
                 }
-                .help(L("Proprietà della connessione", "Connection properties"))
-                .disabled(model.selectedConn == nil)
+                .help(L("Proprietà", "Properties"))
+                .disabled(model.selectedConn == nil && selectedGateway == nil && selectedCredential == nil)
                 Button { model.paletteOpen = true } label: {
                     Label(L("Ricerca rapida", "Quick search"), systemImage: "magnifyingglass")
                 }
@@ -43,6 +57,12 @@ struct ContentView: View {
         }
         .sheet(item: $model.editing) { c in
             EditorView(conn: c).environmentObject(model)
+        }
+        .sheet(item: $model.editingGateway) { g in
+            GatewayDetail(gateway: g, inSheet: true).environmentObject(model).frame(width: 560, height: 560)
+        }
+        .sheet(item: $model.editingCredential) { c in
+            CredentialDetail(cred: c, inSheet: true).environmentObject(model).frame(width: 560, height: 520)
         }
         .sheet(isPresented: $model.paletteOpen) {
             QuickPalette().environmentObject(model)
@@ -252,8 +272,12 @@ struct Sidebar: View {
             Divider()
             Button(L("Elimina…", "Delete…"), role: .destructive) { model.deleteWorkspace(w) }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("g:"), let g = model.gateway(UInt64(id.dropFirst(2))) {
+            Button(L("Proprietà…", "Properties…")) { model.editingGateway = g }
+            Divider()
             Button(L("Elimina gateway…", "Delete gateway…"), role: .destructive) { model.deleteGateway(g) }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == id }) {
+            Button(L("Proprietà…", "Properties…")) { model.editingCredential = c }
+            Divider()
             Button(L("Elimina profilo…", "Delete profile…"), role: .destructive) { model.deleteCredential(c) }
         } else if !conns.isEmpty {
             connMenu(conns)
