@@ -84,6 +84,8 @@ final class AppModel: ObservableObject {
     @Published var errorText: String?
     @Published var gateways: [Gateway] = []
     @Published var workspaces: [Workspace] = []
+    /// «Ultima sessione»: le schede aperte all'ultima chiusura (come su Windows), da riaprire.
+    @Published var lastSession: Workspace?
     @Published var credentials: [CredView] = []
     /// Messaggio breve in basso (Wake-on-LAN, salvataggi).
     @Published var toast: String?
@@ -145,6 +147,12 @@ final class AppModel: ObservableObject {
         gateways = (try? Core.action("gw.list", key: "gateways", as: [Gateway].self).get()) ?? []
         workspaces = ((try? Core.action("ws.list", key: "workspaces", as: [Workspace].self).get()) ?? [])
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if case .success(let r) = Core.action("session.last"), let ids = (r["items"] as? [NSNumber])?.map(\.uint64Value), !ids.isEmpty {
+            lastSession = Workspace(id: Workspace.lastID, name: L("Ultima sessione", "Last session"), folder: "", favorite: false,
+                                    active: (r["active"] as? NSNumber)?.uint64Value ?? 0, last_used: 0, items: ids)
+        } else {
+            lastSession = nil
+        }
         credentials = ((try? Core.action("cred.list", key: "credentials", as: [CredView].self).get()) ?? [])
             .sorted { "\($0.folder)/\($0.name)".localizedStandardCompare("\($1.folder)/\($1.name)") == .orderedAscending }
     }

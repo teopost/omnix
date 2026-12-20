@@ -144,6 +144,10 @@ struct Workspace: Codable, Identifiable, Hashable {
     var active: UInt64
     var last_used: UInt64
     var items: [UInt64]
+
+    /// Id di «Ultima sessione» (come LAST_WS su Windows).
+    static let lastID = UInt64.max
+    var isLast: Bool { id == Workspace.lastID }
 }
 
 /// Comando personalizzato (menu Comandi).

@@ -161,12 +161,13 @@ struct Sidebar: View {
             }
         }
         Section(isExpanded: model.sectionExpanded(SectionKey.workspaces)) {
+            if let l = model.lastSession { WorkspaceRow(workspace: l).tag("w:\(l.id)") }
             ForEach(model.workspaces) { w in WorkspaceRow(workspace: w).tag("w:\(w.id)") }
             if model.workspaces.isEmpty {
                 Hint(text: L("Salva le schede aperte come spazio di lavoro", "Save the open tabs as a workspace"))
             }
         } header: {
-            SectionHeader(title: L("Spazi di lavoro", "Workspaces"), glyph: .grid, color: WinPalette.accent, count: model.workspaces.count) {
+            SectionHeader(title: L("Spazi di lavoro", "Workspaces"), glyph: .grid, color: WinPalette.accent, count: model.workspaces.count + (model.lastSession == nil ? 0 : 1)) {
                 Button(L("Nuovo con le schede aperte…", "New with the open tabs…")) { model.newWorkspace() }
             }
         }
@@ -244,7 +245,7 @@ struct Sidebar: View {
     private func deleteSelection() {
         if let f = model.selectedFolder { model.deleteFolder(f); return }
         if model.selection.count == 1, let id = model.selection.first {
-            if let w = model.workspace(AppModel.wsID(id)) { model.deleteWorkspace(w); return }
+            if let w = model.workspace(AppModel.wsID(id)) { if !w.isLast { model.deleteWorkspace(w) }; return }
             if id.hasPrefix("g:"), let g = model.gateway(UInt64(id.dropFirst(2))) { model.deleteGateway(g); return }
             if id.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == id }) { model.deleteCredential(c); return }
         }
@@ -263,6 +264,7 @@ struct Sidebar: View {
         } else if ids.count == 1, let id = ids.first, let w = model.workspace(AppModel.wsID(id)) {
             Button(L("Apri", "Open")) { model.openWorkspace(w) }
             Button(L("Apri chiudendo le altre sessioni", "Open closing the other sessions")) { model.openWorkspace(w, closeOthers: true) }
+            if !w.isLast {
             Button(L("Aggiorna con le schede aperte", "Update with the open tabs")) { model.updateWorkspace(w) }.disabled(model.openConnIDs.isEmpty)
             Divider()
             Button(L("Rinomina…", "Rename…")) { model.renameWorkspace(w) }
@@ -271,6 +273,7 @@ struct Sidebar: View {
             }
             Divider()
             Button(L("Elimina…", "Delete…"), role: .destructive) { model.deleteWorkspace(w) }
+            }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("g:"), let g = model.gateway(UInt64(id.dropFirst(2))) {
             Button(L("Proprietà…", "Properties…")) { model.editingGateway = g }
             Divider()
@@ -471,7 +474,7 @@ struct WorkspaceRow: View {
     var body: some View {
         let open = workspace.items.filter { model.openCount($0) > 0 }.count
         HStack(spacing: 7) {
-            GlyphView(glyph: .grid, color: WinPalette.accent)
+            GlyphView(glyph: workspace.isLast ? .history : .grid, color: WinPalette.accent)
             Text(workspace.name).lineLimit(1)
             Spacer(minLength: 4)
             if open > 0 { Circle().fill(.green).frame(width: 5, height: 5) }

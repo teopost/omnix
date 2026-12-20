@@ -215,7 +215,7 @@ extension AppModel {
 
     // MARK: spazi di lavoro
 
-    func workspace(_ id: UInt64?) -> Workspace? { workspaces.first { $0.id == id } }
+    func workspace(_ id: UInt64?) -> Workspace? { id == Workspace.lastID ? lastSession : workspaces.first { $0.id == id } }
 
     /// Connessioni delle schede aperte (una volta sola, nell'ordine delle schede).
     var openConnIDs: [UInt64] {
@@ -316,6 +316,16 @@ extension AppModel {
         let active = (r["active"] as? NSNumber)?.uint64Value ?? 0
         guard !ids.isEmpty else { return }
         DispatchQueue.main.async {
+            // Come su Windows: si chiede. "No" non cancella nulla (restano in «Ultima sessione»).
+            let n = ids.count
+            let a = NSAlert()
+            a.messageText = n == 1 ? L("All'ultima chiusura era aperta una sessione. Riaprirla?", "One session was open when Omnix was last closed. Reopen it?")
+                : L("All'ultima chiusura erano aperte \(n) sessioni. Riaprirle?", "\(n) sessions were open when Omnix was last closed. Reopen them?")
+            a.informativeText = ids.compactMap { self.conn($0)?.name }.joined(separator: ", ")
+            a.addButton(withTitle: L("Riapri", "Reopen"))
+            a.addButton(withTitle: L("No", "No"))
+            NSApp.activate(ignoringOtherApps: true)
+            guard a.runModal() == .alertFirstButtonReturn else { return }
             for c in ids.compactMap({ self.conn($0) }) { self.open(c) }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 if let t = self.tabs.first(where: { $0.connID == active }) { self.activeTab = t.id }
@@ -820,11 +830,14 @@ struct WorkspaceDashboard: View {
     var body: some View {
         let conns = workspace.items.compactMap { model.conn($0) }
         VStack(spacing: 0) {
-            DetailHeader(glyph: .grid, color: WinPalette.accent, title: workspace.name,
-                         subtitle: L("Spazio di lavoro · \(conns.count) connessioni", "Workspace · \(conns.count) connections")) {
+            DetailHeader(glyph: workspace.isLast ? .history : .grid, color: WinPalette.accent, title: workspace.name,
+                         subtitle: workspace.isLast ? L("Sessioni aperte all'ultima chiusura · \(conns.count)", "Sessions open at the last exit · \(conns.count)")
+                             : L("Spazio di lavoro · \(conns.count) connessioni", "Workspace · \(conns.count) connections")) {
                 Button { model.openWorkspace(workspace) } label: { Label(L("Apri", "Open"), systemImage: "play.fill") }
                     .keyboardShortcut(.defaultAction).disabled(conns.isEmpty)
-                Menu {
+                if workspace.isLast {
+                    Button(L("Apri chiudendo le altre sessioni", "Open closing the other sessions")) { model.openWorkspace(workspace, closeOthers: true) }
+                } else { Menu {
                     Button(L("Apri chiudendo le altre sessioni", "Open closing the other sessions")) { model.openWorkspace(workspace, closeOthers: true) }
                     Button(L("Aggiorna con le schede aperte", "Update with the open tabs")) { model.updateWorkspace(workspace) }
                         .disabled(model.openConnIDs.isEmpty)
@@ -836,7 +849,7 @@ struct WorkspaceDashboard: View {
                     Divider()
                     Button(L("Elimina…", "Delete…"), role: .destructive) { model.deleteWorkspace(workspace) }
                 } label: { Image(systemName: "ellipsis.circle") }
-                    .menuIndicator(.hidden).fixedSize()
+                    .menuIndicator(.hidden).fixedSize() }
             }
             if conns.isEmpty {
                 ContentUnavailableView(L("Nessuna connessione", "No connections"), systemImage: "square.stack.3d.up",
