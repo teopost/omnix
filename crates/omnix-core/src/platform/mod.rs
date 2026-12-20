@@ -6,7 +6,24 @@ use std::path::PathBuf;
 #[cfg(windows)]
 pub mod win;
 
+pub mod crypto;
 pub mod secrets;
+
+/// Ora locale (ore, minuti, secondi), per i registri diagnostici.
+pub fn local_time_hms() -> (u16, u16, u16) {
+    #[cfg(windows)]
+    {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        (t.wHour, t.wMinute, t.wSecond)
+    }
+    #[cfg(not(windows))]
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        (tm.tm_hour as u16, tm.tm_min as u16, tm.tm_sec as u16)
+    }
+}
 
 /// Cartella di Omnix su questo computer: dati (se non se ne sceglie un'altra), cache e registri.
 /// - Windows: `%APPDATA%\Omnix`

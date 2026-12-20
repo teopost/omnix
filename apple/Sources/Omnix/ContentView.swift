@@ -52,6 +52,11 @@ struct Sidebar: View {
         .contextMenu(forSelectionType: String.self) { ids in
             if let id = ids.first, let c = connection(id) {
                 Button(L("Connetti", "Connect")) { model.open(c) }
+                if c.protocol == .rdp {
+                    Button(L("Apri in Windows App", "Open in Windows App")) { model.openExternal(c) }
+                } else if c.protocol == .vnc {
+                    Button(L("Apri in Condivisione schermo", "Open in Screen Sharing")) { model.openExternal(c) }
+                }
                 Button(L("Modifica…", "Edit…")) { model.editing = c }
                 Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
                     model.toggleFavorite(c)
@@ -117,7 +122,9 @@ struct Detail: View {
             }
             ZStack {
                 ForEach(model.tabs) { t in
-                    TerminalHost(view: t.view)
+                    Group {
+                        if let r = t as? RemoteTab { RemoteTabView(tab: r) } else { SessionHost(view: t.hostView) }
+                    }
                         .opacity(t.id == model.activeTab ? 1 : 0)
                         .allowsHitTesting(t.id == model.activeTab)
                 }
@@ -150,7 +157,7 @@ struct TabStrip: View {
 
 struct TabButton: View {
     @EnvironmentObject var model: AppModel
-    @ObservedObject var tab: TermTab
+    @ObservedObject var tab: SessionTab
 
     var body: some View {
         let active = tab.id == model.activeTab
@@ -165,18 +172,9 @@ struct TabButton: View {
         .contentShape(Rectangle())
         .onTapGesture {
             model.activeTab = tab.id
-            tab.view.window?.makeFirstResponder(tab.view)
+            tab.focus()
         }
     }
-}
-
-struct TerminalHost: NSViewRepresentable {
-    let view: LocalProcessTerminalView
-    func makeNSView(context: Context) -> LocalProcessTerminalView {
-        DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
-        return view
-    }
-    func updateNSView(_ nsView: LocalProcessTerminalView, context: Context) {}
 }
 
 struct Dashboard: View {
@@ -206,11 +204,6 @@ struct Dashboard: View {
                 }
                 if !c.notes.isEmpty {
                     GroupBox(L("Note", "Notes")) { Text(c.notes).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
-                }
-                if c.protocol == .rdp {
-                    Label(L("RDP si apre per ora nell'app «Windows App» di Microsoft; il client integrato arriverà in seguito.",
-                            "RDP opens in Microsoft \"Windows App\" for now; the built-in client will come later."),
-                          systemImage: "info.circle").font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
             }

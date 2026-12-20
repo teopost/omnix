@@ -28,6 +28,8 @@ struct OmnixApp: App {
                     if let t = model.tabs.first(where: { $0.id == model.activeTab }) { model.close(t) }
                 }
                 .keyboardShortcut("w")
+                Button(L("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del")) { (model.activeSession as? RemoteTab)?.ctrlAltDel() }
+                    .disabled(!(model.activeSession is RemoteTab))
                 Divider()
                 Button(L("Ricarica connessioni", "Reload connections")) { model.reload() }.keyboardShortcut("r", modifiers: [.command, .shift])
             }

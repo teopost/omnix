@@ -14,6 +14,7 @@ pub mod import;
 pub mod look;
 pub mod onepass;
 pub mod platform;
+pub mod rfb;
 pub mod rules;
 pub mod ssh;
 pub mod store;

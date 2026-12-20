@@ -5,7 +5,7 @@
 extern crate omnix_core;
 
 // Moduli condivisi (crate omnix-core): restano raggiungibili come `crate::store` ecc.
-use omnix_core::{creds, http, i18n, import, look, onepass, rules, store, termstyle, vcenter};
+use omnix_core::{creds, http, i18n, import, look, onepass, rfb, rules, store, termstyle, vcenter};
 
 mod aboutdlg;
 mod commands;
@@ -30,7 +30,6 @@ mod theme;
 mod thumb;
 mod transfer;
 mod update;
-mod rfb;
 mod vnc;
 mod traypeek;
 mod util;

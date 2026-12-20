@@ -15,20 +15,14 @@ struct Node: Identifiable, Hashable {
 /// Scheda con un terminale (SSH o locale). La vista resta viva anche quando la scheda non è
 /// in primo piano.
 @MainActor
-final class TermTab: NSObject, Identifiable, ObservableObject, LocalProcessTerminalViewDelegate {
-    let id = UUID()
-    let connID: UInt64
-    @Published var title: String
-    @Published var running = true
+final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
     let view: LocalProcessTerminalView
     let spec: SessionSpec
 
     init(connID: UInt64, spec: SessionSpec) {
-        self.connID = connID
         self.spec = spec
-        title = spec.title ?? "Omnix"
         view = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
-        super.init()
+        super.init(connID: connID, title: spec.title ?? "Omnix")
         view.processDelegate = self
         view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         start()
@@ -50,8 +44,16 @@ final class TermTab: NSObject, Identifiable, ObservableObject, LocalProcessTermi
         running = true
     }
 
-    func close() {
+    override var hostView: NSView { view }
+
+    override func close() {
         if running { view.terminate() }
+    }
+
+    override func reconnect() {
+        guard !running else { return }
+        view.feed(text: "\u{1b}c")
+        start()
     }
 
     nonisolated func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
@@ -72,7 +74,7 @@ final class AppModel: ObservableObject {
     @Published var library = Library(data_path: "")
     @Published var search = ""
     @Published var selection: String?
-    @Published var tabs: [TermTab] = []
+    @Published var tabs: [SessionTab] = []
     @Published var activeTab: UUID?
     @Published var editing: Conn?
     @Published var errorText: String?
@@ -80,6 +82,18 @@ final class AppModel: ObservableObject {
     init() {
         Core.setLanguage()
         reload()
+        // Omnix --connect "Nome connessione" (come Omnix.exe su Windows).
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--connect"), i + 1 < args.count {
+            let name = args[i + 1]
+            DispatchQueue.main.async {
+                if let c = self.connections.first(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) {
+                    self.open(c)
+                } else {
+                    self.errorText = L("Connessione «\(name)» non trovata.", "Connection \"\(name)\" not found.")
+                }
+            }
+        }
     }
 
     var connections: [Conn] { library.connections ?? [] }
@@ -155,25 +169,42 @@ final class AppModel: ObservableObject {
             let t = TermTab(connID: c.id, spec: spec)
             tabs.append(t)
             activeTab = t.id
-        case "rdp":
-            // In attesa del client RDP integrato: file .rdp aperto con l'app Windows App.
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("Omnix-\(c.id).rdp")
-            do {
-                try (spec.rdp_file ?? "").write(to: url, atomically: true, encoding: .utf8)
-                if !NSWorkspace.shared.open(url) {
-                    errorText = L("Nessuna app per i file .rdp: installa «Windows App» di Microsoft dal Mac App Store.",
-                                  "No app for .rdp files: install Microsoft \"Windows App\" from the Mac App Store.")
-                }
-            } catch { errorText = error.localizedDescription }
-        case "vnc":
-            if let u = spec.url.flatMap(URL.init(string:)) { NSWorkspace.shared.open(u) }
+        case "rdp", "vnc":
+            let t = RemoteTab(connID: c.id, proto: spec.kind == "rdp" ? .rdp : .vnc, title: spec.title ?? c.name)
+            tabs.append(t)
+            activeTab = t.id
         default:
             errorText = "?"
         }
         reload()
     }
 
-    func close(_ t: TermTab) {
+    /// Apre la connessione con l'app esterna: Windows App (RDP) o Condivisione schermo (VNC).
+    func openExternal(_ c: Conn) {
+        let id = c.id
+        Task.detached {
+            let spec = Core.session(id, tab: 1)
+            await MainActor.run {
+                if let e = spec.error { self.errorText = e; return }
+                if spec.kind == "rdp" {
+                    let url = FileManager.default.temporaryDirectory.appendingPathComponent("Omnix-\(id).rdp")
+                    do {
+                        try (spec.rdp_file ?? "").write(to: url, atomically: true, encoding: .utf8)
+                        if !NSWorkspace.shared.open(url) {
+                            self.errorText = L("Nessuna app per i file .rdp: installa «Windows App» di Microsoft dal Mac App Store.",
+                                               "No app for .rdp files: install Microsoft \"Windows App\" from the Mac App Store.")
+                        }
+                    } catch { self.errorText = error.localizedDescription }
+                } else if let u = spec.url.flatMap(URL.init(string:)) {
+                    NSWorkspace.shared.open(u)
+                }
+            }
+        }
+    }
+
+    var activeSession: SessionTab? { tabs.first { $0.id == activeTab } }
+
+    func close(_ t: SessionTab) {
         t.close()
         if let i = tabs.firstIndex(where: { $0.id == t.id }) {
             tabs.remove(at: i)
@@ -182,9 +213,7 @@ final class AppModel: ObservableObject {
     }
 
     func reconnect() {
-        guard let t = tabs.first(where: { $0.id == activeTab }), !t.running else { return }
-        t.view.feed(text: "\u{1b}c")
-        t.start()
+        activeSession?.reconnect()
     }
 
     // MARK: modifiche

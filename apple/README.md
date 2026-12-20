@@ -28,6 +28,24 @@ Sul Mac `cargo build` senza `-p` prova a compilare anche l'eseguibile Windows: i
 il crate. Per verificare che l'app Windows compili ancora:
 `rustup target add x86_64-pc-windows-msvc && cargo check --target x86_64-pc-windows-msvc`.
 
+## Sessioni grafiche (RDP, VNC)
+
+Il protocollo è in Rust (`crates/omnix-ffi/src/{rdp,vnc,remote,keys}.rs`), dietro un'unica
+interfaccia C (`omnix_remote_*`); Swift (`Remote.swift`) disegna l'immagine e manda mouse e
+tastiera. Tastiera: in RDP i tasti partono come scancode con il layout del Mac comunicato al
+server; i caratteri composti (Opzione, accenti) come Unicode. Cmd = tasto Windows; le
+scorciatoie dei menu di Omnix (⌘W, ⌘R…) restano al Mac. Ctrl+clic = clic destro.
+
+Prove automatiche: `cargo test -p omnix-ffi` (VNC con un finto server). RDP contro un server
+vero, per esempio FreeRDP in Docker:
+
+```sh
+OMNIX_RDP_TEST=127.0.0.1:3389:utente:password cargo test -p omnix-ffi --test remote_rdp -- --nocapture
+```
+
+Limite noto: xrdp (Linux) non funziona ancora: IronRDP rifiuta il certificato di licenza
+con chiave corta che xrdp invia. Con Windows e con il server FreeRDP funziona.
+
 ## Dati
 
 - Connessioni: `~/Library/Application Support/Omnix/connections.json`, stesso formato di
@@ -49,8 +67,10 @@ il crate. Per verificare che l'app Windows compili ancora:
 | Sessioni persistenti tmux / screen / herdr, launcher herdr e personalizzato | ✅ |
 | Terminale locale (shell dell'utente, cartella di partenza) | ✅ |
 | Regole e credenziali (risoluzione come su Windows) | ✅ lettura, ❌ editor |
-| RDP | ⏳ per ora file `.rdp` aperto con «Windows App» di Microsoft; client integrato (IronRDP) da fare |
-| VNC | ⏳ per ora `vnc://` con Condivisione schermo di macOS; client integrato (`rfb`) da portare |
+| RDP integrato (IronRDP): TLS/NLA, RD Gateway, desktop che segue la finestra, Retina, Ctrl+Alt+Canc | ✅ (appunti ❌, certificato del server accettato senza conferma) |
+| VNC integrato (`omnix_core::rfb`, lo stesso di Windows): password VNC, Apple ARD, appunti | ✅ |
+| RDP/VNC con app esterne (Windows App, Condivisione schermo) | ✅ menu contestuale |
+| `Omnix --connect "Nome"` | ✅ |
 | Gateway SSH (jump host) | ❌ |
 | vCenter, importazione RDM, comandi, Wake-on-LAN, spazi di lavoro | ❌ interfaccia da fare (logica già in omnix-core) |
 | Impostazioni, aspetto del terminale, aggiornamenti (Sparkle), firma e notarizzazione | ❌ |

@@ -20,6 +20,7 @@ let package = Package(
             linkerSettings: [
                 .unsafeFlags(["-L../target/release"]),
                 .linkedLibrary("omnix_ffi"),
+                .linkedLibrary("z"),
                 .linkedFramework("Security"),
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("SystemConfiguration"),

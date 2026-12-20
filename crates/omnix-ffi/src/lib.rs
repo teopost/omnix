@@ -17,13 +17,20 @@ use omnix_core::look;
 use omnix_core::store::{Connection, Protocol, Store};
 use omnix_core::{i18n, onepass, rules, ssh, t, tf};
 
+mod keys;
+mod remote;
+pub use remote::*;
+mod vnc;
+#[cfg(not(windows))]
+mod rdp;
+
 // ------------------------------------------------------------------ stringhe C
 
 fn out(v: Value) -> *mut c_char {
     CString::new(v.to_string()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
 }
 
-fn arg(s: *const c_char) -> String {
+pub(crate) fn arg(s: *const c_char) -> String {
     if s.is_null() {
         return String::new();
     }
@@ -202,9 +209,9 @@ fn askpass_for(c: &Connection, cred: Option<&Credential>) -> Option<String> {
 
 static NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
-/// Contenuto di un file .rdp per l'app Windows App di Microsoft (in attesa del client RDP
-/// integrato). La password non si può passare: la chiede l'app.
-fn rdp_file(c: &Connection) -> String {
+/// Contenuto di un file .rdp: base della configurazione del client integrato (IronRDP) e file
+/// da aprire con l'app Windows App di Microsoft (lì la password la chiede l'app).
+pub(crate) fn rdp_file(c: &Connection) -> String {
     let mut lines = vec![format!("full address:s:{}:{}", c.host.trim(), c.effective_port())];
     if !c.username.trim().is_empty() {
         let user = if c.domain.trim().is_empty() { c.username.trim().to_string() } else { format!("{}\\{}", c.domain.trim(), c.username.trim()) };
@@ -228,6 +235,56 @@ fn rdp_file(c: &Connection) -> String {
     lines.push("screen mode id:i:1".into());
     lines.push("dynamic resolution:i:1".into());
     lines.join("\r\n") + "\r\n"
+}
+
+/// Connessione e password per una sessione grafica (VNC, RDP), con utente e dominio della
+/// credenziale effettiva. Può leggere 1Password: fuori dal thread principale.
+pub(crate) struct Target {
+    pub conn: Connection,
+    pub password: Option<String>,
+}
+
+pub(crate) fn remote_protocol(id: u64) -> Option<Protocol> {
+    Store::load_checked().ok()?.get(id).map(|c| c.protocol)
+}
+
+pub(crate) fn remote_target(spec: &remote::OpenSpec) -> Result<Target, String> {
+    let store = load()?;
+    let mut c = store.get(spec.id).cloned().ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", spec.id))?;
+    if c.ssh_gateway != 0 {
+        return Err(t!("I gateway SSH non sono ancora supportati su macOS.", "SSH gateways are not supported on macOS yet.").into());
+    }
+    let (cred, _) = store.credential_for(&c);
+    let mut password = match &cred {
+        Some(cr) => {
+            let r = cr.resolve(true)?;
+            if !r.username.is_empty() {
+                c.username = r.username;
+            }
+            if !r.domain.is_empty() {
+                c.domain = r.domain;
+            }
+            r.password.filter(|p| !p.is_empty())
+        }
+        None => c.password().filter(|p| !p.is_empty()),
+    };
+    if let Some(u) = spec.user.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        // "DOMINIO\utente" scritto dall'utente.
+        match u.split_once('\\') {
+            Some((d, n)) => {
+                c.domain = d.to_string();
+                c.username = n.to_string();
+            }
+            None => c.username = u.to_string(),
+        }
+    }
+    if let Some(p) = spec.password.as_ref() {
+        password = Some(p.clone());
+        if spec.save && cred.is_none() {
+            c.set_password(Some(p));
+        }
+    }
+    Ok(Target { conn: c, password })
 }
 
 fn session(id: u64, tab: u32) -> Result<Value, String> {

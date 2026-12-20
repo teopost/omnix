@@ -1,0 +1,272 @@
+//! Sessione RDP per l'app Swift con IronRDP (`ironrdp-client`): connessione, NLA/CredSSP,
+//! RD Gateway, grafica e ridimensionamento dinamico. Su Windows l'app usa invece mstscax.dll.
+//!
+//! La configurazione parte dallo stesso file .rdp che si genererebbe per Windows App, più
+//! utente e password risolti da omnix-core (Portachiavi, 1Password, regole).
+
+use std::sync::{Arc, Mutex};
+
+use ironrdp::client::config::ConfigBuilder;
+use ironrdp::client::output_channel::output_channel;
+use ironrdp::client::rdp::{AutoReconnectDecision, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent};
+use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use omnix_core::{t, tf};
+
+use crate::keys;
+use crate::remote::*;
+
+pub struct Rdp {
+    sender: Arc<Mutex<Option<RdpInputSender>>>,
+    db: Mutex<Database>,
+    buttons: Mutex<u8>,
+}
+
+impl Rdp {
+    fn ops(&self, ops: impl IntoIterator<Item = Operation>) {
+        let events = self.db.lock().unwrap().apply(ops);
+        if events.is_empty() {
+            return;
+        }
+        if let Some(s) = self.sender.lock().unwrap().as_ref() {
+            let _ = s.try_send(RdpInputEvent::FastPath(events));
+        }
+    }
+
+    fn mouse(&self, x: u32, y: u32, buttons: u8) -> Vec<Operation> {
+        let mut ops = vec![Operation::MouseMove(MousePosition { x: x.min(u16::MAX as u32) as u16, y: y.min(u16::MAX as u32) as u16 })];
+        let mut prev = self.buttons.lock().unwrap();
+        for (bit, b) in [(1u8, MouseButton::Left), (2, MouseButton::Middle), (4, MouseButton::Right)] {
+            match (*prev & bit != 0, buttons & bit != 0) {
+                (false, true) => ops.push(Operation::MouseButtonPressed(b)),
+                (true, false) => ops.push(Operation::MouseButtonReleased(b)),
+                _ => {}
+            }
+        }
+        *prev = buttons;
+        ops
+    }
+}
+
+impl Backend for Rdp {
+    fn key_code(&self, mac: u16, _plain: &str) -> Option<u32> {
+        keys::scancode(mac).map(u32::from)
+    }
+    fn text_as_codes(&self) -> bool {
+        true
+    }
+    fn send_key(&self, code: u32, down: bool) {
+        let sc = Scancode::from_u16(code as u16);
+        self.ops([if down { Operation::KeyPressed(sc) } else { Operation::KeyReleased(sc) }]);
+    }
+    fn send_char(&self, c: char) {
+        self.ops([Operation::UnicodeKeyPressed(c), Operation::UnicodeKeyReleased(c)]);
+    }
+    fn pointer(&self, x: u32, y: u32, buttons: u8) {
+        let ops = self.mouse(x, y, buttons);
+        self.ops(ops);
+    }
+    fn scroll(&self, x: u32, y: u32, buttons: u8, dy: i32, dx: i32) {
+        let mut ops = self.mouse(x, y, buttons);
+        if dy != 0 {
+            ops.push(Operation::WheelRotations(WheelRotations { is_vertical: true, rotation_units: (dy * 120).clamp(-32000, 32000) as i16 }));
+        }
+        if dx != 0 {
+            ops.push(Operation::WheelRotations(WheelRotations { is_vertical: false, rotation_units: (dx * 120).clamp(-32000, 32000) as i16 }));
+        }
+        self.ops(ops);
+    }
+    fn resize(&self, w: u32, h: u32, scale: u32) {
+        if w < 200 || h < 200 {
+            return;
+        }
+        // Larghezza pari (richiesta da Display Control).
+        let (w, h) = ((w & !1).min(8192) as u16, h.min(8192) as u16);
+        if let Some(s) = self.sender.lock().unwrap().as_ref() {
+            let _ = s.try_send(RdpInputEvent::Resize { width: w, height: h, scale_factor: scale.clamp(100, 500), physical_size: None });
+        }
+    }
+    fn ctrl_alt_del(&self) {
+        let (ctrl, alt, del) = (Scancode::from_u16(0x1D), Scancode::from_u16(0x38), Scancode::from_u16(0xE053));
+        self.ops([
+            Operation::KeyPressed(ctrl),
+            Operation::KeyPressed(alt),
+            Operation::KeyPressed(del),
+            Operation::KeyReleased(del),
+            Operation::KeyReleased(alt),
+            Operation::KeyReleased(ctrl),
+        ]);
+    }
+    fn stop(&self) {
+        if let Some(s) = self.sender.lock().unwrap().take() {
+            s.request_close();
+        }
+    }
+}
+
+pub fn start(sh: Arc<Shared>, spec: OpenSpec) -> Rdp {
+    let sender = Arc::new(Mutex::new(None));
+    let s2 = sender.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = run(&sh, &s2, spec) {
+            if !sh.stopped() {
+                sh.emit(EV_CLOSED, &e);
+            }
+        }
+    });
+    Rdp { sender, db: Mutex::new(Database::new()), buttons: Mutex::new(0) }
+}
+
+fn run(sh: &Arc<Shared>, sender: &Mutex<Option<RdpInputSender>>, spec: OpenSpec) -> Result<(), String> {
+    let (w, h, scale) = (spec.width, spec.height, spec.scale);
+    let layout = spec.keyboard_layout;
+    let target = crate::remote_target(&spec)?;
+    let c = &target.conn;
+    let Some(password) = target.password.clone().filter(|p| !p.is_empty()) else {
+        sh.emit(EV_NEED_LOGIN, "");
+        return Ok(());
+    };
+    if c.username.trim().is_empty() {
+        sh.emit(EV_NEED_LOGIN, "");
+        return Ok(());
+    }
+
+    let mut ps = ironrdp_propertyset::PropertySet::new();
+    if let Err(errs) = ironrdp_rdpfile::load(&mut ps, &crate::rdp_file(c)) {
+        return Err(format!("file .rdp: {}", errs.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>().join("; ")));
+    }
+    let mut b = ConfigBuilder::from_property_set(&ps).map_err(|e| format!("{e:#}"))?;
+    b = b.with_username(c.username.trim()).with_password(password.clone());
+    if !c.domain.trim().is_empty() {
+        b = b.with_domain(c.domain.trim());
+    }
+    if !c.gateway.trim().is_empty() {
+        // Come «usa le stesse credenziali per il gateway» di Windows.
+        b = b.with_gateway_username(if c.domain.trim().is_empty() { c.username.trim().to_string() } else { format!("{}\\{}", c.domain.trim(), c.username.trim()) });
+        b = b.with_gateway_password(password);
+    }
+    if w >= 200 && h >= 200 {
+        b = b.with_desktop_width((w & !1).min(8192) as u16).with_desktop_height(h.min(8192) as u16);
+    }
+    if layout != 0 {
+        b = b.with_keyboard_layout(layout);
+    }
+    if scale >= 100 {
+        b = b.with_desktop_scale_factor(scale.min(500));
+    }
+    let host = std::process::Command::new("scutil").arg("--get").arg("ComputerName").output().ok().and_then(|o| String::from_utf8(o.stdout).ok()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    b = b.with_client_name(host.unwrap_or_else(|| "Omnix".into()));
+    // Come FreeRDP e ironrdp-viewer: versione del client, cartella fittizia, piattaforma.
+    let ver: Vec<u32> = env!("CARGO_PKG_VERSION").split('.').filter_map(|p| p.parse().ok()).collect();
+    b = b
+        .with_client_build(ver.iter().fold(0, |a, v| a * 10 + v))
+        .with_client_dir("C:\\Windows\\System32\\mstscax.dll")
+        .with_platform(if cfg!(target_os = "ios") {
+            ironrdp::pdu::rdp::capability_sets::MajorPlatformType::IOS
+        } else {
+            ironrdp::pdu::rdp::capability_sets::MajorPlatformType::MACINTOSH
+        });
+    let config = b.build().map_err(|e| format!("{e:#}"))?;
+
+    if sh.stopped() {
+        return Ok(());
+    }
+    sh.emit(EV_STATUS, &tf!("Connessione a {}…", "Connecting to {}…", c.address()));
+    let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?);
+    let (out_tx, mut out_rx) = output_channel(64);
+    let client = RdpClient::new(config, out_tx).with_desktop_updates();
+    *sender.lock().unwrap() = Some(client.input_sender());
+    if sh.stopped() {
+        return Ok(());
+    }
+    let rt2 = rt.clone();
+    let engine = std::thread::spawn(move || rt2.block_on(client.run()));
+
+    let mut connected = false;
+    let mut ended = false;
+    rt.block_on(async {
+        while let Some(ev) = out_rx.recv().await {
+            match ev {
+                RdpOutputEvent::Connected => {
+                    connected = true;
+                    sh.emit(EV_CONNECTED, "");
+                }
+                RdpOutputEvent::DesktopSize(ds) => {
+                    let mut fb = sh.fb.lock().unwrap();
+                    if fb.w != ds.width as usize || fb.h != ds.height as usize {
+                        fb.resize(ds.width as usize, ds.height as usize);
+                    }
+                }
+                RdpOutputEvent::DesktopUpdate(u) => {
+                    let (buf, width, height, r) = u.into_parts();
+                    {
+                        let mut fb = sh.fb.lock().unwrap();
+                        let (fw, fh) = (width.get() as usize, height.get() as usize);
+                        if fb.w != fw || fb.h != fh {
+                            fb.resize(fw, fh);
+                        }
+                        let (l, t, rw) = (r.left as usize, r.top as usize, (r.right - r.left) as usize + 1);
+                        for (row, line) in buf.chunks_exact(rw).enumerate() {
+                            let y = t + row;
+                            if y >= fb.h || l + rw > fb.w {
+                                break;
+                            }
+                            let start = (y * fb.w + l) * 4;
+                            for (i, p) in line.iter().enumerate() {
+                                fb.px[start + i * 4..start + i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+                            }
+                        }
+                    }
+                    sh.emit(EV_FRAME, "");
+                }
+                RdpOutputEvent::Image { buffer, width, height } => {
+                    {
+                        let mut fb = sh.fb.lock().unwrap();
+                        let (fw, fh) = (width.get() as usize, height.get() as usize);
+                        if fb.w != fw || fb.h != fh {
+                            fb.resize(fw, fh);
+                        }
+                        for (i, p) in buffer.iter().enumerate().take(fw * fh) {
+                            fb.px[i * 4..i * 4 + 4].copy_from_slice(&p.to_le_bytes());
+                        }
+                    }
+                    sh.emit(EV_FRAME, "");
+                }
+                RdpOutputEvent::ConnectionFailure(e) => {
+                    let msg = e.report().to_string();
+                    let lower = msg.to_lowercase();
+                    if !connected && (lower.contains("logon") || lower.contains("credssp") || lower.contains("authentication") || lower.contains("access denied")) {
+                        sh.emit(EV_WRONG_LOGIN, &msg);
+                    } else {
+                        sh.emit(EV_CLOSED, &msg);
+                    }
+                    ended = true;
+                    break;
+                }
+                RdpOutputEvent::AutoReconnecting { attempt, maximum_attempts, response, .. } => {
+                    let _ = response.send(if sh.stopped() { AutoReconnectDecision::Stop } else { AutoReconnectDecision::Continue });
+                    sh.emit(EV_STATUS, &tf!("Riconnessione ({attempt}/{maximum_attempts})…", "Reconnecting ({attempt}/{maximum_attempts})…"));
+                }
+                RdpOutputEvent::AutoReconnected => sh.emit(EV_CONNECTED, ""),
+                RdpOutputEvent::Terminated(r) => {
+                    let msg = match r {
+                        Ok(reason) => tf!("Sessione terminata: {reason}", "Session ended: {reason}"),
+                        Err(e) => e.report().to_string(),
+                    };
+                    if !sh.stopped() {
+                        sh.emit(EV_CLOSED, &msg);
+                    }
+                    ended = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    });
+    sender.lock().unwrap().take();
+    let _ = engine.join();
+    if !sh.stopped() && !ended {
+        // Canale chiuso senza un evento di fine.
+        sh.emit(EV_CLOSED, t!("Connessione chiusa.", "Connection closed."));
+    }
+    Ok(())
+}

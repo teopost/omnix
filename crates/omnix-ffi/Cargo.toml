@@ -11,3 +11,10 @@ crate-type = ["staticlib", "rlib"]
 omnix-core = { path = "../omnix-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Client RDP integrato (IronRDP) per macOS / iPadOS. Su Windows l'app usa mstscax.dll.
+[target.'cfg(not(windows))'.dependencies]
+ironrdp = { version = "0.19", features = ["client", "client-gateway", "client-clipboard", "connector", "session", "pdu", "input", "rustls"] }
+ironrdp-rdpfile = "0.1"
+ironrdp-propertyset = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
