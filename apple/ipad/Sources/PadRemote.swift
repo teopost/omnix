@@ -17,40 +17,14 @@ private let callback: omnix_remote_cb = { ctx, event, text in
 }
 
 @MainActor
-final class PadSession: ObservableObject, Identifiable {
-    enum Phase: Equatable {
-        case connecting(String)
-        case connected
-        case closed(String)
-    }
-
-    struct Ask: Identifiable {
-        enum Kind { case login, password, cert }
-        let id = UUID()
-        var kind: Kind
-        var wrong = false
-        var detail = ""
-        var cert: [String: Any] = [:]
-    }
-
-    let id = UUID()
-    let connID: UInt64
-    let title: String
-    let proto: Proto
-    @Published var phase: Phase = .connecting("")
+final class PadSession: PadTab {
     @Published var image: CGImage?
-    @Published var ask: Ask?
+    @Published var keyboard = false
     var handle: OpaquePointer?
     private var relay: Unmanaged<Relay>?
     private var buffer: [UInt8] = []
     private(set) var fbSize = (w: 0, h: 0)
     private var started = false
-
-    init(conn: Conn) {
-        connID = conn.id
-        title = conn.name
-        proto = conn.protocol
-    }
 
     /// Prima connessione, quando si conosce la dimensione dello schermo.
     func start(size: CGSize, scale: CGFloat) {
@@ -62,7 +36,11 @@ final class PadSession: ObservableObject, Identifiable {
     private var lastSize = CGSize(width: 1280, height: 800)
     private var lastScale: CGFloat = 2
 
-    func connect(size: CGSize? = nil, scale: CGFloat? = nil, user: String? = nil, password: String? = nil, save: Bool = false) {
+    override func connect(user: String? = nil, password: String? = nil, save: Bool = false) {
+        connect(size: nil, scale: nil, user: user, password: password, save: save)
+    }
+
+    func connect(size: CGSize?, scale: CGFloat?, user: String? = nil, password: String? = nil, save: Bool = false) {
         disconnect()
         if let size { lastSize = size }
         if let scale { lastScale = scale }
@@ -78,7 +56,7 @@ final class PadSession: ObservableObject, Identifiable {
         handle = omnix_remote_open(json, callback, r.toOpaque())
     }
 
-    func disconnect() {
+    override func disconnect() {
         if let h = handle { omnix_remote_close(h) }
         handle = nil
         relay?.release()
@@ -93,7 +71,7 @@ final class PadSession: ObservableObject, Identifiable {
         case OMNIX_EV_STATUS: if phase != .connected { phase = .connecting(text) }
         case OMNIX_EV_CLIPBOARD: UIPasteboard.general.string = text
         case OMNIX_EV_CERT:
-            ask = Ask(kind: .cert, cert: (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:])
+            ask = Ask(kind: .cert, info: (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:])
         case OMNIX_EV_NEED_PASSWORD, OMNIX_EV_WRONG_PASSWORD, OMNIX_EV_NEED_LOGIN, OMNIX_EV_WRONG_LOGIN:
             let wrong = event == Int32(OMNIX_EV_WRONG_PASSWORD) || event == Int32(OMNIX_EV_WRONG_LOGIN)
             let login = event == Int32(OMNIX_EV_NEED_LOGIN) || event == Int32(OMNIX_EV_WRONG_LOGIN)
@@ -105,7 +83,13 @@ final class PadSession: ObservableObject, Identifiable {
         }
     }
 
-    func answerCert(accept: Bool, remember: Bool) {
+    func ctrlAltDel() { if let h = handle { omnix_remote_ctrl_alt_del(h) } }
+
+    func pasteClipboard() {
+        if let h = handle, let s = UIPasteboard.general.string { omnix_remote_paste(h, s) }
+    }
+
+    override func answerCert(accept: Bool, remember: Bool) {
         if let h = handle { omnix_remote_cert(h, accept, remember) }
         ask = nil
     }
@@ -139,108 +123,15 @@ final class PadSession: ObservableObject, Identifiable {
 
 // MARK: - vista
 
-struct PadSessionView: View {
-    @EnvironmentObject var model: PadModel
+struct RemoteContent: View {
     @ObservedObject var session: PadSession
-    @State private var user = ""
-    @State private var password = ""
-    @State private var save = false
-    @State private var keyboard = false
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            GeometryReader { geo in
-                RemoteCanvas(session: session, keyboard: $keyboard)
-                    .onAppear { session.start(size: geo.size, scale: UIScreen.main.scale) }
-            }
-            .ignoresSafeArea(.container, edges: .bottom)
-            switch session.phase {
-            case .connecting(let s):
-                ProgressView(s).tint(.white).foregroundStyle(.white).padding().background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
-            case .closed(let s):
-                VStack(spacing: 12) {
-                    Text(s).multilineTextAlignment(.center)
-                    Button(L("Riconnetti", "Reconnect")) { session.connect() }.buttonStyle(.borderedProminent)
-                }
-                .padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)).padding(40)
-            case .connected:
-                EmptyView()
-            }
+        GeometryReader { geo in
+            RemoteCanvas(session: session, keyboard: $session.keyboard)
+                .onAppear { session.start(size: geo.size, scale: UIScreen.main.scale) }
         }
-        .safeAreaInset(edge: .top) {
-            HStack {
-                Button { model.active = nil } label: { Image(systemName: "sidebar.left") }
-                    .help(L("Connessioni", "Connections"))
-                Text(session.title).font(.headline).foregroundStyle(.white)
-                Spacer()
-                Button { keyboard.toggle() } label: { Image(systemName: "keyboard") }
-                if session.proto == .rdp {
-                    Button { if let h = session.handle { omnix_remote_ctrl_alt_del(h) } } label: { Text("Ctrl+Alt+Canc").font(.caption) }
-                }
-                Button {
-                    if let h = session.handle, let s = UIPasteboard.general.string { omnix_remote_paste(h, s) }
-                } label: { Image(systemName: "doc.on.clipboard") }
-                .help(L("Incolla gli appunti dell'iPad", "Paste the iPad clipboard"))
-                Button(role: .destructive) { model.close(session) } label: { Image(systemName: "xmark.circle.fill") }
-            }
-            .padding(.horizontal).padding(.vertical, 6)
-            .background(.black.opacity(0.7))
-        }
-        .sheet(item: $session.ask) { a in askSheet(a) }
-    }
-
-    @ViewBuilder private func askSheet(_ a: PadSession.Ask) -> some View {
-        NavigationStack {
-            Form {
-                switch a.kind {
-                case .cert:
-                    let host = a.cert["host"] as? String ?? session.title
-                    let changed = a.cert["changed"] as? Bool ?? false
-                    Section {
-                        Text(changed ? L("Il certificato di «\(host)» è CAMBIATO rispetto a quello accettato in precedenza.", "The certificate of \"\(host)\" has CHANGED since it was accepted.")
-                             : L("Il certificato di «\(host)» non è verificabile (normale se è autofirmato).", "The certificate of \"\(host)\" cannot be verified (normal if self-signed)."))
-                        Text(a.cert["fingerprint"] as? String ?? "").font(.caption.monospaced())
-                    }
-                    Section {
-                        Button(L("Connetti e ricorda", "Connect and remember")) { session.answerCert(accept: true, remember: true) }
-                        Button(L("Connetti solo questa volta", "Connect this time only")) { session.answerCert(accept: true, remember: false) }
-                        Button(L("Annulla", "Cancel"), role: .cancel) { session.answerCert(accept: false, remember: false) }
-                    }
-                case .login, .password:
-                    if a.wrong, !a.detail.isEmpty { Section { Text(a.detail).foregroundStyle(.red) } }
-                    Section {
-                        if a.kind == .login {
-                            TextField(session.proto == .rdp ? L("utente o DOMINIO\\utente", "user or DOMAIN\\user") : L("utente", "user"), text: $user)
-                                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        }
-                        SecureField(L("password", "password"), text: $password)
-                        Toggle(L("Salva nel Portachiavi", "Save in Keychain"), isOn: $save)
-                    }
-                    Section {
-                        Button(L("Connetti", "Connect")) {
-                            let u = a.kind == .login ? user : nil
-                            session.ask = nil
-                            session.connect(user: u, password: password, save: save)
-                            password = ""
-                        }
-                    }
-                }
-            }
-            .navigationTitle(a.kind == .cert ? L("Certificato del server", "Server certificate")
-                             : (a.wrong ? L("Credenziali rifiutate", "Credentials rejected") : L("Accesso a \(session.title)", "Sign in to \(session.title)")))
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L("Annulla", "Cancel")) {
-                        if a.kind == .cert { session.answerCert(accept: false, remember: false) } else {
-                            session.ask = nil
-                            session.phase = .closed(L("Accesso annullato.", "Sign-in cancelled."))
-                        }
-                    }
-                }
-            }
-        }
-        .interactiveDismissDisabled()
+        .ignoresSafeArea(.container, edges: .bottom)
     }
 }
 

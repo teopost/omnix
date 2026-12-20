@@ -65,6 +65,7 @@ struct Conn: Codable, Identifiable, Hashable {
     var hidden_search: Bool?
     var vm: VmView?
     var mac: String?
+    var ssh_gateway: UInt64?
 }
 
 struct VmView: Codable, Hashable {

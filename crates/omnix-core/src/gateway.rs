@@ -75,6 +75,47 @@ fn password_source(store: &Store, g: &Gateway) -> (char, String) {
     }
 }
 
+/// Un salto della catena per un client SSH integrato (iPad): dove collegarsi e con cosa.
+#[derive(Clone, Debug)]
+pub struct HopCred {
+    pub id: u64,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    /// Password salvata (profilo o gateway); None = da chiedere o chiave.
+    pub password: Option<String>,
+    pub identity_file: String,
+}
+
+/// Catena dei gateway da attraversare per `id`, dal primo a cui collegarsi all'ultimo.
+pub fn chain_creds(store: &Store, id: u64) -> Result<Vec<HopCred>, String> {
+    let mut out = Vec::new();
+    let mut cur = id;
+    while cur != 0 {
+        if out.iter().any(|h: &HopCred| h.id == cur) || out.len() >= 8 {
+            return Err(t!("La catena di gateway SSH torna su se stessa: controlla «Passa da».", "The SSH gateway chain loops back on itself: check \"Go through\".").into());
+        }
+        let g = store.gateway(cur).ok_or_else(|| t!("Il gateway SSH della connessione non esiste più: sceglierne un altro.", "The connection's SSH gateway no longer exists: choose another one.").to_string())?;
+        let password = match store.credential(g.credential) {
+            Some(c) => c.resolve(true).ok().and_then(|r| r.password).filter(|p| !p.is_empty()),
+            None => g.password().filter(|p| !p.is_empty()),
+        };
+        out.push(HopCred {
+            id: g.id,
+            name: g.name.clone(),
+            host: g.host.trim().to_string(),
+            port: g.effective_port(),
+            user: gateway_user(store, g),
+            password,
+            identity_file: g.identity_file.trim().to_string(),
+        });
+        cur = g.via;
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// Configurazione per il gateway `id` (None se 0). Errore se manca o se la catena è un anello.
 pub fn spec_for(store: &Store, id: u64) -> Result<Option<Spec>, String> {
     if id == 0 {

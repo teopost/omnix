@@ -19,11 +19,11 @@ fi
 DERIVED=apple/ipad/build
 if [[ $MODE == device ]]; then
   xcodebuild -project apple/ipad/OmnixPad.xcodeproj -scheme OmnixPad -configuration Release \
-    -destination 'generic/platform=iOS' -derivedDataPath "$DERIVED" -allowProvisioningUpdates build
+    -destination 'generic/platform=iOS' -derivedDataPath "$DERIVED" -skipPackagePluginValidation -allowProvisioningUpdates build
   exit 0
 fi
 xcodebuild -project apple/ipad/OmnixPad.xcodeproj -scheme OmnixPad -configuration Debug \
-  -destination 'generic/platform=iOS Simulator' -derivedDataPath "$DERIVED" build -quiet
+  -destination 'generic/platform=iOS Simulator' -derivedDataPath "$DERIVED" -skipPackagePluginValidation build -quiet
 APP="$DERIVED/Build/Products/Debug-iphonesimulator/OmnixPad.app"
 echo "App: $APP"
 if [[ $MODE == run ]]; then

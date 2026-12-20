@@ -105,14 +105,23 @@ compilata per iOS e condivide `Core.swift` con l'app Mac.
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 brew install xcodegen
-./apple/ipad/build-ipad.sh run      # simulatore
+./apple/ipad/build-ipad.sh run      # simulatore (usa -skipPackagePluginValidation per il plugin di SwiftTerm)
 ./apple/ipad/build-ipad.sh device   # iPad vero (team di firma da scegliere in Xcode)
 ```
 
 | Funzione | Stato |
 |---|---|
 | Connessioni (stesso file `connections.json`): cartelle, preferiti, ricerca, dettagli | ✅ |
+| Modifica: nuova connessione, editor, duplica, preferiti, elimina; cartelle (nuova, rinomina, elimina) | ✅ |
+| Cartella dei dati condivisa con Mac e Windows (iCloud Drive o altro servizio in File) | ✅ (Impostazioni › Dati) |
+| SSH integrato (russh in omnix-ffi, SwiftTerm): chiavi, password e keyboard-interactive, chiave dell'host da confermare, gateway SSH a catena, sessioni persistenti tmux/screen/herdr, comandi iniziali, aspetto del terminale, barra Esc/Ctrl/frecce | ✅ |
+| Chiavi SSH dell'app: crea ed25519, importa da File, copia la pubblica | ✅ (Impostazioni › Chiavi SSH) |
+| Gateway SSH e profili di credenziali | ✅ (Impostazioni) |
 | RDP e VNC integrati: tocco (tocco = clic, pressione lunga = tasto destro, un dito = trascina, due dita = scorri), mouse e trackpad, tastiera fisica e a schermo, Ctrl+Alt+Canc, incolla | ✅ |
-| Credenziali richieste e salvate nel Portachiavi, conferma del certificato RDP | ✅ |
-| SSH | ❌ l'iPad non può avviare `ssh`: serve un client SSH integrato (per esempio russh in omnix-ffi) e un terminale (SwiftTerm per iOS) |
-| Modifica delle connessioni, cartella dei dati condivisa (iCloud Drive / File) | ❌ |
+| Sessioni in schede, credenziali richieste e salvate nel Portachiavi, conferma del certificato RDP | ✅ |
+| `--connect "Nome"` all'avvio | ✅ |
+| Terminale locale, comandi personalizzati, vCenter, importazione | ❌ solo Mac e Windows |
+
+Le password stanno nel Portachiavi di ogni dispositivo: sull'iPad si scrivono la prima volta.
+Test del client SSH contro un server vero: `OMNIX_SSH_TEST=host:porta:utente:chiave cargo test -p omnix-ffi --test sshterm`
+(basta un `sshd` avviato senza privilegi con una porta alta e `UsePAM no`).

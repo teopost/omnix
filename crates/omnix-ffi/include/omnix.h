@@ -95,4 +95,21 @@ void omnix_remote_cert(OmnixRemote *h, bool accept, bool remember);
 /* Da chiamare spesso sul thread principale: appunti RDP con NSPasteboard. */
 void omnix_remote_poll(OmnixRemote *h);
 
+/* ---------------------------------------------------------------- terminale SSH integrato
+ * Client SSH in-process (russh), per l'iPad: chiavi, password dal Portachiavi, gateway,
+ * sessioni persistenti. Eventi: OMNIX_EV_CONNECTED, OMNIX_EV_CLOSED (testo),
+ * OMNIX_EV_NEED_PASSWORD / OMNIX_EV_WRONG_PASSWORD (vuoto = destinazione, JSON {hop, name, user}
+ * = un gateway), OMNIX_EV_NEED_LOGIN, OMNIX_EV_STATUS, OMNIX_EV_CERT (chiave dell'host: JSON
+ * {host, port, fingerprint, type, changed}, rispondere con omnix_term_hostkey),
+ * OMNIX_EV_DATA (byte per il terminale). Gli eventi arrivano su un altro thread. */
+enum { OMNIX_EV_DATA = 11 };
+typedef struct Term OmnixTerm;
+typedef void (*omnix_term_cb)(void *ctx, int32_t event, const uint8_t *data, size_t len);
+/* spec: JSON {id, user?, password?, save?, hop_passwords?: {"<id gateway>": "..."}, cols, rows, tab} */
+OmnixTerm *omnix_term_open(const char *spec, omnix_term_cb cb, void *ctx);
+void omnix_term_write(OmnixTerm *h, const uint8_t *data, size_t len);
+void omnix_term_resize(OmnixTerm *h, uint32_t cols, uint32_t rows);
+void omnix_term_hostkey(OmnixTerm *h, bool accept, bool remember);
+void omnix_term_close(OmnixTerm *h);
+
 #endif

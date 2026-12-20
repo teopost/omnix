@@ -161,6 +161,10 @@ fn act(v: &Value) -> Result<Value, String> {
         let readable = std::fs::read(&f).ok().map(|b| serde_json::from_slice::<Store>(&b).is_ok());
         return Ok(json!({ "exists": f.exists(), "readable": readable.unwrap_or(false), "current": Store::path().display().to_string() }));
     }
+    #[cfg(not(windows))]
+    if let Some(r) = crate::sshterm::key_action(op, v) {
+        return r;
+    }
     if op == "vc.sync" {
         return vc_sync(u(v, "id"));
     }

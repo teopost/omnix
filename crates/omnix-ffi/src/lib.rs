@@ -21,6 +21,8 @@ mod actions;
 pub use actions::omnix_action;
 mod keys;
 mod remote;
+#[cfg(not(windows))]
+pub mod sshterm;
 pub use remote::*;
 mod vnc;
 #[cfg(not(windows))]

@@ -149,5 +149,23 @@ fn gateways_commands_workspaces_quick() {
     act(json!({"op":"vc.delete","id":vc,"keep":true}));
     assert!(act(json!({"op":"vc.list"}))["sources"].as_array().unwrap().is_empty());
 
+    // Chiavi SSH dell'app (iPad): creazione, elenco, importazione, eliminazione.
+    #[cfg(not(windows))]
+    {
+        let k = act(json!({"op":"ssh.key.generate","name":"ipad.key"}));
+        assert!(k["public"].as_str().unwrap().starts_with("ssh-ed25519 "), "{k}");
+        let src = home.join("altra");
+        std::fs::copy(home.join("Library/Application Support/Omnix/ssh-keys/ipad.key"), &src).unwrap();
+        act(json!({"op":"ssh.key.import","path":src,"name":"copia"}));
+        let l = act(json!({"op":"ssh.keys"}));
+        let names: Vec<&str> = l["keys"].as_array().unwrap().iter().map(|k| k["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["copia", "ipad.key"]);
+        let bad = home.join("bad");
+        std::fs::write(&bad, "ciao").unwrap();
+        assert!(call(omnix_action(CString::new(json!({"op":"ssh.key.import","path":bad}).to_string()).unwrap().as_ptr())).get("error").is_some());
+        act(json!({"op":"ssh.key.delete","name":"copia"}));
+        assert_eq!(act(json!({"op":"ssh.keys"}))["keys"].as_array().unwrap().len(), 1);
+    }
+
     let _ = std::fs::remove_dir_all(&home);
 }
