@@ -77,6 +77,11 @@ fn cert_check(sh: &Arc<Shared>, host: &str, der: &[u8], reason: &str) -> bool {
     if known.as_deref() == Some(fp.as_str()) {
         return true;
     }
+    // Impostazioni › «Avvisa se l'identità del server non è verificabile» spenta (come su
+    // Windows): si accetta senza chiedere, ma un certificato cambiato si segnala sempre.
+    if known.is_none() && omnix_core::store::Store::load().ui.rdp_no_server_check {
+        return true;
+    }
     let q = serde_json::json!({ "host": host, "fingerprint": fp, "reason": reason, "changed": known.is_some() });
     let (ok, remember) = sh.ask_cert(&q.to_string());
     if ok && remember {
@@ -373,12 +378,12 @@ fn run(
                 }
                 RdpOutputEvent::AutoReconnected => sh.emit(EV_CONNECTED, ""),
                 RdpOutputEvent::Terminated(r) => {
-                    let msg = match r {
-                        Ok(reason) => tf!("Sessione terminata: {reason}", "Session ended: {reason}"),
-                        Err(e) => e.report().to_string(),
+                    let (ev, msg) = match r {
+                        Ok(reason) => (EV_ENDED, tf!("Sessione terminata: {reason}", "Session ended: {reason}")),
+                        Err(e) => (EV_CLOSED, e.report().to_string()),
                     };
                     if !sh.stopped() {
-                        sh.emit(EV_CLOSED, &msg);
+                        sh.emit(ev, &msg);
                     }
                     ended = true;
                     break;

@@ -29,6 +29,9 @@ pub const EV_STATUS: i32 = 9;
 /// Certificato del server da confermare (RDP): JSON {host, fingerprint, reason, changed}.
 /// Si risponde con omnix_remote_cert.
 pub const EV_CERT: i32 = 10;
+/// Sessione terminata normalmente dal desktop remoto (disconnessione o logoff fatti lì):
+/// come EV_CLOSED, ma senza riconnessione automatica.
+pub const EV_ENDED: i32 = 12;
 
 pub type Callback = extern "C" fn(ctx: *mut c_void, event: i32, text: *const c_char);
 

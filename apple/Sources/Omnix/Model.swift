@@ -81,6 +81,8 @@ final class AppModel: ObservableObject {
     /// Gateway e profilo di credenziali aperti in una finestra ("Proprietà…").
     @Published var editingGateway: Gateway?
     @Published var editingCredential: CredView?
+    /// Scelta dell'elemento 1Password per le connessioni del menu contestuale.
+    @Published var opLinkTarget: OpLinkTarget?
     @Published var errorText: String?
     @Published var gateways: [Gateway] = []
     @Published var workspaces: [Workspace] = []

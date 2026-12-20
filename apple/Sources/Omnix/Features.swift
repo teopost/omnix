@@ -992,3 +992,93 @@ struct ConnBadge: View {
     }
 }
 
+
+
+// MARK: - azioni del menu contestuale (come su Windows)
+
+/// Connessioni scelte nel menu contestuale per cui scegliere un elemento 1Password.
+struct OpLinkTarget: Identifiable {
+    let id = UUID()
+    let conns: [UInt64]
+}
+
+extension AppModel {
+    /// Copia utente o password della connessione (credenziale effettiva: profilo, 1Password,
+    /// regole). La password si toglie dagli appunti dopo 30 secondi, se nel frattempo non sono
+    /// cambiati.
+    func copyLogin(_ c: Conn, password: Bool) {
+        if password { notify(L("Lettura della password…", "Reading the password…")) }
+        Task.detached {
+            let r = Core.action("conn.copy", ["id": c.id, "what": password ? "password" : "user"])
+            await MainActor.run {
+                switch r {
+                case .success(let v):
+                    let text = v["text"] as? String ?? ""
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(text, forType: .string)
+                    if password {
+                        // Gestori di appunti: non registrare la password.
+                        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                        let count = pb.changeCount
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 30) {
+                            if NSPasteboard.general.changeCount == count { NSPasteboard.general.clearContents() }
+                        }
+                        self.notify(L("Password di \(c.name) copiata: gli appunti si svuotano tra 30 secondi.",
+                                      "Password of \(c.name) copied: the clipboard will be cleared in 30 seconds."))
+                    } else {
+                        self.notify(L("Nome utente di \(c.name) copiato: \(text)", "Username of \(c.name) copied: \(text)"))
+                    }
+                case .failure(let e): self.errorText = e.localizedDescription
+                }
+            }
+        }
+    }
+
+    func copyText(_ text: String, _ message: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        notify(message)
+    }
+
+    /// Credenziale (0 = automatica) su più connessioni, con conferma se sono più di una.
+    func assignCredential(_ cid: UInt64, to conns: [Conn]) {
+        let name = cid == 0 ? L("Automatica", "Automatic") : (credentials.first { $0.id == cid }?.name ?? "?")
+        if conns.count > 1, !confirm(L("Impostare la credenziale «\(name)» su \(conns.count) connessioni?", "Set the credential \"\(name)\" on \(conns.count) connections?")) { return }
+        guard report(Core.action("conn.bulk", ["ids": conns.map(\.id), "credential": cid])) != nil else { return }
+        reload()
+        notify(conns.count == 1 ? L("Credenziale «\(name)» impostata su \(conns[0].name).", "Credential \"\(name)\" set on \(conns[0].name).")
+               : L("Credenziale «\(name)» impostata su \(conns.count) connessioni.", "Credential \"\(name)\" set on \(conns.count) connections."))
+    }
+
+    /// Gateway SSH (0 = nessuno) su più connessioni.
+    func assignGateway(_ gid: UInt64, to conns: [Conn]) {
+        let name = gid == 0 ? L("nessuno", "none") : (gateway(gid)?.name ?? "?")
+        if conns.count > 1, !confirm(L("Impostare il gateway SSH «\(name)» su \(conns.count) connessioni?", "Set the SSH gateway \"\(name)\" on \(conns.count) connections?")) { return }
+        guard report(Core.action("conn.bulk", ["ids": conns.map(\.id), "ssh_gateway": gid])) != nil else { return }
+        reload()
+        notify(L("Gateway SSH «\(name)» impostato.", "SSH gateway \"\(name)\" set."))
+    }
+
+    /// Elemento 1Password (nil = scollega) su più connessioni.
+    func assignOpLink(_ item: OpItem?, to ids: [UInt64]) {
+        let link: Any = item.map { ["vault": $0.vault, "item": $0.id, "title": $0.title, "vault_name": $0.vault_name] as [String: Any] } ?? NSNull()
+        guard report(Core.action("conn.bulk", ["ids": ids, "op_link": link])) != nil else { return }
+        reload()
+        notify(item.map { L("Elemento 1Password «\($0.label)» collegato.", "1Password item \"\($0.label)\" linked.") } ?? L("Elemento 1Password scollegato.", "1Password item unlinked."))
+    }
+
+    func duplicateCredential(_ c: CredView) {
+        guard let r = report(Core.action("cred.duplicate", ["id": c.id])), let id = (r["id"] as? NSNumber)?.uint64Value else { return }
+        reload()
+        selection = ["k:\(id)"]
+    }
+
+    func confirm(_ text: String) -> Bool {
+        let a = NSAlert()
+        a.messageText = text
+        a.addButton(withTitle: L("Sì", "Yes"))
+        a.addButton(withTitle: L("No", "No"))
+        return a.runModal() == .alertFirstButtonReturn
+    }
+}

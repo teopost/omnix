@@ -3,6 +3,14 @@ import UniformTypeIdentifiers
 
 /// Campi modificabili di una connessione, letti dal file dati (conn.get). Si salvano solo
 /// questi: gli altri (vCenter, aspetto del terminale, campi solo Windows) restano com'erano.
+/// Elemento 1Password collegato a una connessione (omnix_core::onepass::OpLink).
+struct OpLinkV: Codable, Hashable {
+    var vault = ""
+    var item = ""
+    var title = ""
+    var vault_name = ""
+}
+
 struct ConnEdit: Codable {
     var name = ""
     var group = ""
@@ -30,6 +38,8 @@ struct ConnEdit: Codable {
     var notes = ""
     var credential: UInt64 = 0
     var credential_manual = false
+    /// Elemento 1Password collegato direttamente alla connessione (come su Windows).
+    var op_link: OpLinkV?
     var color = ""
     var icon = ""
     var favorite = false
@@ -55,6 +65,7 @@ struct ConnEdit: Codable {
         vnc_fast = v(.vnc_fast, false); identity_file = v(.identity_file, ""); extra_args = v(.extra_args, "")
         launcher = v(.launcher, "ssh"); launch = v(.launch, ""); post_commands = v(.post_commands, ""); persist = v(.persist, .none)
         notes = v(.notes, ""); credential = v(.credential, 0); credential_manual = v(.credential_manual, false)
+        op_link = v(.op_link, nil)
         color = v(.color, ""); icon = v(.icon, ""); favorite = v(.favorite, false); source = v(.source, "")
         term = v(.term, TermOverride())
     }
@@ -69,6 +80,7 @@ struct ConnEdit: Codable {
             "port": port, "username": username.trimmingCharacters(in: .whitespaces), "domain": domain.trimmingCharacters(in: .whitespaces),
             "mac": mac.trimmingCharacters(in: .whitespaces), "credential": credential, "credential_manual": credential_manual,
             "start_dir": start_dir, "post_commands": post_commands,
+            "op_link": op_link.map { ["vault": $0.vault, "item": $0.item, "title": $0.title, "vault_name": $0.vault_name] as [String: Any] } ?? NSNull(),
         ]
         if !synced { f["host"] = host.trimmingCharacters(in: .whitespaces) }
         switch `protocol` {
@@ -108,6 +120,7 @@ struct EditorView: View {
     @State private var password = ""
     @State private var hasPassword = false
     @State private var clearPassword = false
+    @State private var pickingOp = false
     @State private var loaded = false
     @State private var schemes: [SchemeDef] = []
     @State private var fonts: [String] = []
@@ -115,11 +128,15 @@ struct EditorView: View {
     /// Scelta della credenziale: auto (regole), own (utente e password propri), id del profilo.
     private var credChoice: Binding<String> {
         Binding {
-            !e.credential_manual ? "auto" : (e.credential == 0 ? "own" : String(e.credential))
+            e.op_link != nil ? "op" : (!e.credential_manual ? "auto" : (e.credential == 0 ? "own" : String(e.credential)))
         } set: { v in
+            if v != "op" { e.op_link = nil }
             switch v {
             case "auto": e.credential_manual = false
             case "own": e.credential_manual = true; e.credential = 0
+            case "op":
+                // Si sceglie subito l'elemento (come su Windows).
+                if e.op_link == nil { pickingOp = true }
             default: e.credential_manual = true; e.credential = UInt64(v) ?? 0
             }
         }
@@ -159,6 +176,13 @@ struct EditorView: View {
         }
         .frame(width: 540, height: 700)
         .onAppear(perform: load)
+        .sheet(isPresented: $pickingOp) {
+            OnePasswordPicker(current: e.op_link.map { "op://\($0.vault)/\($0.item)" } ?? "") { item in
+                e.op_link = OpLinkV(vault: item.vault, item: item.id, title: item.title, vault_name: item.vault_name)
+                e.credential = 0
+                e.credential_manual = true
+            }
+        }
     }
 
     // MARK: sezioni
@@ -202,9 +226,19 @@ struct EditorView: View {
             Picker(L("Credenziale", "Credential"), selection: credChoice) {
                 Text(L("Automatica (regole, 1Password)", "Automatic (rules, 1Password)")).tag("auto")
                 Text(L("Utente e password propri", "Own username and password")).tag("own")
+                Text(L("Elemento 1Password", "1Password item")).tag("op")
                 if !meta.credentials.isEmpty { Divider() }
                 ForEach(meta.credentials, id: \.id) { c in
                     Text(c.folder.map { $0.isEmpty ? c.name : "\($0) › \(c.name)" } ?? c.name).tag(String(c.id))
+                }
+            }
+            if credChoice.wrappedValue == "op" {
+                LabeledContent("1Password") {
+                    HStack {
+                        Text(e.op_link.map { $0.vault_name.isEmpty ? $0.title : "\($0.vault_name) › \($0.title)" } ?? L("nessun elemento", "no item"))
+                            .foregroundStyle(e.op_link == nil ? .secondary : .primary).lineLimit(1)
+                        Button(L("Scegli…", "Choose…")) { pickingOp = true }
+                    }
                 }
             }
             if !conn.credential.isEmpty && credChoice.wrappedValue == "auto" {

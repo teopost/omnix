@@ -192,6 +192,34 @@ fn onepassword(op: &str, v: &Value) -> Result<Value, String> {
     }
 }
 
+/// Utente o password di una connessione da copiare (come «Copia negli appunti» su Windows):
+/// dalla credenziale effettiva (profilo, 1Password, regole) o da quelli propri.
+fn conn_copy(id: u64, password: bool) -> Result<Value, String> {
+    let store = load()?;
+    let c = store.get(id).cloned().ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", id))?;
+    let cred = store.credential_for(&c).0;
+    drop(store);
+    let (user, domain, pw) = match cred {
+        Some(cr) => {
+            let r = cr.resolve(password).map_err(op_hint)?;
+            (r.username, r.domain, r.password)
+        }
+        None => (c.username.clone(), c.domain.clone(), if password { c.password() } else { None }),
+    };
+    let name = c.display_name();
+    if password {
+        let pw = pw.filter(|p| !p.is_empty()).ok_or_else(|| tf!("{}: nessuna password salvata.", "{}: no saved password.", name))?;
+        Ok(json!({ "text": pw }))
+    } else {
+        let u = match (domain.is_empty(), user.is_empty()) {
+            (_, true) => return Err(tf!("{}: nessun nome utente impostato.", "{}: no username set.", name)),
+            (true, false) => user,
+            (false, false) => format!("{domain}\\{user}"),
+        };
+        Ok(json!({ "text": u }))
+    }
+}
+
 /// Sul Mac la CLI `op` di solito manca: si dice come installarla.
 fn op_hint(e: String) -> String {
     if cfg!(target_vendor = "apple") && e.contains("(op)") {
@@ -221,6 +249,9 @@ fn act(v: &Value) -> Result<Value, String> {
         return vc_sync(u(v, "id"));
     }
     // 1Password: vault ed elementi (solo metadati) dalla cache, o riletti con `refresh`.
+    if op == "conn.copy" {
+        return conn_copy(u(v, "id"), s(v, "what") == "password");
+    }
     if op == "op.vaults" || op == "op.items" || op == "cred.test" {
         return onepassword(op, v);
     }
@@ -304,6 +335,50 @@ fn act(v: &Value) -> Result<Value, String> {
             }
             save(&store)?;
             json!({ "id": id })
+        }
+        "cred.duplicate" => {
+            let src = store.credential(u(v, "id")).cloned().ok_or_else(|| t!("Profilo non trovato.", "Profile not found.").to_string())?;
+            let mut c = src.clone();
+            c.id = store.alloc_id();
+            c.name = tf!("{} (copia)", "{} (copy)", src.name);
+            if let Some(pw) = src.local_password() {
+                c.set_local_password(Some(&pw));
+            }
+            let id = c.id;
+            store.credentials.push(c);
+            save(&store)?;
+            json!({ "id": id })
+        }
+        // Più connessioni insieme (menu contestuale): credenziale (0 = automatica), gateway SSH
+        // (0 = nessuno), elemento 1Password (null = scollega).
+        "conn.bulk" => {
+            let list = ids(v);
+            let cred = v.get("credential").and_then(Value::as_u64);
+            let gw = v.get("ssh_gateway").and_then(Value::as_u64);
+            let link = match v.get("op_link") {
+                Some(Value::Null) => Some(None),
+                Some(l) => Some(Some(serde_json::from_value::<omnix_core::onepass::OpLink>(l.clone()).map_err(|e| e.to_string())?)),
+                None => None,
+            };
+            for c in store.connections.iter_mut().filter(|c| list.contains(&c.id)) {
+                if let Some(cid) = cred {
+                    c.credential = cid;
+                    c.credential_manual = cid != 0;
+                    c.op_link = None;
+                }
+                if let Some(g) = gw {
+                    c.ssh_gateway = g;
+                }
+                if let Some(l) = &link {
+                    c.op_link = l.clone();
+                    c.credential_manual = l.is_some();
+                    if l.is_some() {
+                        c.credential = 0;
+                    }
+                }
+            }
+            save(&store)?;
+            json!({ "ok": true })
         }
         "cred.delete" => {
             store.remove_credential(u(v, "id"));
@@ -693,6 +768,10 @@ fn act(v: &Value) -> Result<Value, String> {
                 "backup_dir_effective": Store::backup_dir().display().to_string(),
                 "backup_keep": keep,
                 "reopen_last": store.ui.reopen_last,
+                "rdp_drop_manual": store.ui.rdp_drop_manual,
+                "rdp_no_server_check": store.ui.rdp_no_server_check,
+                "rdp_no_retry": store.ui.rdp_no_retry,
+                "notify_off": store.ui.notify_off,
             })
         }
         "settings.set" => {
@@ -701,8 +780,20 @@ fn act(v: &Value) -> Result<Value, String> {
                 save(&store)?;
                 crate::apply_language(&store);
             }
-            if let Some(r) = v.get("reopen_last").and_then(Value::as_bool) {
-                store.ui.reopen_last = r;
+            let mut changed = false;
+            for (key, field) in [
+                ("reopen_last", &mut store.ui.reopen_last),
+                ("rdp_drop_manual", &mut store.ui.rdp_drop_manual),
+                ("rdp_no_server_check", &mut store.ui.rdp_no_server_check),
+                ("rdp_no_retry", &mut store.ui.rdp_no_retry),
+                ("notify_off", &mut store.ui.notify_off),
+            ] {
+                if let Some(b) = v.get(key).and_then(Value::as_bool) {
+                    *field = b;
+                    changed = true;
+                }
+            }
+            if changed {
                 save(&store)?;
             }
             if v.get("backup_keep").is_some() || v.get("backup_dir").is_some() {

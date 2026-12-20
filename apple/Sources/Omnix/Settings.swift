@@ -1,5 +1,6 @@
 // Profili di credenziali e impostazioni (lingua, cartella dei dati, backup).
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 // MARK: - profili di credenziali
@@ -167,6 +168,10 @@ struct SettingsView: View {
 struct GeneralSettings: View {
     @EnvironmentObject var model: AppModel
     @State private var reopen = false
+    @State private var retry = true
+    @State private var dropPaste = true
+    @State private var serverCheck = true
+    @State private var loginItem = SMAppService.mainApp.status == .enabled
     @State private var lang = ""
     @State private var dataPath = ""
     @State private var customDir: String?
@@ -188,6 +193,25 @@ struct GeneralSettings: View {
                 }
                 Toggle(L("All'avvio riapri le sessioni lasciate aperte", "On launch, reopen the sessions left open"), isOn: $reopen)
                     .onChange(of: reopen) { _, v in model.report(Core.action("settings.set", ["reopen_last": v])) }
+                Toggle(L("Avvia Omnix all'accesso al Mac", "Start Omnix when you log in"), isOn: $loginItem)
+                    .onChange(of: loginItem) { _, v in
+                        do {
+                            if v { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+                        } catch {
+                            model.errorText = error.localizedDescription
+                            loginItem = SMAppService.mainApp.status == .enabled
+                        }
+                    }
+            }
+            Section(L("Sessioni RDP", "RDP sessions")) {
+                Toggle(L("Riconnetti automaticamente le sessioni cadute (ogni 15 secondi, fino a 15 minuti)", "Automatically reconnect dropped sessions (every 15 seconds, up to 15 minutes)"), isOn: $retry)
+                    .onChange(of: retry) { _, v in model.report(Core.action("settings.set", ["rdp_no_retry": !v])) }
+                Toggle(L("Incolla subito i file trascinati sulla sessione (altrimenti solo negli appunti)", "Paste files dropped on the session right away (otherwise clipboard only)"), isOn: $dropPaste)
+                    .onChange(of: dropPaste) { _, v in model.report(Core.action("settings.set", ["rdp_drop_manual": !v])) }
+                Toggle(L("Avvisa se l'identità del server non è verificabile (certificato autofirmato)", "Warn if the server identity cannot be verified (self-signed certificate)"), isOn: $serverCheck)
+                    .onChange(of: serverCheck) { _, v in model.report(Core.action("settings.set", ["rdp_no_server_check": !v])) }
+                Text(L("Un certificato diverso da quello già accettato si segnala sempre.", "A certificate different from the one already accepted is always reported."))
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section(L("Dati", "Data")) {
                 LabeledContent(L("File delle connessioni", "Connections file")) {
@@ -232,6 +256,9 @@ struct GeneralSettings: View {
         guard let s = model.report(Core.action("settings.get")) else { return }
         lang = s["lang"] as? String ?? ""
         reopen = s["reopen_last"] as? Bool ?? false
+        retry = !(s["rdp_no_retry"] as? Bool ?? false)
+        dropPaste = !(s["rdp_drop_manual"] as? Bool ?? false)
+        serverCheck = !(s["rdp_no_server_check"] as? Bool ?? false)
         dataPath = s["data_path"] as? String ?? ""
         customDir = s["custom_dir"] as? String
         backupDir = s["backup_dir_effective"] as? String ?? ""

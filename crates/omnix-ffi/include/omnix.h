@@ -103,6 +103,9 @@ void omnix_remote_poll(OmnixRemote *h);
  * {host, port, fingerprint, type, changed}, rispondere con omnix_term_hostkey),
  * OMNIX_EV_DATA (byte per il terminale). Gli eventi arrivano su un altro thread. */
 enum { OMNIX_EV_DATA = 11 };
+/* Sessione RDP terminata normalmente dal desktop remoto (disconnessione o logoff fatti lì):
+ * come OMNIX_EV_CLOSED, ma senza riconnessione automatica. */
+enum { OMNIX_EV_ENDED = 12 };
 typedef struct Term OmnixTerm;
 typedef void (*omnix_term_cb)(void *ctx, int32_t event, const uint8_t *data, size_t len);
 /* spec: JSON {id, user?, password?, save?, hop_passwords?: {"<id gateway>": "..."}, cols, rows, tab} */

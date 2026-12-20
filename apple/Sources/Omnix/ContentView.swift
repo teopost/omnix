@@ -61,6 +61,9 @@ struct ContentView: View {
         .sheet(item: $model.editingGateway) { g in
             GatewayDetail(gateway: g, inSheet: true).environmentObject(model).frame(width: 560, height: 560)
         }
+        .sheet(item: $model.opLinkTarget) { t in
+            OnePasswordPicker(current: "") { item in model.assignOpLink(item, to: t.conns) }.environmentObject(model)
+        }
         .sheet(item: $model.editingCredential) { c in
             CredentialDetail(cred: c, inSheet: true).environmentObject(model).frame(width: 560, height: 520)
         }
@@ -280,6 +283,14 @@ struct Sidebar: View {
             Button(L("Elimina gateway…", "Delete gateway…"), role: .destructive) { model.deleteGateway(g) }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == id }) {
             Button(L("Proprietà…", "Properties…")) { model.editingCredential = c }
+            Button(L("Duplica", "Duplicate")) { model.duplicateCredential(c) }
+            Menu(L("Copia negli appunti", "Copy to clipboard")) {
+                Button(L("Nome", "Name")) { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
+                if !c.username.isEmpty {
+                    let u = c.domain.isEmpty ? c.username : "\(c.domain)\\\(c.username)"
+                    Button(L("Nome utente", "Username")) { model.copyText(u, L("Nome utente copiato: \(u)", "Username copied: \(u)")) }
+                }
+            }
             Divider()
             Button(L("Elimina profilo…", "Delete profile…"), role: .destructive) { model.deleteCredential(c) }
         } else if !conns.isEmpty {
@@ -317,14 +328,43 @@ struct Sidebar: View {
             Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
                 model.toggleFavorite(c)
             }
-            Button(L("Copia indirizzo", "Copy address")) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(c.address, forType: .string)
+            Menu(L("Copia negli appunti", "Copy to clipboard")) {
+                Button(L("Nome utente", "Username")) { model.copyLogin(c, password: false) }
+                Button("Password") { model.copyLogin(c, password: true) }
+                Divider()
+                Button(L("Indirizzo (\(c.address))", "Address (\(c.address))")) { model.copyText(c.address, L("Indirizzo copiato: \(c.address)", "Address copied: \(c.address)")) }
+                if c.host != c.address { Button("Host (\(c.host))") { model.copyText(c.host, L("Host copiato: \(c.host)", "Host copied: \(c.host)")) } }
+                Button(L("Nome", "Name")) { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
             }
         } else {
             Button(L("Accendi (Wake-on-LAN)", "Wake up (Wake-on-LAN)")) { model.wake(conns) }
         }
         WorkspaceMenu(conns: conns)
+        if conns.contains(where: { $0.protocol != .local }) {
+            Menu(L("Credenziale", "Credential")) {
+                Button(L("Automatica (regole)", "Automatic (rules)")) { model.assignCredential(0, to: conns) }
+                if !model.credentials.isEmpty { Divider() }
+                ForEach(model.credentials) { cr in
+                    Button {
+                        model.assignCredential(cr.id, to: conns)
+                    } label: {
+                        let on = conns.allSatisfy { $0.credential == cr.name }
+                        Text(cr.folder.isEmpty ? cr.name : "\(cr.folder) › \(cr.name)") + Text(on ? "  ✓" : "")
+                    }
+                }
+                Divider()
+                Button(L("Elemento 1Password…", "1Password item…")) { model.opLinkTarget = OpLinkTarget(conns: conns.map(\.id)) }
+            }
+            Menu(L("Gateway SSH", "SSH gateway")) {
+                Button(L("Nessuno (collegamento diretto)", "None (direct connection)") + (conns.allSatisfy { ($0.ssh_gateway ?? 0) == 0 } ? "  ✓" : "")) { model.assignGateway(0, to: conns) }
+                if !model.gateways.isEmpty { Divider() }
+                ForEach(model.gateways) { g in
+                    Button(g.name + (conns.allSatisfy { $0.ssh_gateway == g.id } ? "  ✓" : "")) { model.assignGateway(g.id, to: conns) }
+                }
+                Divider()
+                Button(L("Nuovo gateway SSH…", "New SSH gateway…")) { model.newGateway() }
+            }
+        }
         Divider()
         ColorMenu(meta: meta) { model.setStyle(conns, color: $0) }
         IconMenu(meta: meta) { model.setStyle(conns, icon: $0) }

@@ -56,6 +56,66 @@ final class RemoteTab: SessionTab {
     private var lastPasteboard = NSPasteboard.general.changeCount
     /// Appunti RDP: il modulo nativo va interrogato dal thread principale.
     private var pollTimer: Timer?
+    /// Riconnessione automatica (RDP caduta, es. riavvio della VM), come su Windows: un tentativo
+    /// ogni 15 secondi per al massimo 15 minuti. `retryIn` = secondi al prossimo tentativo.
+    @Published var retryIn: Int?
+    private var wasConnected = false
+    private var retryUntil: Date?
+    private var retryAt: Date?
+    private var retryTimer: Timer?
+    private static let retryEvery: TimeInterval = 15
+    private static let retryFor: TimeInterval = 15 * 60
+
+    static func setting(_ key: String) -> Bool {
+        if case .success(let s) = Core.action("settings.get") { return s[key] as? Bool ?? false }
+        return false
+    }
+
+    /// Ferma i tentativi automatici (connessione riuscita, scheda chiusa, «Interrompi»).
+    func stopRetry() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+        retryUntil = nil
+        retryAt = nil
+        retryIn = nil
+    }
+
+    private func scheduleRetry() {
+        let now = Date()
+        if retryUntil == nil { retryUntil = now.addingTimeInterval(Self.retryFor) }
+        guard let until = retryUntil, now < until else {
+            stopRetry()
+            if case .closed(let why) = phase {
+                phase = .closed(why + L("\n\nRiconnessione automatica interrotta dopo 15 minuti.", "\n\nAutomatic reconnection stopped after 15 minutes."))
+            }
+            return
+        }
+        retryAt = now.addingTimeInterval(Self.retryEvery)
+        retryIn = Int(Self.retryEvery)
+        retryTimer?.invalidate()
+        retryTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let at = self.retryAt else { return }
+                let left = Int(at.timeIntervalSinceNow.rounded(.up))
+                if left <= 0 {
+                    self.retryTimer?.invalidate()
+                    self.retryTimer = nil
+                    self.retryIn = nil
+                    self.connect()
+                } else {
+                    self.retryIn = left
+                }
+            }
+        }
+    }
+
+    /// «Riconnetti ora» durante i tentativi automatici.
+    func retryNow() {
+        retryTimer?.invalidate()
+        retryTimer = nil
+        retryIn = nil
+        connect()
+    }
 
     init(connID: UInt64, proto: Proto, title: String) {
         self.proto = proto
@@ -107,7 +167,10 @@ final class RemoteTab: SessionTab {
         relay = nil
     }
 
-    override func close() { disconnect() }
+    override func close() {
+        stopRetry()
+        disconnect()
+    }
 
     override func reconnect() {
         if case .connected = phase { return }
@@ -159,10 +222,16 @@ final class RemoteTab: SessionTab {
         lastPasteboard = pb.changeCount
         // Il modulo appunti si accorge del cambio e annuncia i file al desktop remoto.
         omnix_remote_poll(h)
+        let what = urls.count == 1 ? L("1 file", "1 file") : L("\(urls.count) file", "\(urls.count) files")
+        // Impostazioni › «Incolla subito i file trascinati» spenta: solo negli appunti.
+        if Self.setting("rdp_drop_manual") {
+            model?.notify(L("\(what) pronti: premi Ctrl+V nella sessione remota (Esplora file o desktop) per incollarli.",
+                            "\(what) ready: press Ctrl+V in the remote session (File Explorer or desktop) to paste."))
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         view.window?.makeKeyAndOrderFront(nil)
         view.window?.makeFirstResponder(view)
-        let what = urls.count == 1 ? L("1 file", "1 file") : L("\(urls.count) file", "\(urls.count) files")
         model?.notify(L("\(what): copia nella sessione remota (incollati dove li hai rilasciati). Se non parte, premi Ctrl+V nella cartella remota.",
                         "\(what): copying to the remote session (pasted where you dropped them). If it does not start, press Ctrl+V in the remote folder."))
         // Si lascia il tempo al desktop remoto di ricevere l'elenco dei formati, poi clic e Ctrl+V.
@@ -194,6 +263,8 @@ final class RemoteTab: SessionTab {
         case OMNIX_EV_CONNECTED:
             phase = .connected
             running = true
+            wasConnected = true
+            stopRetry()
             syncPasteboard()
             view.window?.makeFirstResponder(view)
         case OMNIX_EV_FRAME:
@@ -213,10 +284,16 @@ final class RemoteTab: SessionTab {
             let login = event == Int32(OMNIX_EV_NEED_LOGIN) || event == Int32(OMNIX_EV_WRONG_LOGIN)
             disconnect()
             askCredentials(wrong: wrong, login: login, detail: text)
-        default: // chiusa
+        default: // chiusa (OMNIX_EV_ENDED: terminata dal desktop remoto, niente nuovi tentativi)
             running = false
             phase = .closed(text.isEmpty ? L("Connessione chiusa.", "Connection closed.") : text)
             disconnect()
+            let userEnded = event == Int32(OMNIX_EV_ENDED) && retryUntil == nil
+            if proto == .rdp, !userEnded, wasConnected || retryUntil != nil, !Self.setting("rdp_no_retry") {
+                scheduleRetry()
+            } else {
+                stopRetry()
+            }
         }
     }
 
@@ -558,7 +635,15 @@ struct RemoteTabView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "bolt.horizontal.circle").font(.system(size: 30)).foregroundStyle(.secondary)
                     Text(why).multilineTextAlignment(.center).textSelection(.enabled).frame(maxWidth: 420)
-                    Button(L("Riconnetti", "Reconnect")) { tab.connect() }.keyboardShortcut(.defaultAction)
+                    if let n = tab.retryIn {
+                        Text(L("Riconnessione automatica tra \(n) s…", "Reconnecting automatically in \(n) s…")).foregroundStyle(.secondary)
+                        HStack {
+                            Button(L("Interrompi", "Stop")) { tab.stopRetry() }
+                            Button(L("Riconnetti ora", "Reconnect now")) { tab.retryNow() }.keyboardShortcut(.defaultAction)
+                        }
+                    } else {
+                        Button(L("Riconnetti", "Reconnect")) { tab.connect() }.keyboardShortcut(.defaultAction)
+                    }
                 }
                 .padding(24)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
