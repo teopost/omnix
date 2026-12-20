@@ -49,5 +49,19 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP" >/dev/null
+# Firma: con il certificato "Omnix Dev" (autofirmato, nel portachiavi login) l'identità
+# dell'app resta la stessa tra una compilazione e l'altra, e i permessi del Portachiavi
+# ("Consenti sempre") restano validi. Senza il certificato: firma ad-hoc.
+# OMNIX_SIGN="Developer ID Application: ..." per un'altra identità.
+IDENTITY=${OMNIX_SIGN:-}
+if [[ -z $IDENTITY ]] && security find-certificate -c "Omnix Dev" >/dev/null 2>&1; then
+  IDENTITY="Omnix Dev"
+fi
+if [[ -n $IDENTITY ]]; then
+  codesign --force --sign "$IDENTITY" "$APP" >/dev/null
+  echo "Firmata con: $IDENTITY"
+else
+  codesign --force --sign - "$APP" >/dev/null
+  echo "Firma ad-hoc (nessun certificato \"Omnix Dev\")"
+fi
 echo "Creata $APP (versione $VERSION)"

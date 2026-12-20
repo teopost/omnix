@@ -83,7 +83,7 @@ con chiave corta che xrdp invia. Con Windows e con il server FreeRDP funziona.
 | vCenter: sorgenti, raggruppamento, sincronizzazione (anche all'avvio), VM spente nascoste | ✅ (Impostazioni › vCenter, File › Sincronizza vCenter) |
 | Importazione da CSV e da Remote Desktop Manager (password dal CSV, che poi si può cestinare) | ✅ (File › Importa) |
 | Aspetto del terminale: schema di colori, font, dimensione, cursore, cronologia; anche per singola connessione | ✅ (Impostazioni › Terminale) |
-| Firma ad-hoc | ✅ (build-app.sh) |
+| Firma stabile con un certificato autofirmato "Omnix Dev" (se c'è nel portachiavi), altrimenti ad-hoc; `OMNIX_SIGN` per un'altra identità | ✅ (build-app.sh) |
 | Firma Developer ID e notarizzazione, aggiornamenti (Sparkle) | ❌ servono un account Apple Developer e un certificato Developer ID |
 
 ### Prova dei gateway
