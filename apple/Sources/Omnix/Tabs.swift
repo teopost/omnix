@@ -452,3 +452,108 @@ struct VmCard: View {
         }
     }
 }
+
+// MARK: - scheda informativa (passando sulla scheda)
+
+/// Dati della sessione passando sulla scheda: intestazione con icona e stato, miniatura,
+/// dettagli della connessione e attributi della VM del vCenter.
+struct TabInfoCard: View {
+    @EnvironmentObject var model: AppModel
+    @ObservedObject var tab: SessionTab
+    @State private var shot: NSImage?
+
+    var body: some View {
+        let c = model.conn(tab.connID)
+        VStack(alignment: .leading, spacing: 12) {
+            // Intestazione
+            HStack(alignment: .center, spacing: 10) {
+                if let c {
+                    GlyphView(glyph: c.glyph, color: c.glyphColor, size: 22)
+                        .frame(width: 36, height: 36)
+                        .background(c.glyphColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tab.title).font(.headline).lineLimit(1)
+                    if let c { Text("\(c.protocol.label)  ·  \(c.address)").font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }
+                }
+                Spacer(minLength: 12)
+                stateBadge
+            }
+            if let c, !c.description.trimmingCharacters(in: .whitespaces).isEmpty {
+                Text(c.description).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            if let shot {
+                Image(nsImage: shot).resizable().aspectRatio(contentMode: .fit)
+                    .frame(maxHeight: 150)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+            }
+            section(L("CONNESSIONE", "CONNECTION"), rows(c))
+            if let c, c.vm != nil {
+                section("VCENTER", model.vmRows(c.id).filter { !$0.value.isEmpty && $0.key != "state" }.map { ($0.label, $0.value) })
+            }
+        }
+        .padding(16)
+        .frame(width: 400, alignment: .leading)
+        .onAppear { shot = tab.snapshot() }
+    }
+
+    private var stateBadge: some View {
+        let (text, color): (String, SwiftUI.Color) = {
+            if let r = tab as? RemoteTab, case .connecting = r.phase { return (L("In connessione", "Connecting"), .orange) }
+            if let t = tab as? TermTab, t.retryUntil != nil, !t.running { return (L("Riconnessione", "Reconnecting"), .orange) }
+            return tab.running ? (L("Connessa", "Connected"), .green) : (L("Disconnessa", "Disconnected"), .secondary)
+        }()
+        return HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text).font(.caption.weight(.medium))
+        }
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(color.opacity(0.13), in: Capsule())
+    }
+
+    private func rows(_ c: Conn?) -> [(String, String)] {
+        var r: [(String, String)] = []
+        let f = DateComponentsFormatter()
+        f.allowedUnits = [.hour, .minute]
+        f.unitsStyle = .abbreviated
+        if tab.running, let d = f.string(from: max(60, Date().timeIntervalSince(tab.openedAt))) { r.append((L("Aperta da", "Open for"), d)) }
+        if let c {
+            if !c.username.isEmpty { r.append((L("Utente", "User"), c.domain.isEmpty ? c.username : "\(c.domain)\\\(c.username)")) }
+            if !c.credential.isEmpty { r.append((L("Credenziale", "Credential"), c.credential)) }
+            if !c.group.isEmpty { r.append((L("Cartella", "Folder"), c.group.replacingOccurrences(of: "/", with: " › "))) }
+        }
+        if let v = tab.via { r.append((L("Gateway SSH", "SSH gateway"), v)) }
+        if let t = tab as? TermTab, let p = t.spec.persist {
+            let st: String = switch t.phase {
+            case .new: L("nuova", "new")
+            case .resumed: L("ripresa", "resumed")
+            case .missing: L("\(p.tool) assente sul server", "\(p.tool) not on the server")
+            case .waiting: "…"
+            }
+            r.append((L("Persistenza", "Persistence"), "\(p.tool) «\(p.name)» · \(st)"))
+        }
+        if tab.detachedWindow != nil { r.append((L("Finestra", "Window"), L("separata", "separate"))) }
+        return r
+    }
+
+    @ViewBuilder private func section(_ title: String, _ rows: [(String, String)]) -> some View {
+        if !rows.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 5) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
+                        GridRow {
+                            Text(r.0).foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+                            Text(r.1).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                        }
+                        .font(.callout)
+                    }
+                }
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+}

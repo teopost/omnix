@@ -686,6 +686,8 @@ struct TabButton: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var tab: SessionTab
     @State private var hover = false
+    @State private var showInfo = false
+    @State private var hoverTask: Task<Void, Never>?
 
     var body: some View {
         let active = tab.id == model.activeTab
@@ -722,9 +724,23 @@ struct TabButton: View {
             if active || tab.color != nil { Capsule().fill(tint.opacity(active ? 1 : 0.6)).frame(height: 2.5).padding(.horizontal, 6) }
         }
         .contentShape(Rectangle())
-        .onHover { hover = $0 }
-        .help(model.tabInfo(tab))
-        .onTapGesture { model.show(tabID: tab.id) }
+        .onHover { on in
+            hover = on
+            hoverTask?.cancel()
+            if on {
+                // Come un tooltip: dopo una breve pausa con il mouse fermo sulla scheda.
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(650))
+                    if !Task.isCancelled, hover { showInfo = true }
+                }
+            } else {
+                showInfo = false
+            }
+        }
+        .popover(isPresented: $showInfo, arrowEdge: .bottom) {
+            TabInfoCard(tab: tab).environmentObject(model)
+        }
+        .onTapGesture { showInfo = false; model.show(tabID: tab.id) }
         .contextMenu {
             Button(L("Riconnetti", "Reconnect"), systemImage: "arrow.clockwise") { tab.reconnect() }.disabled(tab.running)
             if tab.detachedWindow == nil {
