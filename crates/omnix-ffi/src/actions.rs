@@ -516,7 +516,8 @@ fn act(v: &Value) -> Result<Value, String> {
                 }
                 if let Some(l) = &link {
                     c.op_link = l.clone();
-                    c.credential_manual = l.is_some();
+                    // Come su Windows: elemento collegato = credential_manual falso.
+                    c.credential_manual = false;
                     if l.is_some() {
                         c.credential = 0;
                     }

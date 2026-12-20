@@ -180,7 +180,7 @@ struct EditorView: View {
             OnePasswordPicker(current: e.op_link.map { "op://\($0.vault)/\($0.item)" } ?? "") { item in
                 e.op_link = OpLinkV(vault: item.vault, item: item.id, title: item.title, vault_name: item.vault_name)
                 e.credential = 0
-                e.credential_manual = true
+                e.credential_manual = false
             }
         }
     }

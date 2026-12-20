@@ -713,6 +713,10 @@ impl Store {
             if std::mem::take(&mut c.tmux_legacy) && c.persist.is_none() {
                 c.persist = Persist::Tmux;
             }
+            // Elemento 1Password collegato salvato dal Mac (≤ 0.1.9) con credential_manual vero.
+            if c.op_link.is_some() {
+                c.credential_manual = false;
+            }
         }
         if s.upgrade() {
             let _ = s.save();
@@ -810,14 +814,16 @@ impl Store {
         crate::rules::credential(&self.rules, c)
     }
 
-    /// Credenziale effettiva della connessione e da dove viene. Ordine: scelta a mano, elemento
-    /// 1Password collegato, regole, utente e password della connessione (None).
+    /// Credenziale effettiva della connessione e da dove viene. Ordine: elemento 1Password
+    /// collegato, scelta a mano, regole, utente e password della connessione (None).
     pub fn credential_for(&self, c: &Connection) -> (Option<crate::creds::Credential>, String) {
-        if c.credential_manual {
-            return (self.credential(c.credential).cloned(), String::new());
-        }
+        // Prima l'elemento 1Password collegato: le versioni Mac fino alla 0.1.9 lo salvavano
+        // con credential_manual vero (e credenziale 0), che altrimenti lo nasconderebbe.
         if let Some(l) = &c.op_link {
             return (Some(l.credential()), t!("elemento 1Password collegato", "linked 1Password item").into());
+        }
+        if c.credential_manual {
+            return (self.credential(c.credential).cloned(), String::new());
         }
         match self.effective_credential(c) {
             (id, Some(r)) => (self.credential(id).cloned(), tf!("regola «{}»", "rule \"{}\"", r.title())),
@@ -1044,5 +1050,21 @@ mod persist_tests {
         assert_eq!(p, [Persist::Tmux, Persist::Herdr, Persist::None, Persist::Screen]);
         let out = serde_json::to_string(&s.connections).unwrap();
         assert!(out.contains(r#""persist":"tmux""#) && !out.contains(r#""tmux":"#));
+    }
+}
+
+#[cfg(test)]
+mod op_link_tests {
+    use super::*;
+
+    /// Elemento 1Password collegato con credential_manual vero (salvato dal Mac ≤ 0.1.9): vince
+    /// l'elemento, non "nessuna credenziale".
+    #[test]
+    fn linked_item_wins_over_manual_flag() {
+        let store = Store::default();
+        let link: crate::onepass::OpLink = serde_json::from_value(serde_json::json!({"vault":"v","item":"i","title":"T"})).unwrap();
+        let c = Connection { credential_manual: true, credential: 0, op_link: Some(link), ..Default::default() };
+        let (cred, why) = store.credential_for(&c);
+        assert!(cred.is_some_and(|cr| cr.op_ref.contains("v/i")), "{why}");
     }
 }
