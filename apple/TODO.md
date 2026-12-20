@@ -3,11 +3,11 @@
 Confronto con l'app Windows (`src/`). Spuntate quelle fatte; in corso quelle con *(in corso)*.
 
 ## Sessioni e schede
-- [ ] Notifiche: fine dei comandi lunghi (≥ 10 s) e campanello del terminale, pallino sulla scheda, opzione per disattivarle *(in corso)*
-- [ ] Schede riordinabili trascinandole *(in corso)*
-- [ ] Colore della scheda (menu della scheda) *(in corso)*
-- [ ] Staccare una scheda in una finestra propria e riattaccarla *(in corso)*
-- [ ] Panoramica: miniature delle sessioni aperte (⌘⇧O) *(in corso)*
+- [x] Notifiche: fine dei comandi lunghi (≥ 10 s) e campanello del terminale, pallino sulla scheda, opzione per disattivarle
+- [x] Schede riordinabili trascinandole
+- [x] Colore della scheda (menu della scheda)
+- [x] Staccare una scheda in una finestra propria e riattaccarla
+- [x] Panoramica: miniature delle sessioni aperte (⌘⇧O)
 - [ ] Schermo intero della sola sessione (Ctrl+Shift+Invio su Windows)
 - [ ] «Copia negli appunti» dal menu della scheda
 - [ ] «Termina la sessione tmux e chiudi»
@@ -16,9 +16,9 @@ Confronto con l'app Windows (`src/`). Spuntate quelle fatte; in corso quelle con
 - [ ] Stato della persistenza tmux nella barra di stato
 
 ## Pannello connessioni
-- [ ] Cartelle per i profili di credenziali (nuova, rinomina, elimina, albero) *(in corso)*
-- [ ] Cartelle per gli spazi di lavoro *(in corso)*
-- [ ] «Ordina alfabeticamente» (cartelle, preferiti, credenziali, spazi di lavoro) *(in corso)*
+- [x] Cartelle per i profili di credenziali (nuova, rinomina, elimina, albero)
+- [x] Cartelle per gli spazi di lavoro
+- [x] «Ordina alfabeticamente» (cartelle, preferiti, credenziali, spazi di lavoro)
 - [ ] «Descrizione…» modificabile dal menu contestuale
 - [ ] «Connetti con client esterno» per SSH (Terminale / iTerm)
 - [ ] Tabella della cartella: «Seleziona tutte», colonne Stato / Credenziale / Ultimo uso, filtro sui campi vCenter e VM accese/spente
