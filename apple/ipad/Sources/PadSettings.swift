@@ -44,7 +44,7 @@ struct PadSettings: View {
                     NavigationLink { GatewaysView() } label: { Label(L("Gateway SSH", "SSH gateways"), systemImage: "arrow.triangle.branch") }
                 }
                 Section(L("Accesso", "Sign-in")) {
-                    NavigationLink { CredentialsView() } label: { Label(L("Profili di credenziali", "Credential profiles"), systemImage: "person.badge.key") }
+                    NavigationLink { CredentialsView() } label: { Label(L("Profili di credenziali", "Credential profiles"), systemImage: Glyph.key.menuSymbol) }
                 }
             }
             .navigationTitle(L("Impostazioni", "Settings"))

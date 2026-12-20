@@ -348,7 +348,7 @@ struct TermTabView: View {
                             .foregroundStyle(tab.phase == .missing ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
                     }
                     if let v = tab.via {
-                        Label(L("Via \(v)", "Through \(v)"), systemImage: "point.3.connected.trianglepath.dotted").foregroundStyle(.secondary)
+                        Label(L("Via \(v)", "Through \(v)"), systemImage: Glyph.network.menuSymbol).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if !tab.running {

@@ -50,10 +50,10 @@ struct ContentView: View {
                         Button { model.newConnection(p) } label: { Label(p.label, systemImage: p.symbol) }
                     }
                     Divider()
-                    Button { model.newFolder() } label: { Label(L("Nuova cartella…", "New folder…"), systemImage: "folder.badge.plus") }
-                    Button { model.newWorkspace() } label: { Label(L("Nuovo spazio di lavoro…", "New workspace…"), systemImage: "square.stack.3d.up") }
-                    Button { model.newGateway() } label: { Label(L("Nuovo gateway SSH…", "New SSH gateway…"), systemImage: "point.3.connected.trianglepath.dotted") }
-                    Button { model.newCredential() } label: { Label(L("Nuovo profilo di credenziali…", "New credential profile…"), systemImage: "person.badge.key") }
+                    Button { model.newFolder() } label: { Label(L("Nuova cartella…", "New folder…"), systemImage: Glyph.folder.menuSymbol) }
+                    Button { model.newWorkspace() } label: { Label(L("Nuovo spazio di lavoro…", "New workspace…"), systemImage: Glyph.grid.menuSymbol) }
+                    Button { model.newGateway() } label: { Label(L("Nuovo gateway SSH…", "New SSH gateway…"), systemImage: Glyph.network.menuSymbol) }
+                    Button { model.newCredential() } label: { Label(L("Nuovo profilo di credenziali…", "New credential profile…"), systemImage: Glyph.key.menuSymbol) }
                 } label: {
                     Label(L("Nuovo", "New"), systemImage: "plus")
                 }
@@ -699,7 +699,7 @@ struct TabButton: View {
                     .help(L("In una finestra separata", "In a separate window"))
             }
             if let v = tab.via {
-                Image(systemName: "point.3.connected.trianglepath.dotted").font(.caption2).foregroundStyle(.secondary)
+                Image(systemName: Glyph.network.menuSymbol).font(.caption2).foregroundStyle(.secondary)
                     .help(L("Via gateway SSH: \(v)", "Through SSH gateway: \(v)"))
             }
             ZStack {
