@@ -135,6 +135,51 @@ final class RemoteTab: SessionTab {
 
     func ctrlAltDel() { if let h = handle { omnix_remote_ctrl_alt_del(h) } }
 
+    /// File trascinati sulla sessione RDP (come su Windows): vanno negli appunti come "copia file"
+    /// (il canale appunti di RDP trasferisce anche i file) e si incollano dove sono stati
+    /// rilasciati, con un clic e Ctrl+V nella sessione remota.
+    func dropFiles(_ urls: [URL], at point: (UInt32, UInt32)) {
+        guard let h = handle, proto == .rdp, !urls.isEmpty else { return }
+        let model = AppModel.shared
+        guard case .connected = phase else {
+            model?.errorText = L("Sessione RDP non connessa: impossibile copiare i file.", "The RDP session is not connected: cannot copy files.")
+            return
+        }
+        if case .success(let v) = Core.action("conn.get", ["id": connID]), ((v["connection"] as? [String: Any])?["redirect_clipboard"] as? Bool) == false {
+            model?.errorText = L("Per copiare file serve la redirezione degli appunti: attivala nelle proprietà della connessione (Risorse locali) e riconnettiti.",
+                                 "Copying files requires clipboard redirection: turn it on in the connection properties (Local resources) and reconnect.")
+            return
+        }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        guard pb.writeObjects(urls as [NSURL]) else {
+            model?.errorText = L("Impossibile mettere i file negli appunti.", "Could not put the files on the clipboard.")
+            return
+        }
+        lastPasteboard = pb.changeCount
+        // Il modulo appunti si accorge del cambio e annuncia i file al desktop remoto.
+        omnix_remote_poll(h)
+        NSApp.activate(ignoringOtherApps: true)
+        view.window?.makeKeyAndOrderFront(nil)
+        view.window?.makeFirstResponder(view)
+        let what = urls.count == 1 ? L("1 file", "1 file") : L("\(urls.count) file", "\(urls.count) files")
+        model?.notify(L("\(what): copia nella sessione remota (incollati dove li hai rilasciati). Se non parte, premi Ctrl+V nella cartella remota.",
+                        "\(what): copying to the remote session (pasted where you dropped them). If it does not start, press Ctrl+V in the remote folder."))
+        // Si lascia il tempo al desktop remoto di ricevere l'elenco dei formati, poi clic e Ctrl+V.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, let h = self.handle else { return }
+            let (x, y) = point
+            omnix_remote_pointer(h, x, y, 0)
+            omnix_remote_pointer(h, x, y, 1)
+            omnix_remote_pointer(h, x, y, 0)
+            let ctrl = UInt16(kVK_Control), v = UInt16(kVK_ANSI_V)
+            omnix_remote_key(h, ctrl, true, "", "")
+            omnix_remote_key(h, v, true, "", "v")
+            omnix_remote_key(h, v, false, "", "")
+            omnix_remote_key(h, ctrl, false, "", "")
+        }
+    }
+
     /// Appunti del Mac verso il desktop remoto, se sono cambiati.
     func syncPasteboard() {
         let pb = NSPasteboard.general
@@ -286,6 +331,27 @@ final class RemoteView: NSView {
         layer?.contentsGravity = .resizeAspect
         layer?.magnificationFilter = .linear
         layer?.minificationFilter = .trilinear
+        registerForDraggedTypes([.fileURL])
+    }
+
+    // MARK: trascinamento di file (RDP)
+
+    private func droppedURLs(_ info: NSDraggingInfo) -> [URL] {
+        info.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard let t = tab, t.proto == .rdp, case .connected = t.phase, !droppedURLs(sender).isEmpty else { return [] }
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { draggingEntered(sender) }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = droppedURLs(sender)
+        guard let t = tab, !urls.isEmpty else { return false }
+        t.dropFiles(urls, at: remotePoint(convert(sender.draggingLocation, from: nil)))
+        return true
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -360,7 +426,11 @@ final class RemoteView: NSView {
     }
 
     private func remotePoint(_ e: NSEvent) -> (UInt32, UInt32) {
-        let p = convert(e.locationInWindow, from: nil)
+        remotePoint(convert(e.locationInWindow, from: nil))
+    }
+
+    /// Punto della vista → pixel del desktop remoto.
+    private func remotePoint(_ p: NSPoint) -> (UInt32, UInt32) {
         let r = imageRect
         guard r.width > 0, fbSize.w > 0 else { return (0, 0) }
         let x = ((p.x - r.minX) / r.width * CGFloat(fbSize.w)).clamped(0, CGFloat(fbSize.w - 1))
