@@ -44,6 +44,13 @@ struct OmnixApp: App {
                 Button(L("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del")) { (model.activeSession as? RemoteTab)?.ctrlAltDel() }
                     .disabled(!(model.activeSession is RemoteTab))
                 Button(L("Dashboard", "Dashboard")) { model.activeTab = nil }.keyboardShortcut("0")
+                Button(L("Panoramica delle sessioni", "Sessions overview")) { model.overviewOpen = true }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(model.tabs.isEmpty)
+                Button(L("Sposta la scheda in una nuova finestra", "Move the tab to a new window")) {
+                    if let t = model.activeSession { model.detach(t) }
+                }
+                .disabled(model.activeSession == nil)
                 Button(L("Scheda successiva", "Next tab")) { model.cycleTab(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
                 Button(L("Scheda precedente", "Previous tab")) { model.cycleTab(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
                 Divider()

@@ -20,6 +20,10 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
     let spec: SessionSpec
     /// Titolo del terminale ("utente@host: /cartella"): cartella dei download.
     var termTitle = ""
+    /// Notifica di fine comando: comando in corso e ultimo output.
+    var cmdStart: (Date, String)?
+    var cmdTimer: Timer?
+    let lastOutput = OutputClock()
 
     init(connID: UInt64, spec: SessionSpec) {
         self.spec = spec
@@ -28,6 +32,8 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
         view.processDelegate = self
         view.tab = self
         view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        let out = lastOutput
+        view.setProcessOutputHandler { out.touch() }
         if let s = spec.style { view.apply(s) }
         start()
     }
@@ -65,6 +71,15 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
         Task { @MainActor in self.termTitle = title }
     }
     nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
+    nonisolated func bellRang(source: LocalProcessTerminalView, style: BellStyle) {
+        Task { @MainActor in
+            if style.playsSound { source.playDefaultBell() }
+            AppModel.shared?.notice(from: self, L("Campanella dal terminale", "Terminal bell"))
+        }
+    }
+    nonisolated func notificationPosted(source: LocalProcessTerminalView, title: String, body: String) {
+        Task { @MainActor in AppModel.shared?.notice(from: self, title.isEmpty ? body : "\(title): \(body)") }
+    }
     nonisolated func processTerminated(source: TerminalView, exitCode: Int32?) {
         Task { @MainActor in
             self.running = false
@@ -81,7 +96,9 @@ final class AppModel: ObservableObject {
     @Published var search = ""
     @Published var selection = Set<String>()
     @Published var tabs: [SessionTab] = []
-    @Published var activeTab: UUID?
+    @Published var activeTab: UUID? {
+        didSet { tabs.first { $0.id == activeTab }?.attention = false }
+    }
     @Published var editing: Conn?
     /// Gateway e profilo di credenziali aperti in una finestra ("Proprietà…").
     @Published var editingGateway: Gateway?
@@ -94,10 +111,15 @@ final class AppModel: ObservableObject {
     /// «Ultima sessione»: le schede aperte all'ultima chiusura (come su Windows), da riaprire.
     @Published var lastSession: Workspace?
     @Published var credentials: [CredView] = []
+    /// Cartelle delle sezioni Credenziali e Spazi di lavoro.
+    @Published var credFolders: [String] = []
+    @Published var wsFolders: [String] = []
     /// Messaggio breve in basso (Wake-on-LAN, salvataggi).
     @Published var toast: String?
     /// Ricerca rapida (⌘K).
     @Published var paletteOpen = false
+    /// Panoramica delle sessioni (⌘⇧O).
+    @Published var overviewOpen = false
     /// Risultato di un comando in una finestra.
     @Published var output: CommandOutput?
     /// Connessioni al volo (connessione rapida), non salvate nel file dati.
@@ -152,16 +174,16 @@ final class AppModel: ObservableObject {
         library = Core.load()
         if let e = library.error { errorText = e; return }
         gateways = (try? Core.action("gw.list", key: "gateways", as: [Gateway].self).get()) ?? []
-        workspaces = ((try? Core.action("ws.list", key: "workspaces", as: [Workspace].self).get()) ?? [])
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        // Ordine del file dati (come su Windows): «Ordina alfabeticamente» lo ripristina.
+        workspaces = (try? Core.action("ws.list", key: "workspaces", as: [Workspace].self).get()) ?? []
         if case .success(let r) = Core.action("session.last"), let ids = (r["items"] as? [NSNumber])?.map(\.uint64Value), !ids.isEmpty {
             lastSession = Workspace(id: Workspace.lastID, name: L("Ultima sessione", "Last session"), folder: "", favorite: false,
                                     active: (r["active"] as? NSNumber)?.uint64Value ?? 0, last_used: 0, items: ids)
         } else {
             lastSession = nil
         }
-        credentials = ((try? Core.action("cred.list", key: "credentials", as: [CredView].self).get()) ?? [])
-            .sorted { "\($0.folder)/\($0.name)".localizedStandardCompare("\($1.folder)/\($1.name)") == .orderedAscending }
+        credentials = (try? Core.action("cred.list", key: "credentials", as: [CredView].self).get()) ?? []
+        loadSecFolders()
     }
 
     /// Mostra un messaggio breve che sparisce da solo.
@@ -282,6 +304,11 @@ final class AppModel: ObservableObject {
 
     func close(_ t: SessionTab) {
         t.close()
+        if let w = t.detachedWindow {
+            t.detachedWindow = nil
+            w.delegate = nil
+            w.close()
+        }
         if let i = tabs.firstIndex(where: { $0.id == t.id }) {
             tabs.remove(at: i)
             if activeTab == t.id { activeTab = tabs.indices.contains(i) ? tabs[i].id : tabs.last?.id }

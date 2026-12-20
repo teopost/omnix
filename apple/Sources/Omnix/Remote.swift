@@ -14,6 +14,13 @@ class SessionTab: NSObject, Identifiable, ObservableObject {
     @Published var running = true
     /// Gateway SSH da cui passa la sessione ("dmz › bastion"), se c'è.
     @Published var via: String?
+    /// Notifica arrivata mentre non la guardavi: pallino sulla scheda.
+    @Published var attention = false
+    /// Colore scelto per la scheda ("#RRGGBB"); nil = colore della connessione.
+    @Published var color: String?
+    /// Finestra in cui è stata staccata la scheda.
+    @Published var detachedWindow: NSWindow?
+    var detachedDelegate: NSObject?
 
     init(connID: UInt64, title: String) {
         self.connID = connID
@@ -652,11 +659,23 @@ struct RemoteTabView: View {
     }
 }
 
+/// Ospita la vista di una sessione. La vista sta in un contenitore: così può passare da una
+/// finestra all'altra (scheda staccata e riattaccata) senza che SwiftUI la tolga dalla nuova.
 struct SessionHost: NSViewRepresentable {
     let view: NSView
     func makeNSView(context: Context) -> NSView {
+        let box = NSView()
+        adopt(box)
         DispatchQueue.main.async { view.window?.makeFirstResponder(view) }
-        return view
+        return box
     }
-    func updateNSView(_ nsView: NSView, context: Context) {}
+    func updateNSView(_ box: NSView, context: Context) {
+        if view.superview == nil { adopt(box) }
+    }
+    private func adopt(_ box: NSView) {
+        view.removeFromSuperview()
+        view.frame = box.bounds
+        view.autoresizingMask = [.width, .height]
+        box.addSubview(view)
+    }
 }

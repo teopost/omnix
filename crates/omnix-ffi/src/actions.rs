@@ -43,6 +43,15 @@ fn merge<T: serde::Serialize + serde::de::DeserializeOwned>(cur: &T, patch: &Val
     serde_json::from_value(v).map_err(|e| e.to_string())
 }
 
+/// Cartelle degli elementi (profili o spazi di lavoro) e cartelle create a mano di una sezione.
+fn sec_folders<'a>(store: &'a mut Store, sec: &str) -> Result<(Vec<&'a mut String>, &'a mut Vec<String>), String> {
+    match sec {
+        "cred" => Ok((store.credentials.iter_mut().map(|c| &mut c.folder).filter(|f| !f.is_empty()).collect(), &mut store.cred_folders)),
+        "ws" => Ok((store.workspaces.iter_mut().map(|w| &mut w.folder).filter(|f| !f.is_empty()).collect(), &mut store.ws_folders)),
+        _ => Err("sezione sconosciuta".into()),
+    }
+}
+
 fn cred_view(store: &Store, c: &Credential) -> Value {
     json!({
         "id": c.id,
@@ -249,6 +258,19 @@ fn act(v: &Value) -> Result<Value, String> {
         return vc_sync(u(v, "id"));
     }
     // 1Password: vault ed elementi (solo metadati) dalla cache, o riletti con `refresh`.
+    // Notifiche di fine comando: riga del cursore → comando digitato / prompt della shell.
+    if op == "term.line" {
+        use omnix_core::shell::*;
+        let line = s(v, "line");
+        return Ok(json!({ "command": command_of(line), "prompt": looks_like_prompt(line), "user_prompt": is_user_prompt(line) }));
+    }
+    if op == "term.finished" {
+        let cmd = s(v, "command");
+        let short: String = cmd.chars().take(40).collect();
+        let ell = if cmd.chars().count() > 40 { "…" } else { "" };
+        let d = omnix_core::shell::human_duration(u(v, "secs"));
+        return Ok(json!({ "text": tf!("«{short}{ell}» terminato dopo {d}", "\"{short}{ell}\" finished after {d}") }));
+    }
     if op == "ssh.upload" || op == "ssh.download" {
         return crate::transfer(v);
     }
@@ -289,6 +311,126 @@ fn act(v: &Value) -> Result<Value, String> {
         }
         "folder.style" => {
             store.set_folder_style(s(v, "path"), s(v, "color"), s(v, "icon"));
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // ------------------------------------------- cartelle di credenziali e spazi di lavoro
+        // sec = "cred" | "ws". Cartelle = quelle create a mano + quelle dei profili/spazi (con
+        // tutti i livelli intermedi), come su Windows.
+        "secfolder.list" => {
+            let (items, manual) = sec_folders(&mut store, s(v, "sec"))?;
+            let mut all: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            for f in items.iter().map(|f| f.trim_matches('/').to_string()).chain(manual.iter().cloned()) {
+                let mut p = f.as_str();
+                while !p.is_empty() {
+                    all.insert(p.to_string());
+                    p = omnix_core::tree::parent_folder(p);
+                }
+            }
+            json!({ "folders": all.into_iter().collect::<Vec<_>>() })
+        }
+        "secfolder.create" => {
+            let name = s(v, "name").trim().replace('/', "-");
+            if name.is_empty() {
+                return Err(t!("La cartella deve avere un nome.", "The folder needs a name.").into());
+            }
+            let parent = s(v, "parent").trim_matches('/').to_string();
+            let path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+            let (items, manual) = sec_folders(&mut store, s(v, "sec"))?;
+            let exists = manual.iter().any(|f| f.eq_ignore_ascii_case(&path))
+                || items.iter().any(|f| { let f = f.trim_matches('/'); f.eq_ignore_ascii_case(&path) || f.to_lowercase().starts_with(&format!("{}/", path.to_lowercase())) });
+            if exists {
+                return Err(tf!("La cartella «{name}» esiste già.", "The folder \"{name}\" already exists."));
+            }
+            manual.push(path.clone());
+            save(&store)?;
+            json!({ "path": path })
+        }
+        "secfolder.rename" => {
+            let path = s(v, "path").trim_matches('/').to_string();
+            let name = s(v, "name").trim().replace('/', "-");
+            if name.is_empty() {
+                return Err(t!("La cartella deve avere un nome.", "The folder needs a name.").into());
+            }
+            let parent = omnix_core::tree::parent_folder(&path).to_string();
+            let new_path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+            let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
+            let re = |g: &str| format!("{new_path}{}", &g[path.len()..]);
+            let (items, manual) = sec_folders(&mut store, s(v, "sec"))?;
+            if !new_path.eq_ignore_ascii_case(&path) && (manual.iter().any(|f| f.eq_ignore_ascii_case(&new_path)) || items.iter().any(|f| f.trim_matches('/').eq_ignore_ascii_case(&new_path))) {
+                return Err(tf!("Esiste già una cartella «{name}».", "A folder named \"{name}\" already exists."));
+            }
+            for f in items.into_iter().chain(manual.iter_mut()) {
+                let g = f.trim_matches('/').to_string();
+                if inside(&g) {
+                    *f = re(&g);
+                }
+            }
+            save(&store)?;
+            json!({ "path": new_path })
+        }
+        "secfolder.delete" => {
+            // I profili/spazi contenuti non si eliminano: salgono di un livello.
+            let path = s(v, "path").trim_matches('/').to_string();
+            let parent = omnix_core::tree::parent_folder(&path).to_string();
+            let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
+            let up = |g: &str| {
+                let rest = g[path.len()..].trim_start_matches('/');
+                match (parent.is_empty(), rest.is_empty()) {
+                    (_, true) => parent.clone(),
+                    (true, false) => rest.to_string(),
+                    (false, false) => format!("{parent}/{rest}"),
+                }
+            };
+            let (items, manual) = sec_folders(&mut store, s(v, "sec"))?;
+            let mut moved = 0;
+            for f in items {
+                let g = f.trim_matches('/').to_string();
+                if inside(&g) {
+                    *f = up(&g);
+                    moved += 1;
+                }
+            }
+            manual.retain(|f| f != &path);
+            for f in manual.iter_mut() {
+                if inside(f) {
+                    *f = up(f);
+                }
+            }
+            manual.retain(|f| !f.is_empty());
+            manual.dedup();
+            save(&store)?;
+            json!({ "moved": moved })
+        }
+        "secfolder.count" => {
+            let path = s(v, "path").trim_matches('/').to_string();
+            let (items, _) = sec_folders(&mut store, s(v, "sec"))?;
+            let n = items.iter().filter(|f| { let g = f.trim_matches('/'); g == path || g.starts_with(&format!("{path}/")) }).count();
+            json!({ "count": n })
+        }
+        "secfolder.put" => {
+            // Sposta profili/spazi (ids) nella cartella `folder` ("" = fuori dalle cartelle).
+            let ids: Vec<u64> = v.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+            let folder = s(v, "folder").trim_matches('/').to_string();
+            match s(v, "sec") {
+                "cred" => store.credentials.iter_mut().filter(|c| ids.contains(&c.id)).for_each(|c| c.folder = folder.clone()),
+                _ => store.workspaces.iter_mut().filter(|w| ids.contains(&w.id)).for_each(|w| w.folder = folder.clone()),
+            }
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // Ordine alfabetico (come «Ordina alfabeticamente» su Windows).
+        "sort.alpha" => {
+            match s(v, "what") {
+                "creds" => store.credentials.sort_by_key(|c| c.name.to_lowercase()),
+                "ws" => store.workspaces.sort_by_key(|w| w.name.to_lowercase()),
+                "gws" => store.gateways.sort_by_key(|g| g.name.to_lowercase()),
+                "favs" => store.fav_order.clear(),
+                "folder" => {
+                    store.order.remove(s(v, "path"));
+                }
+                _ => return Err("sort.alpha: what?".into()),
+            }
             save(&store)?;
             json!({ "ok": true })
         }

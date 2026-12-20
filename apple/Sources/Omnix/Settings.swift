@@ -169,6 +169,7 @@ struct GeneralSettings: View {
     @EnvironmentObject var model: AppModel
     @State private var reopen = false
     @State private var retry = true
+    @State private var notify = true
     @State private var dropPaste = true
     @State private var serverCheck = true
     @State private var loginItem = SMAppService.mainApp.status == .enabled
@@ -202,6 +203,10 @@ struct GeneralSettings: View {
                             loginItem = SMAppService.mainApp.status == .enabled
                         }
                     }
+            }
+            Section(L("Notifiche", "Notifications")) {
+                Toggle(L("Avvisa quando finisce un comando lungo (almeno 10 secondi) o suona il campanello in una sessione che non stai guardando", "Notify when a long command (10 seconds or more) finishes or the bell rings in a session you are not looking at"), isOn: $notify)
+                    .onChange(of: notify) { _, v in model.report(Core.action("settings.set", ["notify_off": !v])) }
             }
             Section(L("Sessioni RDP", "RDP sessions")) {
                 Toggle(L("Riconnetti automaticamente le sessioni cadute (ogni 15 secondi, fino a 15 minuti)", "Automatically reconnect dropped sessions (every 15 seconds, up to 15 minutes)"), isOn: $retry)
@@ -257,6 +262,7 @@ struct GeneralSettings: View {
         lang = s["lang"] as? String ?? ""
         reopen = s["reopen_last"] as? Bool ?? false
         retry = !(s["rdp_no_retry"] as? Bool ?? false)
+        notify = !(s["notify_off"] as? Bool ?? false)
         dropPaste = !(s["rdp_drop_manual"] as? Bool ?? false)
         serverCheck = !(s["rdp_no_server_check"] as? Bool ?? false)
         dataPath = s["data_path"] as? String ?? ""

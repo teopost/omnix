@@ -167,5 +167,39 @@ fn gateways_commands_workspaces_quick() {
         assert_eq!(act(json!({"op":"ssh.keys"}))["keys"].as_array().unwrap().len(), 1);
     }
 
+    // Cartelle delle credenziali: crea, sposta dentro, rinomina, elimina (il profilo sale).
+    let k1 = act(json!({"op":"cred.save","id":0,"name":"zeta"}))["id"].as_u64().unwrap();
+    let k2 = act(json!({"op":"cred.save","id":0,"name":"alfa"}))["id"].as_u64().unwrap();
+    assert_eq!(act(json!({"op":"secfolder.create","sec":"cred","parent":"","name":"Clienti"}))["path"], "Clienti");
+    assert_eq!(act(json!({"op":"secfolder.create","sec":"cred","parent":"Clienti","name":"Acme"}))["path"], "Clienti/Acme");
+    assert!(call(omnix_action(CString::new(json!({"op":"secfolder.create","sec":"cred","parent":"","name":"clienti"}).to_string()).unwrap().as_ptr())).get("error").is_some());
+    act(json!({"op":"secfolder.put","sec":"cred","ids":[k1],"folder":"Clienti/Acme"}));
+    assert_eq!(act(json!({"op":"secfolder.count","sec":"cred","path":"Clienti"}))["count"], 1);
+    assert_eq!(act(json!({"op":"secfolder.rename","sec":"cred","path":"Clienti","name":"Customers"}))["path"], "Customers");
+    let folder_of = |id: u64| act(json!({"op":"cred.list"}))["credentials"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap()["folder"].as_str().unwrap().to_string();
+    assert_eq!(folder_of(k1), "Customers/Acme");
+    assert_eq!(act(json!({"op":"secfolder.list","sec":"cred"}))["folders"], json!(["Customers", "Customers/Acme"]));
+    act(json!({"op":"secfolder.delete","sec":"cred","path":"Customers"}));
+    assert_eq!(folder_of(k1), "Acme");
+    assert_eq!(act(json!({"op":"secfolder.list","sec":"cred"}))["folders"], json!(["Acme"]));
+    // Ordina alfabeticamente.
+    let names = || act(json!({"op":"cred.list"}))["credentials"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let before = names();
+    assert!(before.iter().position(|n| n == "zeta") < before.iter().position(|n| n == "alfa"));
+    act(json!({"op":"sort.alpha","what":"creds"}));
+    let after = names();
+    assert!(after.iter().position(|n| n == "alfa") < after.iter().position(|n| n == "zeta"));
+    let _ = k2;
+    // Cartelle degli spazi di lavoro.
+    act(json!({"op":"secfolder.create","sec":"ws","parent":"","name":"Turni"}));
+    assert_eq!(act(json!({"op":"secfolder.list","sec":"ws"}))["folders"], json!(["Turni"]));
+
+    // Righe del terminale (notifica di fine comando).
+    let l = act(json!({"op":"term.line","line":"admin@srv:~ $ apt upgrade"}));
+    assert_eq!(l["command"], "apt upgrade");
+    assert_eq!(l["prompt"], false);
+    assert_eq!(act(json!({"op":"term.line","line":"admin@srv:~ $ "}))["prompt"], true);
+    assert!(act(json!({"op":"term.finished","command":"apt upgrade","secs":75}))["text"].as_str().unwrap().contains("1 min 15 s"));
+
     let _ = std::fs::remove_dir_all(&home);
 }

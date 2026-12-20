@@ -67,6 +67,7 @@ struct ContentView: View {
         .sheet(item: $model.editingCredential) { c in
             CredentialDetail(cred: c, inSheet: true).environmentObject(model).frame(width: 560, height: 520)
         }
+        .sheet(isPresented: $model.overviewOpen) { OverviewView().environmentObject(model) }
         .sheet(isPresented: $model.paletteOpen) {
             QuickPalette().environmentObject(model)
         }
@@ -160,19 +161,25 @@ struct Sidebar: View {
                 ForEach(favWs) { w in WorkspaceRow(workspace: w).tag("wfav:\(w.id)") }
                 ForEach(model.favorites) { c in ConnRow(conn: c).tag("fav:\(c.id)").draggable("fav:\(c.id)") }
             } header: {
-                SectionHeader(title: L("Preferiti", "Favorites"), glyph: .starFill, color: WinPalette.star, count: model.favorites.count + favWs.count)
+                SectionHeader(title: L("Preferiti", "Favorites"), glyph: .starFill, color: WinPalette.star, count: model.favorites.count + favWs.count) {
+                    Button(L("Ordina alfabeticamente", "Sort alphabetically")) { model.sortAlpha("favs") }
+                }
             }
         }
         Section(isExpanded: model.sectionExpanded(SectionKey.workspaces)) {
             if let l = model.lastSession { WorkspaceRow(workspace: l).tag("w:\(l.id)") }
-            ForEach(model.workspaces) { w in WorkspaceRow(workspace: w).tag("w:\(w.id)") }
+            SecTree(sec: .ws, path: "", items: model.workspaces, folderOf: \.folder, tagOf: { "w:\($0.id)" }) { w in WorkspaceRow(workspace: w) }
             if model.workspaces.isEmpty {
                 Hint(text: L("Salva le schede aperte come spazio di lavoro", "Save the open tabs as a workspace"))
             }
         } header: {
             SectionHeader(title: L("Spazi di lavoro", "Workspaces"), glyph: .grid, color: WinPalette.accent, count: model.workspaces.count + (model.lastSession == nil ? 0 : 1)) {
                 Button(L("Nuovo con le schede aperte…", "New with the open tabs…")) { model.newWorkspace() }
+                Button(L("Nuova cartella…", "New folder…")) { model.newSecFolder(.ws, in: "") }
+                Divider()
+                Button(L("Ordina alfabeticamente", "Sort alphabetically")) { model.sortAlpha("ws") }
             }
+            .dropDestination(for: String.self) { ids, _ in model.dropSec(.ws, ids, into: "") }
         }
         Section(isExpanded: model.sectionExpanded(SectionKey.connections)) {
             ForEach(model.tree) { node in
@@ -183,6 +190,8 @@ struct Sidebar: View {
                 ForEach(Proto.allCases) { p in Button { model.newConnection(p, in: "") } label: { Label(p.label, systemImage: p.symbol) } }
                 Divider()
                 Button(L("Nuova cartella…", "New folder…")) { model.newFolder(in: "") }
+                Divider()
+                Button(L("Ordina alfabeticamente", "Sort alphabetically")) { model.sortAlpha("folder", path: "") }
             }
             .dropDestination(for: String.self) { items, _ in model.drop(items, into: "") }
         }
@@ -194,17 +203,23 @@ struct Sidebar: View {
         } header: {
             SectionHeader(title: L("Gateway SSH", "SSH gateways"), glyph: .network, count: model.gateways.count) {
                 Button(L("Nuovo gateway SSH…", "New SSH gateway…")) { model.newGateway() }
+                Divider()
+                Button(L("Ordina alfabeticamente", "Sort alphabetically")) { model.sortAlpha("gws") }
             }
         }
         Section(isExpanded: model.sectionExpanded(SectionKey.credentials)) {
-            ForEach(model.credentials) { c in CredentialRow(cred: c).tag("k:\(c.id)") }
+            SecTree(sec: .cred, path: "", items: model.credentials, folderOf: \.folder, tagOf: { "k:\($0.id)" }) { c in CredentialRow(cred: c) }
             if model.credentials.isEmpty {
                 Hint(text: L("Utente e password usati da più connessioni", "Username and password shared by connections"))
             }
         } header: {
             SectionHeader(title: L("Credenziali", "Credentials"), glyph: .key, count: model.credentials.count) {
                 Button(L("Nuovo profilo…", "New profile…")) { model.newCredential() }
+                Button(L("Nuova cartella…", "New folder…")) { model.newSecFolder(.cred, in: "") }
+                Divider()
+                Button(L("Ordina alfabeticamente", "Sort alphabetically")) { model.sortAlpha("creds") }
             }
+            .dropDestination(for: String.self) { ids, _ in model.dropSec(.cred, ids, into: "") }
         }
     }
 
@@ -247,6 +262,7 @@ struct Sidebar: View {
 
     private func deleteSelection() {
         if let f = model.selectedFolder { model.deleteFolder(f); return }
+        if model.selection.count == 1, let id = model.selection.first, let (sec, path) = Sec.folder(of: id) { model.deleteSecFolder(sec, path); return }
         if model.selection.count == 1, let id = model.selection.first {
             if let w = model.workspace(AppModel.wsID(id)) { if !w.isLast { model.deleteWorkspace(w) }; return }
             if id.hasPrefix("g:"), let g = model.gateway(UInt64(id.dropFirst(2))) { model.deleteGateway(g); return }
@@ -264,6 +280,17 @@ struct Sidebar: View {
             Button(L("Nuova cartella…", "New folder…"), systemImage: "folder.badge.plus") { model.newFolder(in: "") }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("f:") {
             folderMenu(String(id.dropFirst(2)))
+        } else if ids.count == 1, let id = ids.first, let (sec, path) = Sec.folder(of: id) {
+            if sec == .cred {
+                Button(L("Nuovo profilo…", "New profile…"), systemImage: "key") { model.newCredential() }
+            } else {
+                Button(L("Salva le schede aperte come spazio di lavoro…", "Save the open tabs as a workspace…"), systemImage: "plus") { model.newWorkspace() }
+                    .disabled(model.tabs.isEmpty)
+            }
+            Button(L("Nuova sottocartella…", "New subfolder…"), systemImage: "folder.badge.plus") { model.newSecFolder(sec, in: path) }
+            Divider()
+            Button(L("Rinomina…", "Rename…"), systemImage: "pencil") { model.renameSecFolder(sec, path) }
+            Button(L("Elimina cartella…", "Delete folder…"), systemImage: "trash", role: .destructive) { model.deleteSecFolder(sec, path) }
         } else if ids.count == 1, let id = ids.first, let w = model.workspace(AppModel.wsID(id)) {
             Button(L("Apri", "Open"), systemImage: "play") { model.openWorkspace(w) }
             Button(L("Apri chiudendo le altre sessioni", "Open closing the other sessions"), systemImage: "square.grid.2x2") { model.openWorkspace(w, closeOthers: true) }
@@ -274,6 +301,7 @@ struct Sidebar: View {
             Button(w.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites"), systemImage: w.favorite ? "star.slash" : "star") {
                 model.setWorkspaceFavorite(w, !w.favorite)
             }
+            SecMoveMenu(sec: .ws, ids: [w.id], current: w.folder)
             Divider()
             Button(L("Elimina…", "Delete…"), systemImage: "trash", role: .destructive) { model.deleteWorkspace(w) }
             }
@@ -284,6 +312,7 @@ struct Sidebar: View {
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == id }) {
             Button(L("Proprietà…", "Properties…"), systemImage: "pencil") { model.editingCredential = c }
             Button(L("Duplica", "Duplicate"), systemImage: "doc.on.doc") { model.duplicateCredential(c) }
+            SecMoveMenu(sec: .cred, ids: [c.id], current: c.folder)
             Menu(L("Copia negli appunti", "Copy to clipboard"), systemImage: "doc.on.doc") {
                 Button(L("Nome", "Name"), systemImage: "textformat") { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
                 if !c.username.isEmpty {
@@ -306,6 +335,7 @@ struct Sidebar: View {
         Button(L("Nuova sottocartella…", "New subfolder…"), systemImage: "folder.badge.plus") { model.newFolder(in: path) }
         Divider()
         Button(L("Rinomina…", "Rename…"), systemImage: "pencil") { model.renameFolder(path) }
+        Button(L("Ordina alfabeticamente", "Sort alphabetically"), systemImage: "textformat.abc") { model.sortAlpha("folder", path: path) }
         ColorMenu(meta: meta) { model.setFolderStyle(path, color: $0) }
         IconMenu(meta: meta) { model.setFolderStyle(path, icon: $0) }
         MoveMenu(exclude: path) { model.moveFolder(path, to: $0) }
@@ -543,7 +573,7 @@ struct CredentialRow: View {
     var body: some View {
         HStack(spacing: 7) {
             GlyphView(glyph: cred.source == "1password" ? .onePassword : .key)
-            Text(cred.folder.isEmpty ? cred.name : "\(cred.folder) › \(cred.name)").lineLimit(1)
+            Text(cred.name).lineLimit(1)
             Spacer(minLength: 4)
             if cred.used_by > 0 { Text("\(cred.used_by)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary) }
         }
@@ -561,7 +591,7 @@ struct Detail: View {
                 TabStrip()
             }
             ZStack {
-                ForEach(model.tabs) { t in
+                ForEach(model.tabs.filter { $0.detachedWindow == nil }) { t in
                     Group {
                         if let r = t as? RemoteTab { RemoteTabView(tab: r) } else { SessionHost(view: t.hostView) }
                     }
@@ -609,10 +639,24 @@ struct TabStrip: View {
             .buttonStyle(.plain)
             .foregroundStyle(model.activeTab == nil ? Color.accentColor : .secondary)
             .help(L("Dashboard", "Dashboard"))
+            Button { model.overviewOpen = true } label: {
+                Image(systemName: "rectangle.3.group").frame(width: 30, height: 30)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help(L("Panoramica delle sessioni (⌘⇧O)", "Sessions overview (⌘⇧O)"))
             Divider().frame(height: 18)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 1) {
-                    ForEach(model.tabs) { t in TabButton(tab: t) }
+                    ForEach(model.tabs) { t in
+                        TabButton(tab: t)
+                            .draggable(t.id.uuidString)
+                            .dropDestination(for: String.self) { ids, _ in
+                                guard let s = ids.first, let id = UUID(uuidString: s) else { return false }
+                                withAnimation(.snappy) { model.moveTab(id, before: t.id) }
+                                return true
+                            }
+                    }
                 }
                 .padding(.horizontal, 4)
             }
@@ -631,17 +675,23 @@ struct TabButton: View {
     var body: some View {
         let active = tab.id == model.activeTab
         let conn = model.conn(tab.connID)
-        let tint = conn?.glyphColor ?? .gray
+        let tint = SwiftUI.Color(hex: tab.color) ?? conn?.glyphColor ?? .gray
         HStack(spacing: 7) {
             if let c = conn { ConnBadge(conn: c, size: 15) }
             Text(tab.title).lineLimit(1)
+            if tab.detachedWindow != nil {
+                Image(systemName: "macwindow").font(.caption2).foregroundStyle(.secondary)
+                    .help(L("In una finestra separata", "In a separate window"))
+            }
             if let v = tab.via {
                 Image(systemName: "point.3.connected.trianglepath.dotted").font(.caption2).foregroundStyle(.secondary)
                     .help(L("Via gateway SSH: \(v)", "Through SSH gateway: \(v)"))
             }
             ZStack {
-                Circle().fill(tab.running ? Color.green : Color.secondary.opacity(0.6)).frame(width: 7, height: 7)
+                Circle().fill(tab.attention ? Color.orange : (tab.running ? Color.green : Color.secondary.opacity(0.6)))
+                    .frame(width: tab.attention ? 9 : 7, height: tab.attention ? 9 : 7)
                     .opacity(hover ? 0 : 1)
+                    .help(tab.attention ? L("Notifica da questa sessione", "Notification from this session") : "")
                 Button { model.close(tab) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
                     .buttonStyle(.borderless)
                     .opacity(hover ? 1 : 0)
@@ -654,16 +704,19 @@ struct TabButton: View {
                 .fill(active ? tint.opacity(0.2) : (hover ? Color.primary.opacity(0.06) : .clear))
         }
         .overlay(alignment: .bottom) {
-            if active { Capsule().fill(tint).frame(height: 2.5).padding(.horizontal, 6) }
+            if active || tab.color != nil { Capsule().fill(tint.opacity(active ? 1 : 0.6)).frame(height: 2.5).padding(.horizontal, 6) }
         }
         .contentShape(Rectangle())
         .onHover { hover = $0 }
-        .onTapGesture {
-            model.activeTab = tab.id
-            tab.focus()
-        }
+        .onTapGesture { model.show(tabID: tab.id) }
         .contextMenu {
             Button(L("Riconnetti", "Reconnect"), systemImage: "arrow.clockwise") { tab.reconnect() }.disabled(tab.running)
+            if tab.detachedWindow == nil {
+                Button(L("Sposta in una nuova finestra", "Move to a new window"), systemImage: "macwindow.badge.plus") { model.detach(tab) }
+            } else {
+                Button(L("Riporta nella finestra principale", "Back to the main window"), systemImage: "rectangle.on.rectangle") { model.reattach(tab) }
+            }
+            TabColorMenu(tab: tab)
             if let c = conn {
                 if c.id >= (1 << 60) {
                     Button(L("Salva come connessione…", "Save as connection…"), systemImage: "plus") { model.keepAdhoc(c) }

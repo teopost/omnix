@@ -17,6 +17,7 @@ pub mod onepass;
 pub mod platform;
 pub mod rfb;
 pub mod rules;
+pub mod shell;
 pub mod ssh;
 pub mod store;
 pub mod termstyle;

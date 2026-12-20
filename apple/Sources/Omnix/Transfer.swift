@@ -33,6 +33,12 @@ final class OmnixTermView: LocalProcessTerminalView {
         return true
     }
 
+    override func send(source: TerminalView, data: ArraySlice<UInt8>) {
+        // Solo i tasti digitati (thread principale), non le risposte automatiche del terminale.
+        if Thread.isMainThread, data.contains(13), let tab { MainActor.assumeIsolated { tab.commandStarted() } }
+        super.send(source: source, data: data)
+    }
+
     override func menu(for event: NSEvent) -> NSMenu? {
         let m = NSMenu()
         m.autoenablesItems = false
