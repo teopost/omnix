@@ -54,7 +54,7 @@ fn cred_view(store: &Store, c: &Credential) -> Value {
         "op_ref": c.op_ref,
         "op_label": c.op_label,
         "summary": c.summary(),
-        "has_password": c.local_password().is_some(),
+        "has_password": c.has_local_password(),
         "used_by": store.connections.iter().filter(|x| x.credential == c.id).count(),
     })
 }
@@ -69,7 +69,7 @@ fn gw_view(store: &Store, g: &Gateway) -> Value {
         "credential": g.credential,
         "identity_file": g.identity_file,
         "via": g.via,
-        "has_password": g.password().is_some(),
+        "has_password": g.has_password(),
         "route": omnix_core::gateway::spec_for(store, g.id).map(|s| s.map(|s| s.label).unwrap_or_default()).unwrap_or_else(|e| e),
         "used_by": store.connections.iter().filter(|c| c.ssh_gateway == g.id).count(),
     })
@@ -205,7 +205,7 @@ fn act(v: &Value) -> Result<Value, String> {
         // ---------------------------------------------------------------- connessioni
         "conn.get" => {
             let c = store.get(u(v, "id")).ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", u(v, "id")))?;
-            json!({ "connection": c, "has_password": c.password().is_some() })
+            json!({ "connection": c, "has_password": c.has_password() })
         }
         "conn.move" => {
             let (moved, synced) = store.move_connections(&ids(v), s(v, "target"));

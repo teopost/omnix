@@ -70,6 +70,21 @@ mod imp {
     pub fn cred_delete(target: &str) {
         let _ = delete_generic_password(SERVICE, target);
     }
+
+    /// C'è una password salvata? Si cercano solo gli attributi della voce, non il contenuto:
+    /// macOS non chiede il permesso (che chiederebbe per ogni voce leggendo la password).
+    pub fn cred_exists(target: &str) -> bool {
+        use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
+        ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(target)
+            .load_attributes(true)
+            .limit(Limit::Max(1))
+            .search()
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(not(any(windows, target_vendor = "apple")))]
@@ -124,4 +139,37 @@ pub fn cred_delete(target: &str) {
         return memory::delete(target);
     }
     imp::cred_delete(target)
+}
+
+/// C'è una password salvata, senza leggerla (sul Mac non fa comparire la richiesta del
+/// Portachiavi: per elenchi e indicatori).
+pub fn cred_exists(target: &str) -> bool {
+    if memory::active() {
+        return memory::read(target).is_some();
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        imp::cred_exists(target)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        imp::cred_read(target).is_some()
+    }
+}
+
+/// Portachiavi vero (macOS): `cargo test -p omnix-core keychain_exists -- --ignored`.
+/// Scrive e cancella una voce di prova "omnix:test-exists".
+#[cfg(all(test, target_vendor = "apple"))]
+mod keychain_test {
+    #[test]
+    #[ignore]
+    fn keychain_exists() {
+        let t = "omnix:test-exists";
+        super::imp::cred_delete(t);
+        assert!(!super::imp::cred_exists(t));
+        super::imp::cred_write(t, "", "x");
+        assert!(super::imp::cred_exists(t));
+        super::imp::cred_delete(t);
+        assert!(!super::imp::cred_exists(t));
+    }
 }

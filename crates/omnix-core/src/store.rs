@@ -343,6 +343,11 @@ impl Connection {
         cred_read(&self.cred_target())
     }
 
+    /// Password salvata, senza leggerla.
+    pub fn has_password(&self) -> bool {
+        cred_exists(&self.cred_target())
+    }
+
     pub fn set_password(&self, pw: Option<&str>) {
         match pw {
             Some(p) if !p.is_empty() => cred_write(&self.cred_target(), &self.username, p),
@@ -386,6 +391,10 @@ impl Gateway {
     }
     pub fn password(&self) -> Option<String> {
         cred_read(&self.target())
+    }
+    /// Password salvata, senza leggerla.
+    pub fn has_password(&self) -> bool {
+        cred_exists(&self.target())
     }
     pub fn set_password(&self, pw: Option<&str>) {
         match pw {
@@ -941,7 +950,7 @@ impl Store {
     }
 }
 
-pub use crate::platform::secrets::{cred_delete, cred_read, cred_write};
+pub use crate::platform::secrets::{cred_delete, cred_exists, cred_read, cred_write};
 
 /// Giorni dal 1970-01-01 -> (anno, mese, giorno) nel calendario gregoriano.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

@@ -156,7 +156,7 @@ fn view(store: &Store, c: &Connection) -> ConnView {
         color,
         icon,
         credential,
-        has_password: c.protocol.is_remote() && c.password().is_some(),
+        has_password: c.protocol.is_remote() && c.has_password(),
         last_used: c.last_used,
         domain: c.domain.clone(),
         identity_file: c.identity_file.clone(),
@@ -222,9 +222,9 @@ pub extern "C" fn omnix_load() -> *mut c_char {
 fn askpass_for(c: &Connection, cred: Option<&Credential>) -> Option<String> {
     match cred {
         Some(cr) if cr.source == CredSource::OnePassword => Some(format!("O\t{}", cr.askpass_op_ref())),
-        Some(cr) if cr.local_password().is_some() => Some(format!("T\t{}", cr.target())),
+        Some(cr) if cr.has_local_password() => Some(format!("T\t{}", cr.target())),
         Some(_) => None,
-        None if c.id != 0 && c.password().is_some() => Some(format!("T\t{}", c.cred_target_name())),
+        None if c.id != 0 && c.has_password() => Some(format!("T\t{}", c.cred_target_name())),
         None => None,
     }
 }

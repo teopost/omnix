@@ -64,11 +64,11 @@ fn password_source(store: &Store, g: &Gateway) -> (char, String) {
     if let Some(c) = store.credential(g.credential) {
         return match c.source {
             CredSource::OnePassword => ('O', c.askpass_op_ref()),
-            CredSource::Local if c.local_password().is_some() => ('T', c.target()),
+            CredSource::Local if c.has_local_password() => ('T', c.target()),
             CredSource::Local => ('-', String::new()),
         };
     }
-    if g.password().is_some() {
+    if g.has_password() {
         ('T', g.target())
     } else {
         ('-', String::new())
