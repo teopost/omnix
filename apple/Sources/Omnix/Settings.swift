@@ -335,13 +335,24 @@ struct CommandsSettings: View {
                             Text(c.template.split(separator: "\n").first.map(String.init) ?? "").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
                         }
                         .tag(c.id)
+                        .contextMenu {
+                            Button(L("Duplica", "Duplicate"), systemImage: "plus.square.on.square") { duplicate(c.id) }
+                            Button(L("Elimina", "Delete"), systemImage: "trash", role: .destructive) { selected = c.id; remove() }
+                        }
                     }
                     .onMove { list.move(fromOffsets: $0, toOffset: $1); dirty = true }
                 }
+                .onDeleteCommand { remove() }
                 Divider()
-                HStack(spacing: 2) {
-                    Button { add() } label: { Image(systemName: "plus") }
-                    Button { remove() } label: { Image(systemName: "minus") }.disabled(selected == nil)
+                HStack(spacing: 6) {
+                    Button { add() } label: { Label(L("Nuovo", "New"), systemImage: "plus") }
+                        .help(L("Nuovo comando", "New command"))
+                    Button { duplicate(selected) } label: { Label(L("Duplica", "Duplicate"), systemImage: "plus.square.on.square") }
+                        .disabled(selected == nil)
+                        .help(L("Duplica il comando selezionato", "Duplicate the selected command"))
+                    Button { remove() } label: { Label(L("Elimina", "Delete"), systemImage: "trash") }
+                        .disabled(selected == nil)
+                        .help(L("Elimina il comando selezionato", "Delete the selected command"))
                     Spacer()
                     if missing > 0 {
                         Button(L("Ripristina predefiniti (\(missing))", "Restore defaults (\(missing))")) {
@@ -351,9 +362,9 @@ struct CommandsSettings: View {
                         .controlSize(.small)
                     }
                 }
-                .buttonStyle(.borderless).padding(6)
+                .controlSize(.small).padding(6)
             }
-            .frame(minWidth: 200, idealWidth: 220, maxWidth: 260)
+            .frame(minWidth: 240, idealWidth: 260, maxWidth: 320)
             Group {
                 if let i = list.firstIndex(where: { $0.id == selected }) {
                     Form {
@@ -420,6 +431,17 @@ struct CommandsSettings: View {
     private func add() {
         let c = CommandDef(name: L("Nuovo comando", "New command"), kind: "remote_output", template: "uptime", protocols: [.ssh], confirm: false)
         list.append(c)
+        selected = c.id
+        dirty = true
+    }
+
+    /// Copia del comando subito sotto l'originale, con " (copia)" nel nome.
+    private func duplicate(_ id: CommandDef.ID?) {
+        guard let i = list.firstIndex(where: { $0.id == id }) else { return }
+        var c = CommandDef(name: list[i].name + L(" (copia)", " (copy)"), kind: list[i].kind, template: list[i].template,
+                           protocols: list[i].protocols, confirm: list[i].confirm)
+        c.portable = list[i].portable
+        list.insert(c, at: i + 1)
         selected = c.id
         dirty = true
     }
