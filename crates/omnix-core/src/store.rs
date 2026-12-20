@@ -7,10 +7,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use windows::core::PWSTR;
-use windows::Win32::Security::Credentials::*;
-
-use crate::util::w;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -266,7 +262,7 @@ impl Connection {
             redirect_clipboard: true,
             ..Default::default()
         };
-        if protocol == Protocol::Local && crate::term::pwsh_path().is_some() {
+        if protocol == Protocol::Local && crate::platform::pwsh_path().is_some() {
             c.shell = LocalShell::Pwsh;
         }
         c
@@ -544,8 +540,7 @@ fn prune_backups(dir: &std::path::Path, suffix: &str, keep: usize) {
 impl Store {
     /// Cartella di Omnix sul PC (%APPDATA%\Omnix): posizione dei dati, cache e registri locali.
     pub fn local_dir() -> PathBuf {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        base.join("Omnix")
+        crate::platform::local_dir()
     }
 
     /// Modalità portable: connections.json accanto all'eseguibile.
@@ -896,47 +891,7 @@ impl Store {
     }
 }
 
-// ---------------------------------------------------------------- Credential Manager
-
-pub fn cred_read(target: &str) -> Option<String> {
-    let t = w(target);
-    unsafe {
-        let mut pcred: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(t.pcwstr(), CRED_TYPE_GENERIC, None, &mut pcred).ok()?;
-        let cred = &*pcred;
-        let blob = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-        let u16s: Vec<u16> = blob.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let s = String::from_utf16_lossy(&u16s);
-        CredFree(pcred as *const _);
-        Some(s)
-    }
-}
-
-pub fn cred_write(target: &str, user: &str, secret: &str) {
-    let mut t = w(target);
-    let mut u = w(user);
-    let mut blob: Vec<u8> = secret.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-    let cred = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: t.pwstr(),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        UserName: if user.is_empty() { PWSTR::null() } else { u.pwstr() },
-        ..Default::default()
-    };
-    unsafe {
-        let _ = CredWriteW(&cred, 0);
-    }
-    blob.iter_mut().for_each(|b| *b = 0);
-}
-
-pub fn cred_delete(target: &str) {
-    let t = w(target);
-    unsafe {
-        let _ = CredDeleteW(t.pcwstr(), CRED_TYPE_GENERIC, None);
-    }
-}
+pub use crate::platform::secrets::{cred_delete, cred_read, cred_write};
 
 /// Giorni dal 1970-01-01 -> (anno, mese, giorno) nel calendario gregoriano.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {

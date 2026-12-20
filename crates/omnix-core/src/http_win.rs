@@ -7,7 +7,8 @@ use std::ffi::c_void;
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::*;
 
-use crate::util::w;
+use super::Response;
+use crate::platform::win::w;
 
 pub struct Http {
     session: *mut c_void,
@@ -16,16 +17,6 @@ pub struct Http {
 
 unsafe impl Send for Http {}
 
-pub struct Response {
-    pub status: u32,
-    pub body: Vec<u8>,
-}
-
-impl Response {
-    pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
-    }
-}
 
 fn err(msg: &str) -> String {
     let e = windows::core::Error::from_thread();

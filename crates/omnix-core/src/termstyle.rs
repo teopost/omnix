@@ -266,15 +266,28 @@ pub const SCHEMES: &[Scheme] = &[
 
 // ------------------------------------------------------------------ font
 
+#[cfg(windows)]
 pub fn default_font() -> String {
     if font_installed("Cascadia Mono") { "Cascadia Mono".into() } else { "Consolas".into() }
+}
+
+#[cfg(not(windows))]
+pub fn default_font() -> String {
+    "Menlo".into()
 }
 
 pub fn font_installed(face: &str) -> bool {
     monospace_fonts().iter().any(|f| f.eq_ignore_ascii_case(face))
 }
 
+/// Font a larghezza fissa (fuori da Windows li elenca l'interfaccia nativa).
+#[cfg(not(windows))]
+pub fn monospace_fonts() -> Vec<String> {
+    ["Menlo", "Monaco", "SF Mono", "Courier New"].iter().map(|s| s.to_string()).collect()
+}
+
 /// Font a larghezza fissa installati (ordinati, senza le varianti verticali "@").
+#[cfg(windows)]
 pub fn monospace_fonts() -> Vec<String> {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Graphics::Gdi::*;

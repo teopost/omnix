@@ -11,14 +11,13 @@
 //!   in background: all'apertura del selettore e, per Service Account e Connect, periodicamente.
 //! - **Lettura**: utente e password si leggono al momento della connessione con `op item get`.
 
-use std::os::windows::process::CommandExt;
+use crate::platform::CommandExt as _;
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
 use crate::store::{cred_delete, cred_read, cred_write, Connection};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Voce del Credential Manager con il token del Service Account.
 const TOKEN_TARGET: &str = "omnix:1password-service-account";
 /// Voce del Credential Manager con il token di 1Password Connect.
@@ -167,6 +166,14 @@ static LISTENERS: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new(
 /// Id del WM_COMMAND inviato alle finestre in ascolto.
 pub const CACHE_NOTIFY: u16 = 0x7E01;
 
+/// Come avvisare un ascoltatore (su Windows: `WM_COMMAND` con `CACHE_NOTIFY` alla finestra).
+static NOTIFY: std::sync::OnceLock<fn(isize)> = std::sync::OnceLock::new();
+
+/// Imposta, una volta all'avvio, come avvisare gli ascoltatori registrati con `listen`.
+pub fn set_notifier(f: fn(isize)) {
+    let _ = NOTIFY.set(f);
+}
+
 fn cache_path(mode: OpMode) -> std::path::PathBuf {
     let tag = match mode {
         OpMode::Desktop => "app",
@@ -270,15 +277,9 @@ pub fn refresh_in_background(mode: OpMode, min_age: u64) {
         let _ = refresh_all(mode);
         REFRESHING.lock().unwrap().retain(|m| *m != mode.code());
         let hwnds = LISTENERS.lock().unwrap().clone();
-        for h in hwnds {
-            unsafe {
-                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(HWND(h as *mut std::ffi::c_void)),
-                    windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
-                    WPARAM(CACHE_NOTIFY as usize),
-                    LPARAM(0),
-                );
+        if let Some(notify) = NOTIFY.get() {
+            for h in hwnds {
+                notify(h);
             }
         }
     });
@@ -479,8 +480,8 @@ pub fn connect_read_field(reference: &str) -> Result<String, String> {
 
 /// Comando `op`, con il token del Service Account nell'ambiente se in uso.
 pub fn op_command() -> Command {
-    let mut c = Command::new("op");
-    c.creation_flags(CREATE_NO_WINDOW);
+    let mut c = Command::new(crate::platform::op_path());
+    c.no_window();
     if service_account() {
         if let Some(t) = token(OpMode::ServiceAccount) {
             c.env("OP_SERVICE_ACCOUNT_TOKEN", t);
@@ -491,8 +492,8 @@ pub fn op_command() -> Command {
 
 /// Come `op_command`, ma con un token esplicito (verifica prima di salvarlo).
 fn op_with_token(token: &str) -> Command {
-    let mut c = Command::new("op");
-    c.creation_flags(CREATE_NO_WINDOW);
+    let mut c = Command::new(crate::platform::op_path());
+    c.no_window();
     c.env("OP_SERVICE_ACCOUNT_TOKEN", token);
     c
 }

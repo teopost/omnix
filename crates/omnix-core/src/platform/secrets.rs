@@ -1,0 +1,84 @@
+//! Password e token: mai nel file delle connessioni.
+//!
+//! - Windows: Credential Manager (DPAPI), voce generica con target `Omnix:<id>`.
+//! - macOS / iPadOS: Portachiavi, password generica con servizio `Omnix` e account = target.
+//! - altri sistemi: non ancora supportato (nessuna password salvata).
+
+#[cfg(windows)]
+mod imp {
+    use windows::core::PWSTR;
+    use windows::Win32::Security::Credentials::*;
+
+    use crate::platform::win::w;
+
+    pub fn cred_read(target: &str) -> Option<String> {
+        let t = w(target);
+        unsafe {
+            let mut pcred: *mut CREDENTIALW = std::ptr::null_mut();
+            CredReadW(t.pcwstr(), CRED_TYPE_GENERIC, None, &mut pcred).ok()?;
+            let cred = &*pcred;
+            let blob = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
+            let u16s: Vec<u16> = blob.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let s = String::from_utf16_lossy(&u16s);
+            CredFree(pcred as *const _);
+            Some(s)
+        }
+    }
+
+    pub fn cred_write(target: &str, user: &str, secret: &str) {
+        let mut t = w(target);
+        let mut u = w(user);
+        let mut blob: Vec<u8> = secret.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        let cred = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: t.pwstr(),
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: if user.is_empty() { PWSTR::null() } else { u.pwstr() },
+            ..Default::default()
+        };
+        unsafe {
+            let _ = CredWriteW(&cred, 0);
+        }
+        blob.iter_mut().for_each(|b| *b = 0);
+    }
+
+    pub fn cred_delete(target: &str) {
+        let t = w(target);
+        unsafe {
+            let _ = CredDeleteW(t.pcwstr(), CRED_TYPE_GENERIC, None);
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod imp {
+    use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
+
+    const SERVICE: &str = "Omnix";
+
+    pub fn cred_read(target: &str) -> Option<String> {
+        let b = get_generic_password(SERVICE, target).ok()?;
+        String::from_utf8(b).ok()
+    }
+
+    pub fn cred_write(target: &str, _user: &str, secret: &str) {
+        let _ = set_generic_password(SERVICE, target, secret.as_bytes());
+    }
+
+    pub fn cred_delete(target: &str) {
+        let _ = delete_generic_password(SERVICE, target);
+    }
+}
+
+#[cfg(not(any(windows, target_vendor = "apple")))]
+mod imp {
+    pub fn cred_read(_target: &str) -> Option<String> {
+        None
+    }
+    pub fn cred_write(_target: &str, _user: &str, _secret: &str) {}
+    pub fn cred_delete(_target: &str) {}
+}
+
+pub use imp::{cred_delete, cred_read, cred_write};
