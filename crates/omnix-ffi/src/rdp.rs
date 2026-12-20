@@ -120,7 +120,23 @@ fn run(sh: &Arc<Shared>, sender: &Mutex<Option<RdpInputSender>>, spec: OpenSpec)
     let (w, h, scale) = (spec.width, spec.height, spec.scale);
     let layout = spec.keyboard_layout;
     let target = crate::remote_target(&spec)?;
-    let c = &target.conn;
+    let mut conn = target.conn.clone();
+    // Gateway SSH: il client si collega al tunnel locale, tenuto aperto finché dura la sessione.
+    let _tunnel = match &target.gateway {
+        Some(g) => {
+            if target.password.as_deref().is_some_and(|p| !p.is_empty()) && !conn.username.trim().is_empty() {
+                sh.emit(EV_STATUS, &tf!("Tunnel SSH via {}…", "SSH tunnel via {}…", g.label));
+                let t = crate::open_tunnel(g, conn.host.trim(), conn.effective_port())?;
+                conn.host = "127.0.0.1".into();
+                conn.port = t.port;
+                Some(t)
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let c = &conn;
     let Some(password) = target.password.clone().filter(|p| !p.is_empty()) else {
         sh.emit(EV_NEED_LOGIN, "");
         return Ok(());

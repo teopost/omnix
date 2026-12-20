@@ -9,6 +9,7 @@
 pub mod i18n;
 pub mod commands;
 pub mod creds;
+pub mod gateway;
 pub mod http;
 pub mod import;
 pub mod look;

@@ -7,12 +7,15 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             Sidebar()
-                .navigationSplitViewColumnWidth(min: 220, ideal: 280, max: 420)
+                .navigationSplitViewColumnWidth(min: 230, ideal: 290, max: 440)
         } detail: {
             Detail()
         }
-        .searchable(text: $model.search, placement: .sidebar, prompt: L("Cerca connessioni", "Search connections"))
+        .searchable(text: $model.search, placement: .sidebar, prompt: L("Cerca", "Search"))
         .toolbar {
+            ToolbarItem(placement: .navigation) {
+                QuickConnectField()
+            }
             ToolbarItemGroup {
                 Menu {
                     ForEach(Proto.allCases) { p in
@@ -20,18 +23,47 @@ struct ContentView: View {
                     }
                     Divider()
                     Button { model.newFolder() } label: { Label(L("Nuova cartella…", "New folder…"), systemImage: "folder.badge.plus") }
+                    Button { model.newWorkspace() } label: { Label(L("Nuovo spazio di lavoro…", "New workspace…"), systemImage: "square.stack.3d.up") }
+                    Button { model.newGateway() } label: { Label(L("Nuovo gateway SSH…", "New SSH gateway…"), systemImage: "point.3.connected.trianglepath.dotted") }
+                    Button { model.newCredential() } label: { Label(L("Nuovo profilo di credenziali…", "New credential profile…"), systemImage: "person.badge.key") }
                 } label: {
-                    Label(L("Nuova connessione", "New connection"), systemImage: "plus")
+                    Label(L("Nuovo", "New"), systemImage: "plus")
                 }
+                .help(L("Nuova connessione, cartella, spazio di lavoro…", "New connection, folder, workspace…"))
                 Button { if let c = model.selectedConn { model.editing = c } } label: {
-                    Label(L("Modifica", "Edit"), systemImage: "pencil")
+                    Label(L("Modifica", "Edit"), systemImage: "slider.horizontal.3")
                 }
+                .help(L("Proprietà della connessione", "Connection properties"))
                 .disabled(model.selectedConn == nil)
+                Button { model.paletteOpen = true } label: {
+                    Label(L("Ricerca rapida", "Quick search"), systemImage: "magnifyingglass")
+                }
+                .help(L("Ricerca rapida (⌘K)", "Quick search (⌘K)"))
             }
         }
         .sheet(item: $model.editing) { c in
             EditorView(conn: c).environmentObject(model)
         }
+        .sheet(isPresented: $model.paletteOpen) {
+            QuickPalette().environmentObject(model)
+        }
+        .sheet(item: $model.output) { o in
+            OutputSheet(out: o).environmentObject(model)
+        }
+        .overlay(alignment: .bottom) {
+            if let t = model.toast {
+                Text(t)
+                    .font(.callout)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(.separator))
+                    .shadow(radius: 6, y: 2)
+                    .padding(.bottom, 18)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                    .onTapGesture { model.toast = nil }
+            }
+        }
+        .animation(.spring(duration: 0.3), value: model.toast)
         .alert(L("Omnix", "Omnix"), isPresented: Binding(get: { model.errorText != nil }, set: { if !$0 { model.errorText = nil } })) {
             Button("OK") { model.errorText = nil }
         } message: {
@@ -40,49 +72,166 @@ struct ContentView: View {
     }
 }
 
-// MARK: - pannello delle connessioni
+// MARK: - pannello di navigazione
+
+/// Chiavi delle sezioni (le stesse dell'app Windows, in ui.collapsed).
+enum SectionKey {
+    static let favorites = "\u{1}preferiti"
+    static let connections = "\u{1}connessioni"
+    static let workspaces = "\u{1}spazi"
+    static let gateways = "\u{1}gateway"
+    static let credentials = "\u{1}credenziali"
+}
 
 struct Sidebar: View {
     @EnvironmentObject var model: AppModel
     @State private var meta = Meta()
 
     var body: some View {
-        let nodes = model.search.isEmpty ? model.tree : model.searchResults
         List(selection: $model.selection) {
-            ForEach(nodes) { node in
-                NodeView(node: node, dropTarget: dropTarget)
+            if model.search.isEmpty {
+                sections
+            } else {
+                searchResults
             }
         }
         .listStyle(.sidebar)
+        .environment(\.defaultMinListRowHeight, 24)
         .contextMenu(forSelectionType: String.self) { ids in
             menu(for: ids)
         } primaryAction: { ids in
-            let conns = ids.compactMap(AppModel.connID).compactMap { model.conn($0) }
-            if !conns.isEmpty { model.openAll(conns) }
+            primary(ids)
         }
-        .onDeleteCommand {
-            if let f = model.selectedFolder { model.deleteFolder(f) } else { model.delete(model.selectedConns) }
+        .onDeleteCommand(perform: deleteSelection)
+        .onChange(of: model.selection) {
+            // Selezionando qualcosa nell'albero si torna al pannello di dettaglio.
+            if !model.selection.isEmpty, model.activeTab != nil, model.selection.contains(where: { !$0.hasPrefix("c:") && !$0.hasPrefix("fav:") }) {
+                model.activeTab = nil
+            }
         }
         .onAppear { meta = Meta.load() }
         .onChange(of: model.library.data_path) { meta = Meta.load() }
         .safeAreaInset(edge: .bottom) {
-            Text(model.library.data_path)
-                .font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .help(model.library.data_path)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                // Rilasciare qui = radice.
-                .dropDestination(for: String.self) { items, _ in model.drop(items, into: "") }
+            HStack(spacing: 6) {
+                Image(systemName: "doc.text").font(.caption2)
+                Text(URL(fileURLWithPath: model.library.data_path).deletingLastPathComponent().lastPathComponent)
+                    .lineLimit(1)
+                Spacer()
+                Text(L("\(model.connections.count) connessioni", "\(model.connections.count) connections"))
+            }
+            .font(.caption2).foregroundStyle(.tertiary)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .help(model.library.data_path)
+            .contentShape(Rectangle())
+            // Rilasciare qui = radice.
+            .dropDestination(for: String.self) { items, _ in model.drop(items, into: "") }
+        }
+    }
+
+    // MARK: sezioni
+
+    @ViewBuilder private var sections: some View {
+        let favWs = model.workspaces.filter(\.favorite)
+        if !model.favorites.isEmpty || !favWs.isEmpty {
+            Section(isExpanded: model.sectionExpanded(SectionKey.favorites)) {
+                ForEach(favWs) { w in WorkspaceRow(workspace: w).tag("wfav:\(w.id)") }
+                ForEach(model.favorites) { c in ConnRow(conn: c).tag("fav:\(c.id)").draggable("fav:\(c.id)") }
+            } header: {
+                SectionHeader(title: L("Preferiti", "Favorites"), symbol: "star.fill")
+            }
+        }
+        Section(isExpanded: model.sectionExpanded(SectionKey.connections)) {
+            ForEach(model.tree) { node in
+                NodeView(node: node, dropTarget: dropTarget)
+            }
+        } header: {
+            SectionHeader(title: L("Connessioni", "Connections"), symbol: "server.rack") {
+                ForEach(Proto.allCases) { p in Button { model.newConnection(p, in: "") } label: { Label(p.label, systemImage: p.symbol) } }
+                Divider()
+                Button(L("Nuova cartella…", "New folder…")) { model.newFolder(in: "") }
+            }
+            .dropDestination(for: String.self) { items, _ in model.drop(items, into: "") }
+        }
+        Section(isExpanded: model.sectionExpanded(SectionKey.workspaces)) {
+            ForEach(model.workspaces) { w in WorkspaceRow(workspace: w).tag("w:\(w.id)") }
+            if model.workspaces.isEmpty {
+                Hint(text: L("Salva le schede aperte come spazio di lavoro", "Save the open tabs as a workspace"))
+            }
+        } header: {
+            SectionHeader(title: L("Spazi di lavoro", "Workspaces"), symbol: "square.stack.3d.up.fill") {
+                Button(L("Nuovo con le schede aperte…", "New with the open tabs…")) { model.newWorkspace() }
+            }
+        }
+        Section(isExpanded: model.sectionExpanded(SectionKey.gateways)) {
+            ForEach(model.gateways) { g in GatewayRow(gateway: g).tag("g:\(g.id)") }
+            if model.gateways.isEmpty {
+                Hint(text: L("Server di salto (jump host) per le reti interne", "Jump hosts for internal networks"))
+            }
+        } header: {
+            SectionHeader(title: L("Gateway SSH", "SSH gateways"), symbol: "point.3.connected.trianglepath.dotted") {
+                Button(L("Nuovo gateway SSH…", "New SSH gateway…")) { model.newGateway() }
+            }
+        }
+        Section(isExpanded: model.sectionExpanded(SectionKey.credentials)) {
+            ForEach(model.credentials) { c in CredentialRow(cred: c).tag("k:\(c.id)") }
+            if model.credentials.isEmpty {
+                Hint(text: L("Utente e password usati da più connessioni", "Username and password shared by connections"))
+            }
+        } header: {
+            SectionHeader(title: L("Credenziali", "Credentials"), symbol: "person.badge.key.fill") {
+                Button(L("Nuovo profilo…", "New profile…")) { model.newCredential() }
+            }
+        }
+    }
+
+    @ViewBuilder private var searchResults: some View {
+        let words = model.search.lowercased().split(separator: " ")
+        let ws = model.workspaces.filter { w in words.allSatisfy { w.name.lowercased().contains($0) } }
+        let conns = model.searchResults
+        if !ws.isEmpty {
+            Section(L("Spazi di lavoro", "Workspaces")) {
+                ForEach(ws) { w in WorkspaceRow(workspace: w).tag("w:\(w.id)") }
+            }
+        }
+        Section(L("Connessioni (\(conns.count))", "Connections (\(conns.count))")) {
+            ForEach(conns) { n in
+                if let c = n.conn { ConnRow(conn: c, showPath: true).tag(n.id) }
+            }
+        }
+        let t = model.search.trimmingCharacters(in: .whitespaces)
+        if !t.isEmpty, !t.contains(" ") {
+            Section {
+                Button { model.quickConnect(t) } label: {
+                    Label { Text(L("Connetti al volo a «\(t)»", "Quick connect to \"\(t)\"")) } icon: { Badge(symbol: "bolt.fill", color: .pink) }
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 
     /// Cartella di destinazione: la cartella stessa o quella della connessione.
     private func dropTarget(_ node: Node) -> String? {
         if let f = node.folder { return f.path }
-        if node.id == "favorites" || node.id.hasPrefix("fav:") { return nil }
         return node.conn.map { normGroup($0.group) }
     }
+
+    private func primary(_ ids: Set<String>) {
+        let conns = ids.compactMap(AppModel.connID).compactMap { model.conn($0) }
+        if !conns.isEmpty { model.openAll(conns); return }
+        if ids.count == 1, let id = ids.first, let w = model.workspace(AppModel.wsID(id)) { model.openWorkspace(w) }
+    }
+
+    private func deleteSelection() {
+        if let f = model.selectedFolder { model.deleteFolder(f); return }
+        if model.selection.count == 1, let id = model.selection.first {
+            if let w = model.workspace(AppModel.wsID(id)) { model.deleteWorkspace(w); return }
+            if id.hasPrefix("g:"), let g = model.gateway(UInt64(id.dropFirst(2))) { model.deleteGateway(g); return }
+            if id.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == id }) { model.deleteCredential(c); return }
+        }
+        model.delete(model.selectedConns)
+    }
+
+    // MARK: menu contestuale
 
     @ViewBuilder private func menu(for ids: Set<String>) -> some View {
         let conns = ids.compactMap(AppModel.connID).compactMap { model.conn($0) }
@@ -90,43 +239,72 @@ struct Sidebar: View {
             newMenu(in: "")
             Button(L("Nuova cartella…", "New folder…")) { model.newFolder(in: "") }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("f:") {
-            let path = String(id.dropFirst(2))
-            newMenu(in: path)
-            Button(L("Nuova sottocartella…", "New subfolder…")) { model.newFolder(in: path) }
+            folderMenu(String(id.dropFirst(2)))
+        } else if ids.count == 1, let id = ids.first, let w = model.workspace(AppModel.wsID(id)) {
+            Button(L("Apri", "Open")) { model.openWorkspace(w) }
+            Button(L("Apri chiudendo le altre sessioni", "Open closing the other sessions")) { model.openWorkspace(w, closeOthers: true) }
+            Button(L("Aggiorna con le schede aperte", "Update with the open tabs")) { model.updateWorkspace(w) }.disabled(model.openConnIDs.isEmpty)
             Divider()
-            Button(L("Rinomina…", "Rename…")) { model.renameFolder(path) }
-            ColorMenu(meta: meta) { model.setFolderStyle(path, color: $0) }
-            IconMenu(meta: meta) { model.setFolderStyle(path, icon: $0) }
-            MoveMenu(exclude: path) { model.moveFolder(path, to: $0) }
+            Button(L("Rinomina…", "Rename…")) { model.renameWorkspace(w) }
+            Button(w.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
+                model.setWorkspaceFavorite(w, !w.favorite)
+            }
             Divider()
-            Button(L("Elimina cartella…", "Delete folder…"), role: .destructive) { model.deleteFolder(path) }
+            Button(L("Elimina…", "Delete…"), role: .destructive) { model.deleteWorkspace(w) }
+        } else if ids.count == 1, let id = ids.first, id.hasPrefix("g:"), let g = model.gateway(UInt64(id.dropFirst(2))) {
+            Button(L("Elimina gateway…", "Delete gateway…"), role: .destructive) { model.deleteGateway(g) }
+        } else if ids.count == 1, let id = ids.first, id.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == id }) {
+            Button(L("Elimina profilo…", "Delete profile…"), role: .destructive) { model.deleteCredential(c) }
         } else if !conns.isEmpty {
-            Button(conns.count == 1 ? L("Connetti", "Connect") : L("Connetti tutte (\(conns.count))", "Connect all (\(conns.count))")) { model.openAll(conns) }
-            if conns.count == 1, let c = conns.first {
-                if c.protocol == .rdp {
-                    Button(L("Apri in Windows App", "Open in Windows App")) { model.openExternal(c) }
-                } else if c.protocol == .vnc {
-                    Button(L("Apri in Condivisione schermo", "Open in Screen Sharing")) { model.openExternal(c) }
-                }
-                Divider()
-                Button(L("Modifica…", "Edit…")) { model.editing = c }
-                Button(L("Duplica", "Duplicate")) { model.duplicate(c) }
-                Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
-                    model.toggleFavorite(c)
-                }
-                Button(L("Copia indirizzo", "Copy address")) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(c.address, forType: .string)
-                }
+            connMenu(conns)
+        }
+    }
+
+    @ViewBuilder private func folderMenu(_ path: String) -> some View {
+        let inside = model.connections.filter { normGroup($0.group) == path || normGroup($0.group).hasPrefix(path + "/") }
+        Button(L("Connetti tutte (\(inside.count))", "Connect all (\(inside.count))")) { model.openAll(inside) }.disabled(inside.isEmpty)
+        Divider()
+        newMenu(in: path)
+        Button(L("Nuova sottocartella…", "New subfolder…")) { model.newFolder(in: path) }
+        Divider()
+        Button(L("Rinomina…", "Rename…")) { model.renameFolder(path) }
+        ColorMenu(meta: meta) { model.setFolderStyle(path, color: $0) }
+        IconMenu(meta: meta) { model.setFolderStyle(path, icon: $0) }
+        MoveMenu(exclude: path) { model.moveFolder(path, to: $0) }
+        Divider()
+        Button(L("Elimina cartella…", "Delete folder…"), role: .destructive) { model.deleteFolder(path) }
+    }
+
+    @ViewBuilder private func connMenu(_ conns: [Conn]) -> some View {
+        Button(conns.count == 1 ? L("Connetti", "Connect") : L("Connetti tutte (\(conns.count))", "Connect all (\(conns.count))")) { model.openAll(conns) }
+        if conns.count == 1, let c = conns.first {
+            if c.protocol == .rdp {
+                Button(L("Apri in Windows App", "Open in Windows App")) { model.openExternal(c) }
+            } else if c.protocol == .vnc {
+                Button(L("Apri in Condivisione schermo", "Open in Screen Sharing")) { model.openExternal(c) }
             }
+            CommandsMenu(conn: c)
             Divider()
-            ColorMenu(meta: meta) { model.setStyle(conns, color: $0) }
-            IconMenu(meta: meta) { model.setStyle(conns, icon: $0) }
-            MoveMenu(exclude: nil) { model.moveConnections(conns.map(\.id), to: $0) }
-            Divider()
-            Button(conns.count == 1 ? L("Elimina", "Delete") : L("Elimina (\(conns.count))", "Delete (\(conns.count))"), role: .destructive) {
-                model.delete(conns)
+            Button(L("Proprietà…", "Properties…")) { model.editing = c }
+            Button(L("Duplica", "Duplicate")) { model.duplicate(c) }
+            Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
+                model.toggleFavorite(c)
             }
+            Button(L("Copia indirizzo", "Copy address")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(c.address, forType: .string)
+            }
+        } else {
+            Button(L("Accendi (Wake-on-LAN)", "Wake up (Wake-on-LAN)")) { model.wake(conns) }
+        }
+        WorkspaceMenu(conns: conns)
+        Divider()
+        ColorMenu(meta: meta) { model.setStyle(conns, color: $0) }
+        IconMenu(meta: meta) { model.setStyle(conns, icon: $0) }
+        MoveMenu(exclude: nil) { model.moveConnections(conns.map(\.id), to: $0) }
+        Divider()
+        Button(conns.count == 1 ? L("Elimina", "Delete") : L("Elimina (\(conns.count))", "Delete (\(conns.count))"), role: .destructive) {
+            model.delete(conns)
         }
     }
 
@@ -139,6 +317,42 @@ struct Sidebar: View {
     }
 }
 
+/// Intestazione di sezione con il pulsante "+" (menu).
+struct SectionHeader<MenuContent: View>: View {
+    let title: String
+    let symbol: String
+    @ViewBuilder var menu: () -> MenuContent
+    @State private var hover = false
+
+    init(title: String, symbol: String, @ViewBuilder menu: @escaping () -> MenuContent = { EmptyView() }) {
+        self.title = title
+        self.symbol = symbol
+        self.menu = menu
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(title)
+            Spacer()
+            if MenuContent.self != EmptyView.self {
+                Menu { menu() } label: { Image(systemName: "plus") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .opacity(hover ? 1 : 0)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+    }
+}
+
+/// Riga d'aiuto nelle sezioni vuote.
+struct Hint: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.caption).foregroundStyle(.tertiary).selectionDisabled()
+    }
+}
+
 /// Voce dell'albero con i figli (cartelle apribili, stato salvato come su Windows).
 struct NodeView: View {
     @EnvironmentObject var model: AppModel
@@ -146,8 +360,8 @@ struct NodeView: View {
     let dropTarget: (Node) -> String?
 
     var body: some View {
-        if let children = node.children {
-            DisclosureGroup(isExpanded: model.search.isEmpty ? model.isExpanded(node) : .constant(true)) {
+        if let children = node.children, !children.isEmpty {
+            DisclosureGroup(isExpanded: model.isExpanded(node)) {
                 ForEach(children) { child in
                     AnyView(NodeView(node: child, dropTarget: dropTarget))
                 }
@@ -160,46 +374,111 @@ struct NodeView: View {
     }
 
     private var row: some View {
-        Row(node: node)
-            .draggable(node.id)
-            .dropDestination(for: String.self) { items, _ in
-                guard let target = dropTarget(node) else { return false }
-                return model.drop(items, into: target)
-            }
-    }
-}
-
-struct Row: View {
-    let node: Node
-
-    var body: some View {
-        if let c = node.conn {
-            HStack(spacing: 8) {
-                Image(systemName: sfSymbol(forIcon: c.icon) ?? c.protocol.symbol)
-                    .foregroundStyle(SwiftUI.Color(hex: c.color) ?? .secondary)
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(c.name).lineLimit(1)
-                    if !c.description.isEmpty {
-                        Text(c.description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-            }
-        } else if node.id == "favorites" {
-            Label(node.name, systemImage: "star.fill").foregroundStyle(.yellow)
-        } else {
-            Label {
-                Text(node.name)
-            } icon: {
-                Image(systemName: sfSymbol(forIcon: node.folder?.icon).map { $0 + ".fill" }.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil ? $0 : nil }
-                      ?? sfSymbol(forIcon: node.folder?.icon) ?? "folder.fill")
-                    .foregroundStyle(SwiftUI.Color(hex: node.folder?.color) ?? .accentColor)
-            }
+        Group {
+            if let c = node.conn { ConnRow(conn: c) } else if let f = node.folder { FolderRow(folder: f, name: node.name) }
+        }
+        .tag(node.id)
+        .draggable(node.id)
+        .dropDestination(for: String.self) { items, _ in
+            guard let target = dropTarget(node) else { return false }
+            return model.drop(items, into: target)
         }
     }
 }
 
-// MARK: - schede e scheda della connessione
+struct ConnRow: View {
+    @EnvironmentObject var model: AppModel
+    let conn: Conn
+    var showPath = false
+
+    var body: some View {
+        let open = model.openCount(conn.id)
+        HStack(spacing: 7) {
+            ConnBadge(conn: conn)
+            Text(conn.name).lineLimit(1)
+            if showPath, !conn.group.isEmpty {
+                Text(conn.group.replacingOccurrences(of: "/", with: " › ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            } else if !conn.description.isEmpty {
+                Text(conn.description).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if open > 0 {
+                HStack(spacing: 3) {
+                    if open > 1 { Text("\(open)").font(.caption2.monospacedDigit()) }
+                    Circle().fill(.green).frame(width: 7, height: 7)
+                }
+                .foregroundStyle(.secondary)
+                .help(L("Sessioni aperte: \(open)", "Open sessions: \(open)"))
+            }
+        }
+        .help(conn.address)
+    }
+}
+
+struct FolderRow: View {
+    @EnvironmentObject var model: AppModel
+    let folder: Folder
+    let name: String
+
+    var body: some View {
+        let n = model.connections.filter { normGroup($0.group) == folder.path || normGroup($0.group).hasPrefix(folder.path + "/") }.count
+        let open = model.connections.contains { (normGroup($0.group) == folder.path || normGroup($0.group).hasPrefix(folder.path + "/")) && model.openCount($0.id) > 0 }
+        HStack(spacing: 7) {
+            Image(systemName: sfSymbol(forIcon: folder.icon).map { NSImage(systemSymbolName: $0 + ".fill", accessibilityDescription: nil) != nil ? $0 + ".fill" : $0 } ?? "folder.fill")
+                .foregroundStyle(Color(hex: folder.color) ?? Color(red: 0.36, green: 0.62, blue: 0.95))
+                .frame(width: 18)
+            Text(name).lineLimit(1)
+            Spacer(minLength: 4)
+            if open { Circle().fill(.green).frame(width: 5, height: 5) }
+            if n > 0 { Text("\(n)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary) }
+        }
+    }
+}
+
+struct WorkspaceRow: View {
+    @EnvironmentObject var model: AppModel
+    let workspace: Workspace
+
+    var body: some View {
+        let open = workspace.items.filter { model.openCount($0) > 0 }.count
+        HStack(spacing: 7) {
+            Badge(symbol: "square.stack.3d.up.fill", color: .orange)
+            Text(workspace.name).lineLimit(1)
+            Spacer(minLength: 4)
+            if open > 0 { Circle().fill(.green).frame(width: 5, height: 5) }
+            Text("\(workspace.items.count)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+        }
+    }
+}
+
+struct GatewayRow: View {
+    let gateway: Gateway
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Badge(symbol: "point.3.connected.trianglepath.dotted", color: .teal)
+            Text(gateway.name).lineLimit(1)
+            Text(gateway.host).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Spacer(minLength: 4)
+            if gateway.used_by > 0 { Text("\(gateway.used_by)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary) }
+        }
+    }
+}
+
+struct CredentialRow: View {
+    let cred: CredView
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Badge(symbol: cred.source == "1password" ? "lock.shield.fill" : "key.fill", color: cred.source == "1password" ? .blue : .yellow)
+            Text(cred.folder.isEmpty ? cred.name : "\(cred.folder) › \(cred.name)").lineLimit(1)
+            Spacer(minLength: 4)
+            if cred.used_by > 0 { Text("\(cred.used_by)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary) }
+        }
+    }
+}
+
+// MARK: - schede e pannelli di dettaglio
 
 struct Detail: View {
     @EnvironmentObject var model: AppModel
@@ -208,20 +487,41 @@ struct Detail: View {
         VStack(spacing: 0) {
             if !model.tabs.isEmpty {
                 TabStrip()
-                Divider()
             }
             ZStack {
                 ForEach(model.tabs) { t in
                     Group {
                         if let r = t as? RemoteTab { RemoteTabView(tab: r) } else { SessionHost(view: t.hostView) }
                     }
-                        .opacity(t.id == model.activeTab ? 1 : 0)
-                        .allowsHitTesting(t.id == model.activeTab)
+                    .opacity(t.id == model.activeTab ? 1 : 0)
+                    .allowsHitTesting(t.id == model.activeTab)
                 }
                 if model.activeTab == nil {
-                    Dashboard(conn: model.selectedConn)
+                    panel
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .windowBackgroundColor))
                 }
             }
+        }
+    }
+
+    /// Pannello per la voce selezionata nell'albero.
+    @ViewBuilder private var panel: some View {
+        let sel = model.selection.count == 1 ? model.selection.first : nil
+        if let c = model.selectedConn {
+            Dashboard(conn: c).id(c.id)
+        } else if let f = model.selectedFolder {
+            FolderDashboard(path: f)
+        } else if let s = sel, let w = model.workspace(AppModel.wsID(s)) {
+            WorkspaceDashboard(workspace: w)
+        } else if let s = sel, s.hasPrefix("g:"), let g = model.gateway(UInt64(s.dropFirst(2))) {
+            GatewayDetail(gateway: g).id(g)
+        } else if let s = sel, s.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == s }) {
+            CredentialDetail(cred: c).id(c)
+        } else if model.selection.count > 1 {
+            ConnTable(conns: model.selectedConns)
+        } else {
+            HomeDashboard()
         }
     }
 }
@@ -230,79 +530,143 @@ struct TabStrip: View {
     @EnvironmentObject var model: AppModel
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 2) {
-                Button { model.activeTab = nil } label: { Image(systemName: "house") }
-                    .buttonStyle(.borderless).padding(.horizontal, 8)
-                    .help(L("Scheda della connessione", "Connection overview"))
-                ForEach(model.tabs) { t in
-                    TabButton(tab: t)
-                }
+        HStack(spacing: 0) {
+            Button { model.activeTab = nil } label: {
+                Image(systemName: "square.grid.2x2").frame(width: 34, height: 30)
             }
-            .padding(.horizontal, 6).padding(.vertical, 4)
+            .buttonStyle(.plain)
+            .foregroundStyle(model.activeTab == nil ? Color.accentColor : .secondary)
+            .help(L("Dashboard", "Dashboard"))
+            Divider().frame(height: 18)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 1) {
+                    ForEach(model.tabs) { t in TabButton(tab: t) }
+                }
+                .padding(.horizontal, 4)
+            }
         }
+        .frame(height: 34)
         .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
 
 struct TabButton: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var tab: SessionTab
+    @State private var hover = false
 
     var body: some View {
         let active = tab.id == model.activeTab
-        HStack(spacing: 6) {
-            Circle().fill(tab.running ? SwiftUI.Color.green : SwiftUI.Color.secondary).frame(width: 7, height: 7)
+        let conn = model.conn(tab.connID)
+        let tint = conn.flatMap { Color(hex: $0.color) } ?? conn?.protocol.tint ?? .gray
+        HStack(spacing: 7) {
+            if let c = conn { ConnBadge(conn: c, size: 15) }
             Text(tab.title).lineLimit(1)
-            Button { model.close(tab) } label: { Image(systemName: "xmark").font(.caption2) }
-                .buttonStyle(.borderless)
+            if let v = tab.via {
+                Image(systemName: "point.3.connected.trianglepath.dotted").font(.caption2).foregroundStyle(.secondary)
+                    .help(L("Via gateway SSH: \(v)", "Through SSH gateway: \(v)"))
+            }
+            ZStack {
+                Circle().fill(tab.running ? Color.green : Color.secondary.opacity(0.6)).frame(width: 7, height: 7)
+                    .opacity(hover ? 0 : 1)
+                Button { model.close(tab) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                    .buttonStyle(.borderless)
+                    .opacity(hover ? 1 : 0)
+            }
+            .frame(width: 14)
         }
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(active ? SwiftUI.Color.accentColor.opacity(0.18) : SwiftUI.Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .padding(.leading, 9).padding(.trailing, 7).frame(height: 28)
+        .background {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(active ? tint.opacity(0.2) : (hover ? Color.primary.opacity(0.06) : .clear))
+        }
+        .overlay(alignment: .bottom) {
+            if active { Capsule().fill(tint).frame(height: 2.5).padding(.horizontal, 6) }
+        }
         .contentShape(Rectangle())
+        .onHover { hover = $0 }
         .onTapGesture {
             model.activeTab = tab.id
             tab.focus()
         }
+        .contextMenu {
+            Button(L("Riconnetti", "Reconnect")) { tab.reconnect() }.disabled(tab.running)
+            if let c = conn {
+                if c.id >= (1 << 60) {
+                    Button(L("Salva come connessione…", "Save as connection…")) { model.keepAdhoc(c) }
+                } else {
+                    Button(L("Mostra nell'albero", "Show in tree")) { model.activeTab = nil; model.selection = ["c:\(c.id)"] }
+                    CommandsMenu(conn: c)
+                }
+            }
+            Divider()
+            Button(L("Salva le schede come spazio di lavoro…", "Save the tabs as a workspace…")) { model.newWorkspace() }
+            Divider()
+            Button(L("Chiudi", "Close")) { model.close(tab) }
+            Button(L("Chiudi le altre", "Close the others")) { model.tabs.filter { $0.id != tab.id }.forEach(model.close) }
+        }
     }
 }
 
+/// Pannello della connessione selezionata: intestazione, azioni, proprietà, note.
 struct Dashboard: View {
     @EnvironmentObject var model: AppModel
-    let conn: Conn?
+    let conn: Conn
 
     var body: some View {
-        if let c = conn {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(spacing: 14) {
-                    Image(systemName: c.protocol.symbol).font(.system(size: 34))
-                        .foregroundStyle(SwiftUI.Color(hex: c.color) ?? .accentColor)
-                    VStack(alignment: .leading) {
-                        Text(c.name).font(.title.bold())
-                        Text("\(c.protocol.label) · \(c.address)").foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(L("Connetti", "Connect")) { model.open(c) }
-                        .keyboardShortcut(.defaultAction).controlSize(.large)
-                }
-                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-                    field(L("Cartella", "Folder"), c.group)
-                    field(L("Utente", "User"), c.domain.isEmpty ? c.username : "\(c.domain)\\\(c.username)")
-                    field(L("Credenziale", "Credential"), c.credential.isEmpty ? (c.has_password ? L("password salvata", "saved password") : "") : c.credential)
-                    field(L("Descrizione", "Description"), c.description)
-                    if c.synced { field("vCenter", L("sincronizzata", "synced")) }
-                }
-                if !c.notes.isEmpty {
-                    GroupBox(L("Note", "Notes")) { Text(c.notes).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
-                }
-                Spacer()
+        let c = conn
+        let sessions = model.tabs.filter { $0.connID == c.id }
+        VStack(spacing: 0) {
+            DetailHeader(symbol: sfSymbol(forIcon: c.icon) ?? c.protocol.badgeSymbol, color: Color(hex: c.color) ?? c.protocol.tint,
+                         title: c.name, subtitle: "\(c.protocol.label)  ·  \(c.address)") {
+                CommandsMenu(conn: c).fixedSize()
+                Button(L("Proprietà", "Properties")) { model.editing = c }
+                Button { model.open(c) } label: { Label(L("Connetti", "Connect"), systemImage: "play.fill") }
+                    .keyboardShortcut(.defaultAction).controlSize(.large).buttonStyle(.borderedProminent)
             }
-            .padding(28)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        } else {
-            ContentUnavailableView(L("Nessuna connessione selezionata", "No connection selected"),
-                                   systemImage: "server.rack",
-                                   description: Text(L("Doppio clic su una connessione per aprirla.", "Double-click a connection to open it.")))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if !sessions.isEmpty {
+                        GroupBox {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(sessions) { t in
+                                    HStack {
+                                        Circle().fill(t.running ? .green : .secondary).frame(width: 7, height: 7)
+                                        Text(t.title)
+                                        Spacer()
+                                        Button(L("Vai", "Go")) { model.activeTab = t.id; t.focus() }
+                                    }
+                                }
+                            }
+                            .padding(4)
+                        } label: { Label(L("Sessioni aperte", "Open sessions"), systemImage: "dot.radiowaves.left.and.right") }
+                    }
+                    GroupBox {
+                        Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
+                            field(L("Cartella", "Folder"), c.group.replacingOccurrences(of: "/", with: " › "))
+                            field("Host", c.host)
+                            field(L("Utente", "User"), c.domain.isEmpty ? c.username : "\(c.domain)\\\(c.username)")
+                            field(L("Credenziale", "Credential"), c.credential.isEmpty ? (c.has_password ? L("password salvata nel Portachiavi", "password saved in the Keychain") : "") : c.credential)
+                            field(L("Descrizione", "Description"), c.description)
+                            if c.synced { field("vCenter", L("sincronizzata", "synced")) }
+                            if c.last_used > 0 {
+                                field(L("Ultimo uso", "Last used"), Date(timeIntervalSince1970: TimeInterval(c.last_used)).formatted(.relative(presentation: .named)))
+                            }
+                        }
+                        .padding(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } label: { Label(L("Proprietà", "Properties"), systemImage: "info.circle") }
+                    if !c.notes.isEmpty {
+                        GroupBox {
+                            Text(c.notes).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(6)
+                        } label: { Label(L("Note", "Notes"), systemImage: "note.text") }
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 820, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 

@@ -136,7 +136,8 @@ fn view(store: &Store, c: &Connection) -> ConnView {
         protocol: c.protocol,
         host: c.host.clone(),
         port: c.port,
-        address: c.address(),
+        // Il terminale locale su macOS è la shell dell'utente (non PowerShell/cmd/WSL).
+        address: if c.protocol == Protocol::Local && !cfg!(windows) { t!("Terminale locale", "Local terminal").to_string() } else { c.address() },
         username: c.username.clone(),
         description: c.description.clone(),
         notes: c.notes.clone(),
@@ -212,6 +213,85 @@ fn askpass_for(c: &Connection, cred: Option<&Credential>) -> Option<String> {
 
 static NONCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 
+// ------------------------------------------------------------------ connessioni al volo
+
+/// Connessioni al volo (connessione rapida): non salvate, valide finché l'app è aperta. Hanno
+/// id alti per non confondersi con quelle del file dati.
+static ADHOC: std::sync::Mutex<Vec<Connection>> = std::sync::Mutex::new(Vec::new());
+const ADHOC_BASE: u64 = 1 << 60;
+
+pub(crate) fn add_adhoc(mut c: Connection) -> Connection {
+    let mut l = ADHOC.lock().unwrap();
+    c.id = ADHOC_BASE + l.len() as u64 + 1;
+    l.push(c.clone());
+    c
+}
+
+pub(crate) fn is_adhoc(id: u64) -> bool {
+    id > ADHOC_BASE
+}
+
+/// Connessione del file dati o al volo.
+pub(crate) fn find_conn(store: &Store, id: u64) -> Option<Connection> {
+    if is_adhoc(id) {
+        return ADHOC.lock().unwrap().iter().find(|c| c.id == id).cloned();
+    }
+    store.get(id).cloned()
+}
+
+/// Vista di una connessione al volo per l'app (come quelle dell'elenco).
+pub(crate) fn adhoc_view(store: &Store, c: &Connection) -> Value {
+    serde_json::to_value(view(store, c)).unwrap_or(Value::Null)
+}
+
+// ------------------------------------------------------------------ gateway SSH
+
+/// ssh di sistema (l'app non ha il PATH della shell).
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) fn ssh_path() -> &'static str {
+    if std::path::Path::new("/usr/bin/ssh").exists() { "/usr/bin/ssh" } else { "ssh" }
+}
+
+/// Gateway SSH della connessione (None se è diretta).
+pub(crate) fn gateway_for(store: &Store, c: &Connection) -> Result<Option<omnix_core::gateway::Spec>, String> {
+    omnix_core::gateway::spec_for(store, if c.protocol.is_remote() { c.ssh_gateway } else { 0 })
+}
+
+/// Variabili per l'askpass dei salti (il percorso dell'askpass lo mette Swift: SSH_ASKPASS).
+fn hops_env(env: &mut serde_json::Map<String, Value>, spec: &omnix_core::gateway::Spec) {
+    let exe = std::env::current_exe().unwrap_or_default();
+    for (k, v) in omnix_core::gateway::askpass_env(spec, &exe) {
+        if k != "SSH_ASKPASS" && !(k == "OMNIX_ASKPASS_NONCE" && env.contains_key(k)) {
+            env.insert(k.into(), v.into());
+        }
+    }
+}
+
+pub(crate) fn hops_env_pub(env: &mut serde_json::Map<String, Value>, spec: &omnix_core::gateway::Spec) {
+    hops_env(env, spec)
+}
+
+pub(crate) fn askpass_for_pub(c: &Connection, cred: Option<&Credential>) -> Option<String> {
+    askpass_for(c, cred)
+}
+
+/// Tunnel per RDP e VNC attraverso il gateway (bloccante: da un thread).
+#[cfg(not(windows))]
+pub(crate) fn open_tunnel(spec: &omnix_core::gateway::Spec, host: &str, port: u16) -> Result<omnix_core::gateway::Tunnel, String> {
+    let mut cmd = std::process::Command::new(ssh_path());
+    if let Ok(exe) = std::env::current_exe() {
+        for (k, v) in omnix_core::gateway::askpass_env(spec, &exe) {
+            cmd.env(k, v);
+        }
+    }
+    omnix_core::gateway::open_tunnel_with(spec, host, port, cmd, |_| {})
+}
+
+#[cfg(windows)]
+pub(crate) fn open_tunnel(_: &omnix_core::gateway::Spec, _: &str, _: u16) -> Result<omnix_core::gateway::Tunnel, String> {
+    Err("solo macOS".into())
+}
+
 /// Contenuto di un file .rdp: base della configurazione del client integrato (IronRDP) e file
 /// da aprire con l'app Windows App di Microsoft (lì la password la chiede l'app).
 pub(crate) fn rdp_file(c: &Connection) -> String {
@@ -245,18 +325,18 @@ pub(crate) fn rdp_file(c: &Connection) -> String {
 pub(crate) struct Target {
     pub conn: Connection,
     pub password: Option<String>,
+    /// Gateway SSH da cui passare (tunnel), se c'è.
+    pub gateway: Option<omnix_core::gateway::Spec>,
 }
 
 pub(crate) fn remote_protocol(id: u64) -> Option<Protocol> {
-    Store::load_checked().ok()?.get(id).map(|c| c.protocol)
+    find_conn(&Store::load_checked().ok()?, id).map(|c| c.protocol)
 }
 
 pub(crate) fn remote_target(spec: &remote::OpenSpec) -> Result<Target, String> {
     let store = load()?;
-    let mut c = store.get(spec.id).cloned().ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", spec.id))?;
-    if c.ssh_gateway != 0 {
-        return Err(t!("I gateway SSH non sono ancora supportati su macOS.", "SSH gateways are not supported on macOS yet.").into());
-    }
+    let mut c = find_conn(&store, spec.id).ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", spec.id))?;
+    let gateway = gateway_for(&store, &c)?;
     let (cred, _) = store.credential_for(&c);
     let mut password = match &cred {
         Some(cr) => {
@@ -283,17 +363,18 @@ pub(crate) fn remote_target(spec: &remote::OpenSpec) -> Result<Target, String> {
     }
     if let Some(p) = spec.password.as_ref() {
         password = Some(p.clone());
-        if spec.save && cred.is_none() {
+        if spec.save && cred.is_none() && !is_adhoc(c.id) {
             c.set_password(Some(p));
         }
     }
-    Ok(Target { conn: c, password })
+    Ok(Target { conn: c, password, gateway })
 }
 
 fn session(id: u64, tab: u32) -> Result<Value, String> {
     let mut store = load()?;
-    let mut c = store.get(id).cloned().ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", id))?;
+    let mut c = find_conn(&store, id).ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", id))?;
     let title = c.display_name();
+    let gateway = gateway_for(&store, &c)?;
 
     // Credenziale effettiva (scelta a mano, 1Password collegato, regole, propria).
     let mut cred = None;
@@ -318,19 +399,17 @@ fn session(id: u64, tab: u32) -> Result<Value, String> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Some(sc) = store.connections.iter_mut().find(|x| x.id == id) {
         sc.last_used = now;
+        let _ = store.save();
     }
-    let _ = store.save();
 
     Ok(match c.protocol {
         Protocol::Ssh | Protocol::Local => {
             let mut env = serde_json::Map::new();
+            let mut via = None;
             if c.protocol == Protocol::Ssh {
-                if c.ssh_gateway != 0 {
-                    return Err(t!(
-                        "I gateway SSH non sono ancora supportati su macOS.",
-                        "SSH gateways are not supported on macOS yet."
-                    )
-                    .into());
+                if let Some(g) = &gateway {
+                    via = Some((g.write_conf()?, g.alias.clone()));
+                    hops_env(&mut env, g);
                 }
                 if let Some(a) = askpass_for(&c, cred.as_ref()) {
                     env.insert("OMNIX_ASKPASS".into(), a.into());
@@ -342,16 +421,17 @@ fn session(id: u64, tab: u32) -> Result<Value, String> {
             json!({
                 "kind": "terminal",
                 "title": title,
-                "command": ssh::unix_command_line(&c, tab.max(1) as usize),
+                "command": ssh::unix_command_line_via(&c, tab.max(1) as usize, via.as_ref().map(|(f, a)| (f.as_str(), a.as_str()))),
+                "via": gateway.as_ref().map(|g| g.label.clone()),
                 "cwd": if c.protocol == Protocol::Local { ssh::unix_start_dir(&c) } else { omnix_core::platform::home().display().to_string() },
                 "env": env,
                 "post_commands": c.post_commands,
             })
         }
-        Protocol::Rdp => json!({ "kind": "rdp", "title": title, "rdp_file": rdp_file(&c) }),
+        Protocol::Rdp => json!({ "kind": "rdp", "title": title, "rdp_file": rdp_file(&c), "via": gateway.as_ref().map(|g| g.label.clone()) }),
         Protocol::Vnc => {
             let user = if c.username.trim().is_empty() { String::new() } else { format!("{}@", c.username.trim()) };
-            json!({ "kind": "vnc", "title": title, "url": format!("vnc://{user}{}:{}", c.host.trim(), c.effective_port()) })
+            json!({ "kind": "vnc", "title": title, "url": format!("vnc://{user}{}:{}", c.host.trim(), c.effective_port()), "via": gateway.as_ref().map(|g| g.label.clone()) })
         }
     })
 }
@@ -374,6 +454,10 @@ fn askpass(prompt: &str) -> Value {
     let store = Store::load();
     apply_language(&store);
     onepass::configure(&store.onepassword);
+    // Password di un gateway SSH (salto della catena).
+    if let Some(saved) = omnix_core::gateway::hop_password(prompt) {
+        return json!({ "kind": "password", "answer": saved });
+    }
     let spec = std::env::var("OMNIX_ASKPASS").unwrap_or_default();
     let nonce = std::env::var("OMNIX_ASKPASS_NONCE").unwrap_or_default();
     let marker = std::env::temp_dir().join(format!("omnix-askpass-{nonce}"));

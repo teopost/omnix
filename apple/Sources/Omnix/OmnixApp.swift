@@ -22,6 +22,11 @@ struct OmnixApp: App {
                     }
                 }
                 Button(L("Nuova cartella…", "New folder…")) { model.newFolder() }.keyboardShortcut("n", modifiers: [.command, .shift])
+                Button(L("Nuovo spazio di lavoro con le schede aperte…", "New workspace with the open tabs…")) { model.newWorkspace() }
+                Button(L("Nuovo gateway SSH…", "New SSH gateway…")) { model.newGateway() }
+                Button(L("Nuovo profilo di credenziali…", "New credential profile…")) { model.newCredential() }
+                Divider()
+                Button(L("Ricerca rapida…", "Quick search…")) { model.paletteOpen = true }.keyboardShortcut("k")
             }
             CommandMenu(L("Sessione", "Session")) {
                 Button(L("Riconnetti", "Reconnect")) { model.reconnect() }.keyboardShortcut("r")
@@ -31,28 +36,22 @@ struct OmnixApp: App {
                 .keyboardShortcut("w")
                 Button(L("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del")) { (model.activeSession as? RemoteTab)?.ctrlAltDel() }
                     .disabled(!(model.activeSession is RemoteTab))
+                Button(L("Dashboard", "Dashboard")) { model.activeTab = nil }.keyboardShortcut("0")
+                Button(L("Scheda successiva", "Next tab")) { model.cycleTab(1) }.keyboardShortcut("]", modifiers: [.command, .shift])
+                Button(L("Scheda precedente", "Previous tab")) { model.cycleTab(-1) }.keyboardShortcut("[", modifiers: [.command, .shift])
+                Divider()
+                Button(L("Accendi le connessioni selezionate (Wake-on-LAN)", "Wake up the selected connections (Wake-on-LAN)")) { model.wake(model.selectedConns) }
+                    .disabled(model.selectedConns.isEmpty)
+                Button(L("Salva le schede come spazio di lavoro…", "Save the tabs as a workspace…")) { model.newWorkspace() }
+                    .keyboardShortcut("s", modifiers: [.command, .shift])
+                    .disabled(model.tabs.isEmpty)
                 Divider()
                 Button(L("Ricarica connessioni", "Reload connections")) { model.reload() }.keyboardShortcut("r", modifiers: [.command, .shift])
             }
-            CommandGroup(after: .appSettings) {
-                OpenWindowButton(title: L("Credenziali…", "Credentials…"), id: "credentials")
-            }
-        }
-        Window(L("Credenziali", "Credentials"), id: "credentials") {
-            CredentialsView().environmentObject(model)
         }
         Settings {
             SettingsView().environmentObject(model)
         }
-    }
-}
-
-struct OpenWindowButton: View {
-    @Environment(\.openWindow) private var openWindow
-    let title: String
-    let id: String
-    var body: some View {
-        Button(title) { openWindow(id: id) }.keyboardShortcut("k", modifiers: [.command, .shift])
     }
 }
 
@@ -63,4 +62,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationWillTerminate(_ notification: Notification) {
+        // Per riaprirle al prossimo avvio (Impostazioni › Generale), come su Windows.
+        MainActor.assumeIsolated { AppModel.shared?.rememberSession() }
+    }
 }

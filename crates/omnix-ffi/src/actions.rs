@@ -6,8 +6,9 @@ use std::ffi::c_char;
 
 use serde_json::{json, Value};
 
+use omnix_core::commands::{self, Kind};
 use omnix_core::creds::Credential;
-use omnix_core::store::Store;
+use omnix_core::store::{Connection, Gateway, Store, Workspace, WorkspaceItem};
 use omnix_core::tree::DeleteMode;
 use omnix_core::{look, t, tf};
 
@@ -56,6 +57,65 @@ fn cred_view(store: &Store, c: &Credential) -> Value {
         "has_password": c.local_password().is_some(),
         "used_by": store.connections.iter().filter(|x| x.credential == c.id).count(),
     })
+}
+
+fn gw_view(store: &Store, g: &Gateway) -> Value {
+    json!({
+        "id": g.id,
+        "name": g.name,
+        "host": g.host,
+        "port": g.port,
+        "username": g.username,
+        "credential": g.credential,
+        "identity_file": g.identity_file,
+        "via": g.via,
+        "has_password": g.password().is_some(),
+        "route": omnix_core::gateway::spec_for(store, g.id).map(|s| s.map(|s| s.label).unwrap_or_default()).unwrap_or_else(|e| e),
+        "used_by": store.connections.iter().filter(|c| c.ssh_gateway == g.id).count(),
+    })
+}
+
+fn ws_view(store: &Store, w: &Workspace) -> Value {
+    json!({
+        "id": w.id,
+        "name": w.name,
+        "folder": w.folder,
+        "favorite": w.favorite,
+        "active": w.active,
+        "last_used": w.last_used,
+        "items": w.items.iter().map(|i| i.conn).filter(|id| store.get(*id).is_some()).collect::<Vec<_>>(),
+    })
+}
+
+fn kind_key(k: Kind) -> &'static str {
+    match k {
+        Kind::RemoteOutput => "remote_output",
+        Kind::RemoteTerminal => "remote_terminal",
+        Kind::LocalOutput => "local_output",
+        Kind::LocalConsole => "local_console",
+        Kind::LocalLaunch => "local_launch",
+    }
+}
+
+/// Comandi locali scritti per Windows (PowerShell, cmd, .exe): fuori da Windows non hanno senso.
+fn portable(c: &commands::Command) -> bool {
+    if cfg!(windows) || c.kind.remote() {
+        return true;
+    }
+    let t = c.template.to_lowercase();
+    !(t.contains("powershell") || t.contains(".exe") || t.starts_with("cmd ") || t.contains("cmd /c"))
+}
+
+/// Il comando adattato al sistema (ping -t su Windows = continuo; su macOS -t è il timeout).
+fn adapt(template: &str) -> String {
+    if cfg!(windows) {
+        return template.to_string();
+    }
+    template.replace("ping -t ", "ping ")
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 fn act(v: &Value) -> Result<Value, String> {
@@ -129,8 +189,7 @@ fn act(v: &Value) -> Result<Value, String> {
         "cred.save" => {
             let id = u(v, "id");
             let mut c = if id == 0 {
-                let c = Credential { id: store.credentials.iter().map(|c| c.id).max().unwrap_or(0) + 1, ..Default::default() };
-                c
+                Credential { id: store.alloc_id(), ..Default::default() }
             } else {
                 store.credential(id).cloned().ok_or_else(|| t!("Profilo non trovato.", "Profile not found.").to_string())?
             };
@@ -153,6 +212,229 @@ fn act(v: &Value) -> Result<Value, String> {
             store.remove_credential(u(v, "id"));
             save(&store)?;
             json!({ "ok": true })
+        }
+        // ---------------------------------------------------------------- gateway SSH
+        "gw.list" => json!({ "gateways": store.gateways.iter().map(|g| gw_view(&store, g)).collect::<Vec<_>>() }),
+        "gw.save" => {
+            let id = u(v, "id");
+            let mut g = if id == 0 { Gateway { id: store.alloc_id(), ..Default::default() } } else {
+                store.gateway(id).cloned().ok_or_else(|| t!("Gateway non trovato.", "Gateway not found.").to_string())?
+            };
+            g = merge(&g, v)?;
+            if g.name.trim().is_empty() {
+                g.name = g.host.trim().to_string();
+            }
+            if g.host.trim().is_empty() {
+                return Err(t!("Il gateway deve avere un host.", "The gateway needs a host.").into());
+            }
+            if let Some(pw) = v.get("password").and_then(Value::as_str) {
+                g.set_password(Some(pw).filter(|p| !p.is_empty()));
+            }
+            let id = g.id;
+            match store.gateways.iter_mut().find(|x| x.id == id) {
+                Some(x) => *x = g,
+                None => store.gateways.push(g),
+            }
+            // La catena non deve tornare su se stessa.
+            if let Err(e) = omnix_core::gateway::spec_for(&store, id) {
+                return Err(e);
+            }
+            save(&store)?;
+            json!({ "id": id })
+        }
+        "gw.delete" => {
+            store.remove_gateway(u(v, "id"));
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // ---------------------------------------------------------------- comandi e Wake-on-LAN
+        "cmd.list" => json!({
+            "commands": store.commands.iter().map(|c| json!({
+                "name": c.name, "kind": kind_key(c.kind), "template": c.template, "protocols": c.protocols, "confirm": c.confirm,
+                "portable": portable(c),
+            })).collect::<Vec<_>>(),
+            "help": commands::placeholder_help(),
+            "missing_defaults": commands::defaults().iter().filter(|d| portable(d) && !store.commands.iter().any(|c| c.template.trim() == d.template.trim())).count(),
+        }),
+        "cmd.save" => {
+            let list: Vec<commands::Command> = serde_json::from_value(v.get("commands").cloned().unwrap_or(json!([]))).map_err(|e| e.to_string())?;
+            // I comandi solo Windows (nascosti qui) restano in fondo all'elenco.
+            let hidden: Vec<commands::Command> = store.commands.iter().filter(|c| !portable(c)).cloned().collect();
+            store.commands = list.into_iter().chain(hidden).collect();
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        "cmd.restore" => {
+            for d in commands::defaults() {
+                if portable(&d) && !store.commands.iter().any(|c| c.template.trim() == d.template.trim()) {
+                    store.commands.push(d);
+                }
+            }
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // Comandi del menu di una connessione (indice nell'elenco completo).
+        "cmd.for" => {
+            let c = crate::find_conn(&store, u(v, "id")).ok_or_else(|| t!("Connessione non trovata.", "Connection not found.").to_string())?;
+            json!({
+                "commands": store.commands.iter().enumerate().filter(|(_, x)| portable(x) && x.applies(&c))
+                    .map(|(i, x)| json!({ "index": i, "name": x.name, "kind": kind_key(x.kind), "confirm": x.confirm })).collect::<Vec<_>>(),
+                "wol": commands::wol_applies(&c) && commands::parse_mac(&c.mac).is_some(),
+            })
+        }
+        // Riga di comando (per `sh -c`) che esegue il comando `index` sulla connessione `id`.
+        "cmd.prepare" => {
+            let c = crate::find_conn(&store, u(v, "id")).ok_or_else(|| t!("Connessione non trovata.", "Connection not found.").to_string())?;
+            let cmd = store.commands.get(u(v, "index") as usize).cloned().ok_or_else(|| t!("Comando non trovato.", "Command not found.").to_string())?;
+            let text = commands::expand(&c, &adapt(&cmd.template));
+            let mut env = serde_json::Map::new();
+            let line = if cmd.kind.remote() {
+                let mut c2 = c.clone();
+                let (cred, _) = store.credential_for(&c);
+                if let Some(cr) = &cred {
+                    if let Some(u) = cr.quick_username().filter(|u| !u.is_empty()).or_else(|| cr.resolve(false).ok().map(|r| r.username).filter(|u| !u.is_empty())) {
+                        c2.username = u;
+                    }
+                }
+                let gw = crate::gateway_for(&store, &c)?;
+                let via = match &gw {
+                    Some(g) => Some((g.write_conf()?, g.alias.clone())),
+                    None => None,
+                };
+                if let Some(g) = &gw {
+                    crate::hops_env_pub(&mut env, g);
+                }
+                if let Some(a) = crate::askpass_for_pub(&c2, cred.as_ref()) {
+                    env.insert("OMNIX_ASKPASS".into(), a.into());
+                    env.insert("OMNIX_ASKPASS_NONCE".into(), format!("cmd-{}-{}", std::process::id(), now()).into());
+                    env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
+                }
+                omnix_core::ssh::unix_remote_command(&c2, via.as_ref().map(|(f, a)| (f.as_str(), a.as_str())), &text, cmd.kind == Kind::RemoteTerminal)
+            } else {
+                text.clone()
+            };
+            json!({ "name": cmd.name, "kind": kind_key(cmd.kind), "command": line, "text": text, "confirm": cmd.confirm, "env": env, "title": format!("{} · {}", cmd.name, c.display_name()) })
+        }
+        "wol" => {
+            let mut done = Vec::new();
+            let mut errors = Vec::new();
+            for id in ids(v) {
+                let Some(c) = crate::find_conn(&store, id) else { continue };
+                match commands::wake(&c) {
+                    Ok(to) => done.push(format!("{} → {to}", c.display_name())),
+                    Err(e) => errors.push(format!("{}: {e}", c.display_name())),
+                }
+            }
+            json!({ "sent": done, "errors": errors })
+        }
+        // ---------------------------------------------------------------- spazi di lavoro
+        "ws.list" => json!({ "workspaces": store.workspaces.iter().map(|w| ws_view(&store, w)).collect::<Vec<_>>() }),
+        "ws.save" => {
+            let id = u(v, "id");
+            let mut w = if id == 0 { Workspace { id: store.alloc_id(), ..Default::default() } } else {
+                store.workspaces.iter().find(|w| w.id == id).cloned().ok_or_else(|| t!("Spazio di lavoro non trovato.", "Workspace not found.").to_string())?
+            };
+            if let Some(n) = v.get("name").and_then(Value::as_str) {
+                w.name = n.trim().to_string();
+            }
+            if let Some(f) = v.get("folder").and_then(Value::as_str) {
+                w.folder = omnix_core::tree::norm_group(f);
+            }
+            if let Some(f) = v.get("favorite").and_then(Value::as_bool) {
+                w.favorite = f;
+            }
+            if let Some(items) = v.get("items").and_then(Value::as_array) {
+                w.items = items.iter().filter_map(Value::as_u64).filter(|id| store.get(*id).is_some()).map(|conn| WorkspaceItem { conn, window: None }).collect();
+                w.active = u(v, "active");
+            }
+            if w.name.is_empty() {
+                return Err(t!("Lo spazio di lavoro deve avere un nome.", "The workspace needs a name.").into());
+            }
+            let id = w.id;
+            match store.workspaces.iter_mut().find(|x| x.id == id) {
+                Some(x) => *x = w,
+                None => store.workspaces.push(w),
+            }
+            save(&store)?;
+            json!({ "id": id })
+        }
+        // Aggiunge o toglie connessioni.
+        "ws.toggle" => {
+            let id = u(v, "id");
+            let conns = ids(v);
+            let w = store.workspaces.iter_mut().find(|w| w.id == id).ok_or_else(|| t!("Spazio di lavoro non trovato.", "Workspace not found.").to_string())?;
+            let add = conns.iter().any(|c| !w.items.iter().any(|i| i.conn == *c));
+            if add {
+                for c in conns {
+                    if !w.items.iter().any(|i| i.conn == c) {
+                        w.items.push(WorkspaceItem { conn: c, window: None });
+                    }
+                }
+            } else {
+                w.items.retain(|i| !conns.contains(&i.conn));
+            }
+            save(&store)?;
+            json!({ "added": add })
+        }
+        "ws.delete" => {
+            let id = u(v, "id");
+            store.workspaces.retain(|w| w.id != id);
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        "ws.used" => {
+            if let Some(w) = store.workspaces.iter_mut().find(|w| w.id == u(v, "id")) {
+                w.last_used = now();
+            }
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // ---------------------------------------------------------------- sessione precedente
+        "session.last" => json!({
+            "reopen": store.ui.reopen_last,
+            "items": store.ui.last_session.iter().map(|i| i.conn).filter(|id| store.get(*id).is_some()).collect::<Vec<_>>(),
+            "active": store.ui.last_active,
+        }),
+        "session.remember" => {
+            store.ui.last_session = ids(v).into_iter().filter(|id| !crate::is_adhoc(*id)).map(|conn| WorkspaceItem { conn, window: None }).collect();
+            store.ui.last_active = u(v, "active");
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // ---------------------------------------------------------------- connessione rapida
+        "quick.parse" => {
+            let mut c = Connection::quick(s(v, "text")).ok_or_else(|| t!("Scrivi un host: utente@host per SSH, host per RDP, vnc://host per VNC.",
+                "Type a host: user@host for SSH, host for RDP, vnc://host for VNC.").to_string())?;
+            if let Some(p) = v.get("protocol").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                let proto: omnix_core::store::Protocol = serde_json::from_value(json!(p)).map_err(|e| e.to_string())?;
+                if proto != c.protocol {
+                    let port_default = c.port == c.protocol.default_port();
+                    c.protocol = proto;
+                    if port_default {
+                        c.port = proto.default_port();
+                    }
+                }
+            }
+            if !c.credential_manual {
+                // Senza utente decidono le regole (profilo di credenziali).
+                let (cr, _) = store.credential_for(&c);
+                c.credential = cr.map(|c| c.id).unwrap_or(0);
+                c.credential_manual = c.credential != 0;
+            }
+            let c = crate::add_adhoc(c);
+            json!({ "connection": crate::adhoc_view(&store, &c) })
+        }
+        // Salva una connessione al volo nel file dati.
+        "quick.keep" => {
+            let mut c = crate::find_conn(&store, u(v, "id")).ok_or_else(|| t!("Connessione non trovata.", "Connection not found.").to_string())?;
+            c.id = store.alloc_id();
+            if let Some(g) = v.get("group").and_then(Value::as_str) {
+                c.group = omnix_core::tree::norm_group(g);
+            }
+            let id = c.id;
+            store.upsert(c);
+            save(&store)?;
+            json!({ "id": id })
         }
         // Cartella aperta/chiusa nell'albero (condiviso con Windows: ui.collapsed).
         "ui.collapse" => {
@@ -182,6 +464,7 @@ fn act(v: &Value) -> Result<Value, String> {
                 "backup_dir": bdir.map(|p| p.display().to_string()),
                 "backup_dir_effective": Store::backup_dir().display().to_string(),
                 "backup_keep": keep,
+                "reopen_last": store.ui.reopen_last,
             })
         }
         "settings.set" => {
@@ -189,6 +472,10 @@ fn act(v: &Value) -> Result<Value, String> {
                 store.ui.lang = l.to_string();
                 save(&store)?;
                 crate::apply_language(&store);
+            }
+            if let Some(r) = v.get("reopen_last").and_then(Value::as_bool) {
+                store.ui.reopen_last = r;
+                save(&store)?;
             }
             if v.get("backup_keep").is_some() || v.get("backup_dir").is_some() {
                 let (cur_dir, cur_keep) = Store::backup_settings();

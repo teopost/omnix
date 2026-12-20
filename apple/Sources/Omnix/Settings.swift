@@ -18,98 +18,57 @@ struct CredView: Codable, Identifiable, Hashable {
     var used_by: Int
 }
 
-/// Finestra Credenziali: profili riutilizzabili (utente e password nel Portachiavi, oppure un
-/// elemento di 1Password), da scegliere nelle connessioni o con le regole.
-struct CredentialsView: View {
+/// Profilo di credenziali nel pannello di dettaglio: utente e password nel Portachiavi oppure un
+/// elemento di 1Password, da scegliere nelle connessioni, nei gateway o con le regole.
+struct CredentialDetail: View {
     @EnvironmentObject var model: AppModel
-    @State private var list: [CredView] = []
-    @State private var selected: UInt64?
-    @State private var draft = CredView(id: 0, name: "", folder: "", username: "", domain: "", source: "local", op_ref: "",
-                                        op_label: "", summary: "", has_password: false, used_by: 0)
+    let cred: CredView
+    @State private var draft: CredView
     @State private var password = ""
 
+    init(cred: CredView) {
+        self.cred = cred
+        _draft = State(initialValue: cred)
+    }
+
     var body: some View {
-        NavigationSplitView {
-            List(list, selection: $selected) { c in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(c.folder.isEmpty ? c.name : "\(c.folder) › \(c.name)")
-                    Text(c.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                .tag(c.id)
-            }
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240)
-            .toolbar {
-                Button { newProfile() } label: { Label(L("Nuovo profilo", "New profile"), systemImage: "plus") }
-            }
-        } detail: {
-            if selected != nil || editingNew {
-                editor
-            } else {
-                ContentUnavailableView(L("Nessun profilo selezionato", "No profile selected"), systemImage: "person.badge.key",
-                                       description: Text(L("I profili si usano in più connessioni: si cambia la password una volta sola.",
-                                                           "Profiles are shared by several connections: change the password once.")))
-            }
-        }
-        .frame(minWidth: 640, minHeight: 420)
-        .onAppear(perform: reload)
-        .onChange(of: selected) {
-            editingNew = false
-            if let c = list.first(where: { $0.id == selected }) { draft = c; password = "" }
-        }
-    }
-
-    @State private var editingNew = false
-
-    private var editor: some View {
-        Form {
-            Section {
-                TextField(L("Nome", "Name"), text: $draft.name, prompt: Text("ACME admin"))
-                TextField(L("Cartella", "Folder"), text: $draft.folder, prompt: Text(L("(radice)", "(root)")))
-                Picker(L("Origine", "Source"), selection: $draft.source) {
-                    Text(L("Portachiavi", "Keychain")).tag("local")
-                    Text("1Password").tag("1password")
-                }
-            }
-            Section(L("Accesso", "Sign-in")) {
-                TextField(L("Utente", "User"), text: $draft.username, prompt: Text(draft.source == "1password" ? L("dall'elemento", "from the item") : ""))
-                TextField(L("Dominio", "Domain"), text: $draft.domain)
-                if draft.source == "local" {
-                    SecureField(draft.has_password ? L("Password (salvata: lascia vuoto per tenerla)", "Password (saved: leave empty to keep it)")
-                                : L("Password", "Password"), text: $password)
-                } else {
-                    TextField(L("Elemento 1Password", "1Password item"), text: $draft.op_ref, prompt: Text("op://Vault/Elemento"))
-                    Text(L("Riferimento dell'elemento (op://vault/elemento): utente e password si leggono con la CLI «op» al momento della connessione.",
-                           "Item reference (op://vault/item): username and password are read with the «op» CLI when connecting."))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-            }
-            if draft.id != 0 {
+        VStack(spacing: 0) {
+            DetailHeader(symbol: draft.source == "1password" ? "lock.shield.fill" : "key.fill", color: draft.source == "1password" ? .blue : .yellow,
+                         title: draft.name, subtitle: L("Profilo di credenziali", "Credential profile") + (cred.summary.isEmpty ? "" : "  ·  " + cred.summary))
+            Form {
                 Section {
-                    LabeledContent(L("Usato da", "Used by"), value: L("\(draft.used_by) connessioni", "\(draft.used_by) connections"))
+                    TextField(L("Nome", "Name"), text: $draft.name, prompt: Text("ACME admin"))
+                    TextField(L("Cartella", "Folder"), text: $draft.folder, prompt: Text(L("(radice)", "(root)")))
+                    Picker(L("Origine", "Source"), selection: $draft.source) {
+                        Text(L("Portachiavi", "Keychain")).tag("local")
+                        Text("1Password").tag("1password")
+                    }
+                }
+                Section(L("Accesso", "Sign-in")) {
+                    TextField(L("Utente", "User"), text: $draft.username, prompt: Text(draft.source == "1password" ? L("dall'elemento", "from the item") : ""))
+                    TextField(L("Dominio", "Domain"), text: $draft.domain)
+                    if draft.source == "local" {
+                        SecureField(cred.has_password ? L("Password (salvata: lascia vuoto per tenerla)", "Password (saved: leave empty to keep it)")
+                                    : L("Password", "Password"), text: $password)
+                    } else {
+                        TextField(L("Elemento 1Password", "1Password item"), text: $draft.op_ref, prompt: Text("op://Vault/Elemento"))
+                        Text(L("Riferimento dell'elemento (op://vault/elemento): utente e password si leggono con la CLI «op» al momento della connessione.",
+                               "Item reference (op://vault/item): username and password are read with the «op» CLI when connecting."))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Section {
+                    LabeledContent(L("Usato da", "Used by"), value: L("\(cred.used_by) connessioni", "\(cred.used_by) connections"))
                 }
             }
+            .formStyle(.grouped)
             HStack {
-                if draft.id != 0 {
-                    Button(L("Elimina", "Delete"), role: .destructive) { delete() }
-                }
+                Button(L("Elimina", "Delete"), role: .destructive) { model.deleteCredential(cred) }
                 Spacer()
-                Button(L("Salva", "Save")) { save() }.keyboardShortcut(.defaultAction).disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
+                Button(L("Salva", "Save")) { save() }.keyboardShortcut("s").disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
+            .padding()
         }
-        .formStyle(.grouped)
-    }
-
-    private func reload() {
-        list = (model.report(Core.action("cred.list", key: "credentials", as: [CredView].self)) ?? [])
-            .sorted { "\($0.folder)/\($0.name)".localizedStandardCompare("\($1.folder)/\($1.name)") == .orderedAscending }
-    }
-
-    private func newProfile() {
-        selected = nil
-        editingNew = true
-        draft = CredView(id: 0, name: "", folder: "", username: "", domain: "", source: "local", op_ref: "", op_label: "", summary: "",
-                         has_password: false, used_by: 0)
-        password = ""
     }
 
     private func save() {
@@ -117,31 +76,10 @@ struct CredentialsView: View {
                                 "username": draft.username.trimmingCharacters(in: .whitespaces), "domain": draft.domain.trimmingCharacters(in: .whitespaces),
                                 "source": draft.source, "op_ref": draft.op_ref.trimmingCharacters(in: .whitespaces)]
         if draft.source == "local", !password.isEmpty { f["password"] = password }
-        guard let r = model.report(Core.action("cred.save", f)) else { return }
-        let id = (r["id"] as? NSNumber)?.uint64Value ?? 0
-        reload()
-        model.reload()
-        editingNew = false
-        selected = id
-        if let c = list.first(where: { $0.id == id }) { draft = c }
+        guard model.report(Core.action("cred.save", f)) != nil else { return }
         password = ""
-    }
-
-    private func delete() {
-        let alert = NSAlert()
-        alert.messageText = L("Eliminare il profilo «\(draft.name)»?", "Delete the profile \"\(draft.name)\"?")
-        if draft.used_by > 0 {
-            alert.informativeText = L("Lo usano \(draft.used_by) connessioni: torneranno a utente e password propri.",
-                                      "\(draft.used_by) connections use it: they go back to their own username and password.")
-        }
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: L("Elimina", "Delete"))
-        alert.addButton(withTitle: L("Annulla", "Cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        model.report(Core.action("cred.delete", ["id": draft.id]))
-        selected = nil
-        reload()
         model.reload()
+        model.notify(L("Profilo «\(draft.name)» salvato.", "Profile \"\(draft.name)\" saved."))
     }
 }
 
@@ -149,6 +87,20 @@ struct CredentialsView: View {
 
 struct SettingsView: View {
     @EnvironmentObject var model: AppModel
+
+    var body: some View {
+        TabView {
+            GeneralSettings().tabItem { Label(L("Generale", "General"), systemImage: "gearshape") }
+            CommandsSettings().tabItem { Label(L("Comandi", "Commands"), systemImage: "terminal") }
+        }
+        .environmentObject(model)
+        .frame(width: 640, height: 560)
+    }
+}
+
+struct GeneralSettings: View {
+    @EnvironmentObject var model: AppModel
+    @State private var reopen = false
     @State private var lang = ""
     @State private var dataPath = ""
     @State private var customDir: String?
@@ -168,6 +120,8 @@ struct SettingsView: View {
                     if v.isEmpty { Core.setLanguage() }
                     model.reload()
                 }
+                Toggle(L("All'avvio riapri le sessioni lasciate aperte", "On launch, reopen the sessions left open"), isOn: $reopen)
+                    .onChange(of: reopen) { _, v in model.report(Core.action("settings.set", ["reopen_last": v])) }
             }
             Section(L("Dati", "Data")) {
                 LabeledContent(L("File delle connessioni", "Connections file")) {
@@ -205,13 +159,13 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 520)
         .onAppear(perform: reload)
     }
 
     private func reload() {
         guard let s = model.report(Core.action("settings.get")) else { return }
         lang = s["lang"] as? String ?? ""
+        reopen = s["reopen_last"] as? Bool ?? false
         dataPath = s["data_path"] as? String ?? ""
         customDir = s["custom_dir"] as? String
         backupDir = s["backup_dir_effective"] as? String ?? ""
@@ -257,5 +211,131 @@ struct SettingsView: View {
         model.report(Core.action("data.move", ["dir": dir, "mode": mode]))
         model.reload()
         reload()
+    }
+}
+
+// MARK: - comandi personalizzati
+
+/// Elenco dei comandi del menu Comandi (condiviso con Windows; quelli solo Windows restano
+/// nel file ma qui non compaiono).
+struct CommandsSettings: View {
+    @EnvironmentObject var model: AppModel
+    @State private var list: [CommandDef] = []
+    @State private var selected: CommandDef.ID?
+    @State private var help = ""
+    @State private var missing = 0
+    @State private var dirty = false
+
+    var body: some View {
+        HSplitView {
+            VStack(spacing: 0) {
+                List(selection: $selected) {
+                    ForEach(list) { c in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.name.isEmpty ? L("(senza nome)", "(unnamed)") : c.name)
+                            Text(c.template.split(separator: "\n").first.map(String.init) ?? "").font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        .tag(c.id)
+                    }
+                    .onMove { list.move(fromOffsets: $0, toOffset: $1); dirty = true }
+                }
+                Divider()
+                HStack(spacing: 2) {
+                    Button { add() } label: { Image(systemName: "plus") }
+                    Button { remove() } label: { Image(systemName: "minus") }.disabled(selected == nil)
+                    Spacer()
+                    if missing > 0 {
+                        Button(L("Ripristina predefiniti (\(missing))", "Restore defaults (\(missing))")) {
+                            model.report(Core.action("cmd.restore"))
+                            load()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .buttonStyle(.borderless).padding(6)
+            }
+            .frame(minWidth: 200, idealWidth: 220, maxWidth: 260)
+            Group {
+                if let i = list.firstIndex(where: { $0.id == selected }) {
+                    Form {
+                        TextField(L("Nome", "Name"), text: bind(i, \.name))
+                        Picker(L("Dove", "Where"), selection: bind(i, \.kind)) {
+                            ForEach(CommandDef.kinds, id: \.self) { Text(CommandDef.kindLabel($0)).tag($0) }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(L("Comando", "Command")).font(.caption).foregroundStyle(.secondary)
+                            TextEditor(text: bind(i, \.template)).font(.system(.body, design: .monospaced)).frame(minHeight: 70)
+                            Text(help).font(.caption).foregroundStyle(.secondary)
+                        }
+                        LabeledContent(L("Connessioni", "Connections")) {
+                            HStack {
+                                ForEach(Proto.allCases) { p in
+                                    Toggle(p.label, isOn: Binding {
+                                        list[i].protocols.isEmpty || list[i].protocols.contains(p)
+                                    } set: { on in
+                                        var ps = list[i].protocols.isEmpty ? Proto.allCases : list[i].protocols
+                                        if on { if !ps.contains(p) { ps.append(p) } } else { ps.removeAll { $0 == p } }
+                                        list[i].protocols = ps.count == Proto.allCases.count ? [] : ps
+                                        dirty = true
+                                    })
+                                    .toggleStyle(.checkbox)
+                                }
+                            }
+                        }
+                        Toggle(L("Chiedi conferma prima di eseguirlo", "Ask for confirmation before running it"), isOn: bind(i, \.confirm))
+                    }
+                    .formStyle(.grouped)
+                } else {
+                    ContentUnavailableView(L("Nessun comando selezionato", "No command selected"), systemImage: "terminal",
+                                           description: Text(L("I comandi compaiono nel menu contestuale delle connessioni › Comandi.",
+                                                               "Commands appear in the connections' context menu › Commands.")))
+                }
+            }
+            .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .safeAreaInset(edge: .bottom) {
+            HStack {
+                Spacer()
+                Button(L("Annulla modifiche", "Discard changes")) { load() }.disabled(!dirty)
+                Button(L("Salva", "Save")) { save() }.keyboardShortcut("s").disabled(!dirty)
+            }
+            .padding(10)
+        }
+        .onAppear(perform: load)
+    }
+
+    private func bind<T>(_ i: Int, _ kp: WritableKeyPath<CommandDef, T>) -> Binding<T> {
+        Binding { list.indices.contains(i) ? list[i][keyPath: kp] : CommandDef(name: "", kind: "", template: "", protocols: [], confirm: false)[keyPath: kp] }
+            set: { if list.indices.contains(i) { list[i][keyPath: kp] = $0; dirty = true } }
+    }
+
+    private func load() {
+        guard let r = model.report(Core.action("cmd.list")) else { return }
+        let all = (try? JSONDecoder().decode([CommandDef].self, from: JSONSerialization.data(withJSONObject: r["commands"] ?? []))) ?? []
+        list = all.filter { $0.portable ?? true }
+        help = r["help"] as? String ?? ""
+        missing = r["missing_defaults"] as? Int ?? 0
+        dirty = false
+    }
+
+    private func add() {
+        let c = CommandDef(name: L("Nuovo comando", "New command"), kind: "remote_output", template: "uptime", protocols: [.ssh], confirm: false)
+        list.append(c)
+        selected = c.id
+        dirty = true
+    }
+
+    private func remove() {
+        list.removeAll { $0.id == selected }
+        selected = nil
+        dirty = true
+    }
+
+    private func save() {
+        let enc = list.map { c -> [String: Any] in
+            ["name": c.name, "kind": c.kind, "template": c.template, "protocols": c.protocols.map(\.rawValue), "confirm": c.confirm]
+        }
+        guard model.report(Core.action("cmd.save", ["commands": enc])) != nil else { return }
+        load()
     }
 }

@@ -5639,35 +5639,7 @@ impl App {
 
     /// Connessione rapida dal campo di ricerca quando nessuna voce corrisponde.
     fn quick_connect(&mut self, text: &str) {
-        let t = text.trim();
-        let (proto, rest) = if let Some(r) = t.strip_prefix("ssh ") {
-            (Protocol::Ssh, r.trim())
-        } else if let Some(r) = t.strip_prefix("rdp ") {
-            (Protocol::Rdp, r.trim())
-        } else if let Some(r) = t.strip_prefix("vnc ").or_else(|| t.strip_prefix("vnc://")) {
-            (Protocol::Vnc, r.trim())
-        } else if t.contains('@') {
-            (Protocol::Ssh, t)
-        } else {
-            (Protocol::Rdp, t)
-        };
-        let mut c = Connection::new(proto);
-        let (user, hostport) = match rest.rsplit_once('@') {
-            Some((u, h)) => (u.to_string(), h.to_string()),
-            None => (String::new(), rest.to_string()),
-        };
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
-            _ => (hostport.clone(), proto.default_port()),
-        };
-        if host.is_empty() {
-            return;
-        }
-        c.host = host;
-        c.port = port;
-        // "utente@host": vale l'utente scritto; altrimenti le regole possono dare un profilo.
-        c.credential_manual = !user.is_empty();
-        c.username = user;
+        let Some(c) = Connection::quick(text) else { return };
         self.open_session(c);
     }
 

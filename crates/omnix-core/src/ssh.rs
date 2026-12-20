@@ -119,9 +119,15 @@ fn expand_home(p: &str) -> String {
     }
 }
 
-/// Opzioni di `ssh`: porta, chiave, keep-alive e argomenti aggiuntivi (questi così come sono).
-pub fn unix_ssh_options(c: &Connection) -> String {
+/// Gateway SSH per la riga di comando: file di configurazione (`-F`) e alias (`-J`).
+pub type Via<'a> = Option<(&'a str, &'a str)>;
+
+/// Opzioni di `ssh`: gateway, porta, chiave, keep-alive e argomenti aggiuntivi (questi così come sono).
+pub fn unix_ssh_options_via(c: &Connection, via: Via) -> String {
     let mut args: Vec<String> = Vec::new();
+    if let Some((conf, alias)) = via {
+        args.push(format!("-F {} -J {}", sh_quote(conf), sh_quote(alias)));
+    }
     if c.effective_port() != 22 {
         args.push(format!("-p {}", c.effective_port()));
     }
@@ -135,7 +141,28 @@ pub fn unix_ssh_options(c: &Connection) -> String {
     args.join(" ")
 }
 
+/// Opzioni di `ssh` senza gateway.
+pub fn unix_ssh_options(c: &Connection) -> String {
+    unix_ssh_options_via(c, None)
+}
+
+/// Comando sul server (comandi personalizzati): `ssh … utente@host 'comando'`; `tty` per i
+/// programmi interattivi in una scheda terminale.
+pub fn unix_remote_command(c: &Connection, via: Via, cmd: &str, tty: bool) -> String {
+    format!(
+        "exec ssh {}{} {} {}",
+        unix_ssh_options_via(c, via),
+        if tty { " -t" } else { " -o BatchMode=no" },
+        sh_quote(&ssh_target(c)),
+        sh_quote(cmd)
+    )
+}
+
 fn unix_template(c: &Connection, t: &str) -> String {
+    unix_template_via(c, t, None)
+}
+
+fn unix_template_via(c: &Connection, t: &str, via: Via) -> String {
     t.trim()
         .replace("{target}", &sh_quote(&ssh_target(c)))
         .replace("{user}", c.username.trim())
@@ -143,7 +170,7 @@ fn unix_template(c: &Connection, t: &str) -> String {
         .replace("{port}", &c.effective_port().to_string())
         .replace("{name}", &c.display_name())
         .replace("{ssh}", "ssh")
-        .replace("{sshargs}", &unix_ssh_options(c))
+        .replace("{sshargs}", &unix_ssh_options_via(c, via))
 }
 
 /// Riga di comando (per `sh -c`) che apre la connessione nel terminale integrato fuori da
@@ -153,6 +180,12 @@ fn unix_template(c: &Connection, t: &str) -> String {
 /// Il terminale locale usa la shell dell'utente: le shell di Windows (PowerShell, cmd, WSL) non
 /// ci sono; resta la riga di comando personalizzata.
 pub fn unix_command_line(c: &Connection, tab: usize) -> String {
+    unix_command_line_via(c, tab, None)
+}
+
+/// Come [`unix_command_line`], passando dal gateway SSH (`via`). herdr --remote non ha un
+/// modo per indicare il salto: con un gateway si usa ssh.
+pub fn unix_command_line_via(c: &Connection, tab: usize, via: Via) -> String {
     use crate::store::{Launcher, LocalShell, Protocol};
     if c.protocol == Protocol::Local {
         return match c.shell {
@@ -165,12 +198,13 @@ pub fn unix_command_line(c: &Connection, tab: usize) -> String {
             let name = persist_session_name(c, tab);
             format!(
                 "exec ssh {} -t {} {}",
-                unix_ssh_options(c),
+                unix_ssh_options_via(c, via),
                 sh_quote(&ssh_target(c)),
                 sh_quote(&persist_remote_command(c.persist, &name, PersistCmd::Attach))
             )
         }
-        Launcher::Ssh => format!("exec ssh {} {}", unix_ssh_options(c), sh_quote(&ssh_target(c))),
+        Launcher::Ssh => format!("exec ssh {} {}", unix_ssh_options_via(c, via), sh_quote(&ssh_target(c))),
+        Launcher::Herdr if via.is_some() => format!("exec ssh {} {}", unix_ssh_options_via(c, via), sh_quote(&ssh_target(c))),
         Launcher::Herdr => {
             let port = if c.effective_port() != 22 { format!(":{}", c.effective_port()) } else { String::new() };
             let mut cmd = format!("exec herdr --remote {}", sh_quote(&format!("ssh://{}{port}", ssh_target(c))));
@@ -179,7 +213,7 @@ pub fn unix_command_line(c: &Connection, tab: usize) -> String {
             }
             cmd
         }
-        Launcher::Custom => unix_template(c, &c.launch),
+        Launcher::Custom => unix_template_via(c, &c.launch, via),
     }
 }
 
@@ -203,6 +237,15 @@ mod tests {
         c.host = "srv.example.com".into();
         c.username = "root".into();
         c
+    }
+
+    #[test]
+    fn via_gateway() {
+        let c = conn();
+        let l = unix_command_line_via(&c, 1, Some(("/tmp/a b.conf", "omnix-gw-2")));
+        assert_eq!(l, "exec ssh -F '/tmp/a b.conf' -J omnix-gw-2 -o ServerAliveInterval=30 root@srv.example.com");
+        let r = unix_remote_command(&c, None, "df -h", false);
+        assert_eq!(r, "exec ssh -o ServerAliveInterval=30 -o BatchMode=no root@srv.example.com 'df -h'");
     }
 
     #[test]

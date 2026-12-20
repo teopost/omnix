@@ -2486,41 +2486,14 @@ pub fn askpass_main() -> i32 {
         return 0;
     }
     // Password dei gateway SSH: si riconosce il salto dal testo "utente@host's password:".
-    let hops = std::env::var("OMNIX_ASKPASS_HOPS").unwrap_or_default();
-    if !hops.is_empty() && lower.contains("password") {
-        let nonce = std::env::var("OMNIX_ASKPASS_NONCE").unwrap_or_default();
-        for (i, line) in hops.lines().enumerate() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 5 {
-                continue;
+    if let Some(saved) = crate::gateway::hop_password(&prompt) {
+        return match saved.or_else(|| crate::transfer::askpass_dialog(&prompt)) {
+            Some(pw) => {
+                let _ = writeln!(std::io::stdout(), "{pw}");
+                0
             }
-            let (user, host, alias, kind, value) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
-            // "utente@host's password:" (ssh scrive l'host reale); con l'utente si distinguono due
-            // gateway sullo stesso host.
-            let hit = |h: &str| if user.is_empty() { lower.contains(&format!("@{h}'s")) } else { lower.contains(&format!("{user}@{h}'s")) };
-            if !(hit(host) || hit(alias)) {
-                continue;
-            }
-            let marker = std::env::temp_dir().join(format!("omnix-askpass-{nonce}-h{i}"));
-            // Nessuna password salvata, oppure quella salvata è stata rifiutata: la si chiede.
-            let saved = if kind == "-" || marker.exists() {
-                let _ = std::fs::remove_file(&marker);
-                None
-            } else {
-                let _ = std::fs::write(&marker, b"");
-                if kind == "O" {
-                    let (mode, r) = crate::onepass::untag_ref(value);
-                    crate::onepass::with_access(mode, || crate::creds::op_read(r).ok())
-                } else { crate::store::cred_read(value) }
-            };
-            return match saved.or_else(|| crate::transfer::askpass_dialog(&prompt)) {
-                Some(pw) => {
-                    let _ = writeln!(std::io::stdout(), "{pw}");
-                    0
-                }
-                None => 1,
-            };
-        }
+            None => 1,
+        };
     }
     let target = std::env::var("OMNIX_ASKPASS_TARGET").unwrap_or_default();
     let op_ref = std::env::var("OMNIX_ASKPASS_OP").unwrap_or_default();

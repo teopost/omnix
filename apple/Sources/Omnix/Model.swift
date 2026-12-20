@@ -34,7 +34,7 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
         env["COLORTERM"] = "truecolor"
         env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
         for (k, v) in spec.env ?? [:] { env[k] = v }
-        if env["OMNIX_ASKPASS"] != nil, let exe = Bundle.main.executablePath {
+        if env["OMNIX_ASKPASS"] != nil || env["OMNIX_ASKPASS_HOPS"] != nil, let exe = Bundle.main.executablePath {
             env["SSH_ASKPASS"] = exe
         }
         let vars = env.map { "\($0.key)=\($0.value)" }
@@ -78,10 +78,25 @@ final class AppModel: ObservableObject {
     @Published var activeTab: UUID?
     @Published var editing: Conn?
     @Published var errorText: String?
+    @Published var gateways: [Gateway] = []
+    @Published var workspaces: [Workspace] = []
+    @Published var credentials: [CredView] = []
+    /// Messaggio breve in basso (Wake-on-LAN, salvataggi).
+    @Published var toast: String?
+    /// Ricerca rapida (⌘K).
+    @Published var paletteOpen = false
+    /// Risultato di un comando in una finestra.
+    @Published var output: CommandOutput?
+    /// Connessioni al volo (connessione rapida), non salvate nel file dati.
+    @Published var adhoc: [UInt64: Conn] = [:]
+
+    nonisolated(unsafe) static weak var shared: AppModel?
 
     init() {
         Core.setLanguage()
         reload()
+        Self.shared = self
+        reopenLastSession()
         // Omnix --connect "Nome connessione" (come Omnix.exe su Windows).
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--connect"), i + 1 < args.count {
@@ -98,7 +113,7 @@ final class AppModel: ObservableObject {
 
     var connections: [Conn] { library.connections ?? [] }
 
-    func conn(_ id: UInt64?) -> Conn? { connections.first { $0.id == id } }
+    func conn(_ id: UInt64?) -> Conn? { connections.first { $0.id == id } ?? id.flatMap { adhoc[$0] } }
 
     /// Connessioni selezionate (anche dai Preferiti).
     var selectedConns: [Conn] {
@@ -121,8 +136,24 @@ final class AppModel: ObservableObject {
 
     func reload() {
         library = Core.load()
-        if let e = library.error { errorText = e }
+        if let e = library.error { errorText = e; return }
+        gateways = (try? Core.action("gw.list", key: "gateways", as: [Gateway].self).get()) ?? []
+        workspaces = ((try? Core.action("ws.list", key: "workspaces", as: [Workspace].self).get()) ?? [])
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        credentials = ((try? Core.action("cred.list", key: "credentials", as: [CredView].self).get()) ?? [])
+            .sorted { "\($0.folder)/\($0.name)".localizedStandardCompare("\($1.folder)/\($1.name)") == .orderedAscending }
     }
+
+    /// Mostra un messaggio breve che sparisce da solo.
+    func notify(_ text: String) {
+        toast = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.toast == text { self?.toast = nil }
+        }
+    }
+
+    /// Sessioni aperte per connessione (pallino verde nell'albero).
+    func openCount(_ id: UInt64) -> Int { tabs.filter { $0.connID == id }.count }
 
     // MARK: albero
 
@@ -151,13 +182,12 @@ final class AppModel: ObservableObject {
                 return ra != rb ? ra < rb : a.offset < b.offset
             }.map(\.element)
         }
-        let favs = connections.filter(\.favorite).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        if !favs.isEmpty {
-            root.append(Node(id: "favorites", name: L("Preferiti", "Favorites"),
-                             children: favs.map { Node(id: "fav:\($0.id)", name: $0.name, conn: $0) }))
-        }
         root += children(of: "")
         return root
+    }
+
+    var favorites: [Conn] {
+        connections.filter(\.favorite).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     /// Risultati della ricerca: nome, host, utente, cartella, descrizione.
@@ -190,10 +220,12 @@ final class AppModel: ObservableObject {
         switch spec.kind {
         case "terminal":
             let t = TermTab(connID: c.id, spec: spec)
+            t.via = spec.via
             tabs.append(t)
             activeTab = t.id
         case "rdp", "vnc":
             let t = RemoteTab(connID: c.id, proto: spec.kind == "rdp" ? .rdp : .vnc, title: spec.title ?? c.name)
+            if let v = spec.via { t.via = v }
             tabs.append(t)
             activeTab = t.id
         default:
@@ -233,6 +265,14 @@ final class AppModel: ObservableObject {
             tabs.remove(at: i)
             if activeTab == t.id { activeTab = tabs.indices.contains(i) ? tabs[i].id : tabs.last?.id }
         }
+    }
+
+    func cycleTab(_ d: Int) {
+        guard !tabs.isEmpty else { return }
+        let i = tabs.firstIndex { $0.id == activeTab } ?? (d > 0 ? -1 : tabs.count)
+        let t = tabs[(i + d + tabs.count) % tabs.count]
+        activeTab = t.id
+        t.focus()
     }
 
     func reconnect() {

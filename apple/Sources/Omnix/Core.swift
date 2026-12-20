@@ -89,7 +89,71 @@ struct SessionSpec: Codable {
     var post_commands: String?
     var rdp_file: String?
     var url: String?
+    /// Percorso del gateway SSH ("dmz › bastion"), se la connessione passa da uno.
+    var via: String?
     var error: String?
+}
+
+/// Gateway SSH (jump host).
+struct Gateway: Codable, Identifiable, Hashable {
+    var id: UInt64
+    var name: String
+    var host: String
+    var port: Int
+    var username: String
+    var credential: UInt64
+    var identity_file: String
+    var via: UInt64
+    var has_password: Bool
+    /// Catena leggibile ("dmz › bastion") o l'errore della catena.
+    var route: String
+    var used_by: Int
+}
+
+/// Spazio di lavoro: connessioni da aprire insieme.
+struct Workspace: Codable, Identifiable, Hashable {
+    var id: UInt64
+    var name: String
+    var folder: String
+    var favorite: Bool
+    var active: UInt64
+    var last_used: UInt64
+    var items: [UInt64]
+}
+
+/// Comando personalizzato (menu Comandi).
+struct CommandDef: Codable, Hashable, Identifiable {
+    var id = UUID()
+    var name: String
+    var kind: String
+    var template: String
+    var protocols: [Proto]
+    var confirm: Bool
+    var portable: Bool? = true
+
+    enum CodingKeys: String, CodingKey { case name, kind, template, protocols, confirm, portable }
+
+    static let kinds = ["remote_output", "remote_terminal", "local_output", "local_console", "local_launch"]
+
+    static func kindLabel(_ k: String) -> String {
+        switch k {
+        case "remote_output": L("Sul server: risultato in una finestra", "On the server: result in a window")
+        case "remote_terminal": L("Sul server: in una nuova scheda terminale", "On the server: in a new terminal tab")
+        case "local_output": L("Su questo Mac: risultato in una finestra", "On this Mac: result in a window")
+        case "local_console": L("Su questo Mac: in una scheda terminale", "On this Mac: in a terminal tab")
+        default: L("Su questo Mac: avvia il programma", "On this Mac: start the program")
+        }
+    }
+
+    var remote: Bool { kind.hasPrefix("remote") }
+}
+
+/// Voce del menu Comandi di una connessione.
+struct CommandRef: Codable, Hashable {
+    var index: Int
+    var name: String
+    var kind: String
+    var confirm: Bool
 }
 
 struct AskpassReply: Codable {

@@ -60,11 +60,17 @@ con chiave corta che xrdp invia. Con Windows e con il server FreeRDP funziona.
 
 | Funzione | Stato |
 |---|---|
-| Albero delle connessioni, Preferiti, ricerca, ordine manuale e cartelle aperte/chiuse come su Windows | ✅ |
+| Pannello di navigazione a sezioni (Preferiti, Connessioni, Spazi di lavoro, Gateway SSH, Credenziali), icone colorate per tipo, contatori, pallino delle sessioni aperte | ✅ |
+| Albero delle connessioni, ricerca, ordine manuale e cartelle/sezioni aperte o chiuse come su Windows | ✅ |
+| Dashboard: pagina iniziale (connessione rapida, recenti, spazi di lavoro), connessione, cartella e spazio di lavoro (tabella filtrabile) | ✅ |
 | Cartelle: nuova, sottocartella, rinomina, sposta, elimina (contenuto su di un livello o tutto), colore, icona | ✅ |
 | Connessioni: nuova, modifica (tutti i campi per protocollo), duplica, sposta (menu o trascinamento), colore, icona, elimina anche in blocco | ✅ |
-| Profili di credenziali (Portachiavi o 1Password), credenziale automatica / propria / profilo | ✅ (⇧⌘K) |
-| Impostazioni: lingua, cartella dei dati (sincronizzata), backup | ✅ (⌘,) |
+| Profili di credenziali (Portachiavi o 1Password), credenziale automatica / propria / profilo | ✅ (sezione Credenziali) |
+| Impostazioni: lingua, riapertura delle sessioni, cartella dei dati (sincronizzata), backup, comandi | ✅ (⌘,) |
+| Connessione rapida (`utente@host`, `host`, `vnc://host`, protocollo a scelta) e ricerca rapida ⌘K | ✅ |
+| Gateway SSH (jump host, anche a catena): SSH con ProxyJump, RDP e VNC con tunnel locale | ✅ |
+| Comandi personalizzati (sul server o sul Mac, in finestra o in scheda) e Wake-on-LAN | ✅ |
+| Spazi di lavoro (apri, aggiorna con le schede aperte, Preferiti) e riapertura delle sessioni all'avvio | ✅ |
 | SSH in schede (ssh di sistema, `~/.ssh/config`, agent) | ✅ |
 | Password salvate e 1Password via SSH_ASKPASS, conferma chiave host | ✅ |
 | Sessioni persistenti tmux / screen / herdr, launcher herdr e personalizzato | ✅ |
@@ -74,6 +80,16 @@ con chiave corta che xrdp invia. Con Windows e con il server FreeRDP funziona.
 | VNC integrato (`omnix_core::rfb`, lo stesso di Windows): password VNC, Apple ARD, appunti | ✅ |
 | RDP/VNC con app esterne (Windows App, Condivisione schermo) | ✅ menu contestuale |
 | `Omnix --connect "Nome"` | ✅ |
-| Gateway SSH (jump host) | ❌ |
-| vCenter, importazione RDM, comandi, Wake-on-LAN, spazi di lavoro | ❌ interfaccia da fare (logica già in omnix-core) |
-| Impostazioni, aspetto del terminale, aggiornamenti (Sparkle), firma e notarizzazione | ❌ |
+| vCenter, importazione CSV/RDM | ❌ interfaccia da fare (logica già in omnix-core) |
+| Aspetto del terminale, aggiornamenti (Sparkle), firma e notarizzazione | ❌ |
+
+### Prova dei gateway
+
+`tests/remote_gateway.rs` prova SSH (ProxyJump) e VNC (tunnel) attraverso un gateway vero, con
+una chiave: per esempio un container OpenSSH e, nella stessa rete Docker, il server VNC.
+
+    OMNIX_GW_TEST=127.0.0.1:2222:jump:/percorso/chiave:omnix-desk:5900 \
+      cargo test -p omnix-ffi --test remote_gateway -- --nocapture
+
+Su macOS il file di configurazione dei gateway va in una cartella senza spazi (la cartella
+temporanea): ssh ripete il percorso di `-F` senza virgolette nel ProxyCommand dei salti.

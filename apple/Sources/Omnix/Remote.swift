@@ -12,6 +12,8 @@ class SessionTab: NSObject, Identifiable, ObservableObject {
     let connID: UInt64
     @Published var title: String
     @Published var running = true
+    /// Gateway SSH da cui passa la sessione ("dmz › bastion"), se c'è.
+    @Published var via: String?
 
     init(connID: UInt64, title: String) {
         self.connID = connID

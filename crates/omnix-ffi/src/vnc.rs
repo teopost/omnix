@@ -86,7 +86,22 @@ pub fn start(sh: Arc<Shared>, spec: OpenSpec) -> Vnc {
             Err(e) => return sh.emit(EV_CLOSED, &e),
         };
         let c = &target.conn;
-        run(&sh, &tx2, c.host.trim().to_string(), c.effective_port(), c.username.trim().to_string(), target.password, c.vnc_fast);
+        let (mut host, mut port) = (c.host.trim().to_string(), c.effective_port());
+        // Gateway SSH: tunnel locale, tenuto aperto finché dura la sessione.
+        let _tunnel = match &target.gateway {
+            Some(g) => {
+                sh.emit(EV_STATUS, &tf!("Tunnel SSH via {}…", "SSH tunnel via {}…", g.label));
+                match crate::open_tunnel(g, &host, port) {
+                    Ok(t) => {
+                        (host, port) = ("127.0.0.1".into(), t.port);
+                        Some(t)
+                    }
+                    Err(e) => return sh.emit(EV_CLOSED, &e),
+                }
+            }
+            None => None,
+        };
+        run(&sh, &tx2, host, port, c.username.trim().to_string(), target.password, c.vnc_fast);
     });
     Vnc { tx, last: Mutex::new((0, 0)) }
 }

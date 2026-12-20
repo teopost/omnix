@@ -53,7 +53,26 @@ extension AppModel {
     static let favoritesKey = "\u{1}preferiti"
 
     func expansionKey(_ node: Node) -> String {
-        node.id == "favorites" ? Self.favoritesKey : (node.folder?.path ?? node.id)
+        node.folder?.path ?? node.id
+    }
+
+    /// Sezione del pannello aperta o chiusa (stessa chiave dell'app Windows).
+    func sectionExpanded(_ key: String) -> Binding<Bool> {
+        Binding {
+            !(self.library.collapsed ?? []).contains(key)
+        } set: { open in
+            var c = self.library.collapsed ?? []
+            c.removeAll { $0 == key }
+            if !open { c.append(key) }
+            self.library.collapsed = c
+            Core.action("ui.collapse", ["key": key, "collapsed": !open])
+        }
+    }
+
+    /// "w:12" / "wfav:12" → 12.
+    static func wsID(_ key: String) -> UInt64? {
+        guard key.hasPrefix("w:") || key.hasPrefix("wfav:"), let n = key.split(separator: ":").last else { return nil }
+        return UInt64(n)
     }
 
     func isExpanded(_ node: Node) -> Binding<Bool> {

@@ -109,3 +109,19 @@ impl CommandExt for std::process::Command {
         self
     }
 }
+
+/// Percorso corto 8.3 (senza spazi) su Windows, se il disco lo supporta; altrove il percorso.
+pub fn short_path(p: &std::path::Path) -> String {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetShortPathNameW(windows::core::PCWSTR(wide.as_ptr()), Some(&mut buf)) } as usize;
+        if n > 0 && n < buf.len() {
+            return String::from_utf16_lossy(&buf[..n]);
+        }
+    }
+    p.display().to_string()
+}

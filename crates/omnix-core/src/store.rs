@@ -255,6 +255,41 @@ impl LocalShell {
 }
 
 impl Connection {
+    /// Connessione al volo dal testo scritto dall'utente: "utente@host" (SSH), "host" (RDP),
+    /// "ssh host", "rdp host", "vnc host" o "vnc://host", con ":porta" facoltativa.
+    /// L'utente scritto vale (credenziale manuale); senza utente decidono le regole.
+    pub fn quick(text: &str) -> Option<Connection> {
+        let t = text.trim();
+        let (proto, rest) = if let Some(r) = t.strip_prefix("ssh ").or_else(|| t.strip_prefix("ssh://")) {
+            (Protocol::Ssh, r.trim())
+        } else if let Some(r) = t.strip_prefix("rdp ").or_else(|| t.strip_prefix("rdp://")) {
+            (Protocol::Rdp, r.trim())
+        } else if let Some(r) = t.strip_prefix("vnc ").or_else(|| t.strip_prefix("vnc://")) {
+            (Protocol::Vnc, r.trim())
+        } else if t.contains('@') {
+            (Protocol::Ssh, t)
+        } else {
+            (Protocol::Rdp, t)
+        };
+        let mut c = Connection::new(proto);
+        let (user, hostport) = match rest.rsplit_once('@') {
+            Some((u, h)) => (u.to_string(), h.to_string()),
+            None => (String::new(), rest.to_string()),
+        };
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+            _ => (hostport.clone(), proto.default_port()),
+        };
+        if host.is_empty() || host.contains(char::is_whitespace) {
+            return None;
+        }
+        c.host = host;
+        c.port = port;
+        c.credential_manual = !user.is_empty();
+        c.username = user;
+        Some(c)
+    }
+
     pub fn new(protocol: Protocol) -> Self {
         let mut c = Connection {
             protocol,
