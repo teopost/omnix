@@ -73,6 +73,10 @@ struct Library: Codable {
     var lang: String?
     var connections: [Conn]?
     var folders: [Folder]?
+    /// Ordine scelto a mano per cartella ("" = radice): "f:<nome>" o "c:<id>".
+    var order: [String: [String]]?
+    /// Cartelle chiuse nell'albero (come su Windows; i Preferiti sono "\u{1}preferiti").
+    var collapsed: [String]?
     var error: String?
 }
 
@@ -100,7 +104,7 @@ nonisolated(unsafe) var uiEnglish = !(Locale.preferredLanguages.first ?? "en").h
 func L(_ it: String, _ en: String) -> String { uiEnglish ? en : it }
 
 enum Core {
-    private static func take(_ p: UnsafeMutablePointer<CChar>?) -> Data {
+    fileprivate static func take(_ p: UnsafeMutablePointer<CChar>?) -> Data {
         guard let p else { return Data() }
         defer { omnix_free(p) }
         return Data(String(cString: p).utf8)
@@ -147,6 +151,71 @@ enum Core {
 
     static func setPassword(_ id: UInt64, _ pw: String?) {
         omnix_set_password(id, pw ?? "")
+    }
+
+    /// Operazione sui dati (omnix_action): {"op": ..., ...} → dizionario, o errore.
+    @discardableResult
+    static func action(_ op: String, _ args: [String: Any] = [:]) -> Result<[String: Any], Error> {
+        var a = args
+        a["op"] = op
+        guard let data = try? JSONSerialization.data(withJSONObject: a), let json = String(data: data, encoding: .utf8) else {
+            return .failure(CoreError("JSON"))
+        }
+        let reply = take(omnix_action(json))
+        guard let obj = (try? JSONSerialization.jsonObject(with: reply)) as? [String: Any] else { return .failure(CoreError("omnix_action")) }
+        if let e = obj["error"] as? String { return .failure(CoreError(e)) }
+        return .success(obj)
+    }
+
+    /// Come action, ma decodifica il campo `key` del risultato.
+    static func action<T: Decodable>(_ op: String, _ args: [String: Any] = [:], key: String, as t: T.Type) -> Result<T, Error> {
+        action(op, args).flatMap { obj in
+            guard let v = obj[key], let d = try? JSONSerialization.data(withJSONObject: v, options: .fragmentsAllowed) else {
+                return .failure(CoreError(key))
+            }
+            do { return .success(try JSONDecoder().decode(t, from: d)) } catch { return .failure(error) }
+        }
+    }
+}
+
+/// Colori, icone, profili e gateway per i menu e l'editor.
+struct Meta: Codable {
+    struct ColorDef: Codable, Hashable { var key: String; var name: String; var hex: String }
+    struct IconDef: Codable, Hashable { var key: String; var name: String }
+    struct Item: Codable, Hashable { var id: UInt64; var name: String; var folder: String?; var summary: String? }
+    var colors: [ColorDef] = []
+    var icons: [IconDef] = []
+    var credentials: [Item] = []
+    var gateways: [Item] = []
+
+    static func load() -> Meta {
+        guard case .success(let obj) = Core.action("meta"), let d = try? JSONSerialization.data(withJSONObject: obj) else { return Meta() }
+        return (try? JSONDecoder().decode(Meta.self, from: d)) ?? Meta()
+    }
+}
+
+/// Icone di Omnix (chiavi di omnix_core::look::ICONS) → simboli SF.
+func sfSymbol(forIcon key: String?) -> String? {
+    switch key ?? "" {
+    case "monitor": "display"
+    case "terminal": "terminal"
+    case "server": "server.rack"
+    case "database": "cylinder.split.1x2"
+    case "network": "network"
+    case "cloud": "cloud"
+    case "vmware": "cube"
+    case "globe": "globe"
+    case "home": "house"
+    case "work": "briefcase"
+    case "people": "person.2"
+    case "lightning": "bolt"
+    case "lab": "flask"
+    case "shield": "shield"
+    case "key": "key"
+    case "star": "star"
+    case "warning": "exclamationmark.triangle"
+    case "folder": "folder"
+    default: nil
     }
 }
 

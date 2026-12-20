@@ -19,4 +19,5 @@ pub mod rules;
 pub mod ssh;
 pub mod store;
 pub mod termstyle;
+pub mod tree;
 pub mod vcenter;

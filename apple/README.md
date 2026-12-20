@@ -60,13 +60,16 @@ con chiave corta che xrdp invia. Con Windows e con il server FreeRDP funziona.
 
 | Funzione | Stato |
 |---|---|
-| Albero delle connessioni, cartelle, Preferiti, colori, ricerca | ✅ |
-| Nuova / modifica / elimina connessione, password nel Portachiavi | ✅ (campi principali) |
+| Albero delle connessioni, Preferiti, ricerca, ordine manuale e cartelle aperte/chiuse come su Windows | ✅ |
+| Cartelle: nuova, sottocartella, rinomina, sposta, elimina (contenuto su di un livello o tutto), colore, icona | ✅ |
+| Connessioni: nuova, modifica (tutti i campi per protocollo), duplica, sposta (menu o trascinamento), colore, icona, elimina anche in blocco | ✅ |
+| Profili di credenziali (Portachiavi o 1Password), credenziale automatica / propria / profilo | ✅ (⇧⌘K) |
+| Impostazioni: lingua, cartella dei dati (sincronizzata), backup | ✅ (⌘,) |
 | SSH in schede (ssh di sistema, `~/.ssh/config`, agent) | ✅ |
 | Password salvate e 1Password via SSH_ASKPASS, conferma chiave host | ✅ |
 | Sessioni persistenti tmux / screen / herdr, launcher herdr e personalizzato | ✅ |
 | Terminale locale (shell dell'utente, cartella di partenza) | ✅ |
-| Regole e credenziali (risoluzione come su Windows) | ✅ lettura, ❌ editor |
+| Regole (risoluzione come su Windows) | ✅ lettura, ❌ editor |
 | RDP integrato (IronRDP): TLS/NLA, RD Gateway, desktop che segue la finestra, Retina, Ctrl+Alt+Canc | ✅ (appunti ❌, certificato del server accettato senza conferma) |
 | VNC integrato (`omnix_core::rfb`, lo stesso di Windows): password VNC, Apple ARD, appunti | ✅ |
 | RDP/VNC con app esterne (Windows App, Condivisione schermo) | ✅ menu contestuale |

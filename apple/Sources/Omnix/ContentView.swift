@@ -18,6 +18,8 @@ struct ContentView: View {
                     ForEach(Proto.allCases) { p in
                         Button { model.newConnection(p) } label: { Label(p.label, systemImage: p.symbol) }
                     }
+                    Divider()
+                    Button { model.newFolder() } label: { Label(L("Nuova cartella…", "New folder…"), systemImage: "folder.badge.plus") }
                 } label: {
                     Label(L("Nuova connessione", "New connection"), systemImage: "plus")
                 }
@@ -42,42 +44,128 @@ struct ContentView: View {
 
 struct Sidebar: View {
     @EnvironmentObject var model: AppModel
+    @State private var meta = Meta()
 
     var body: some View {
         let nodes = model.search.isEmpty ? model.tree : model.searchResults
-        List(nodes, children: \.children, selection: $model.selection) { node in
-            Row(node: node)
+        List(selection: $model.selection) {
+            ForEach(nodes) { node in
+                NodeView(node: node, dropTarget: dropTarget)
+            }
         }
         .listStyle(.sidebar)
         .contextMenu(forSelectionType: String.self) { ids in
-            if let id = ids.first, let c = connection(id) {
-                Button(L("Connetti", "Connect")) { model.open(c) }
-                if c.protocol == .rdp {
-                    Button(L("Apri in Windows App", "Open in Windows App")) { model.openExternal(c) }
-                } else if c.protocol == .vnc {
-                    Button(L("Apri in Condivisione schermo", "Open in Screen Sharing")) { model.openExternal(c) }
-                }
-                Button(L("Modifica…", "Edit…")) { model.editing = c }
-                Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
-                    model.toggleFavorite(c)
-                }
-                Divider()
-                Button(L("Elimina", "Delete"), role: .destructive) { model.delete(c) }
-            }
+            menu(for: ids)
         } primaryAction: { ids in
-            if let id = ids.first, let c = connection(id) { model.open(c) }
+            let conns = ids.compactMap(AppModel.connID).compactMap { model.conn($0) }
+            if !conns.isEmpty { model.openAll(conns) }
         }
+        .onDeleteCommand {
+            if let f = model.selectedFolder { model.deleteFolder(f) } else { model.delete(model.selectedConns) }
+        }
+        .onAppear { meta = Meta.load() }
+        .onChange(of: model.library.data_path) { meta = Meta.load() }
         .safeAreaInset(edge: .bottom) {
             Text(model.library.data_path)
                 .font(.caption2).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle)
                 .padding(.horizontal, 12).padding(.vertical, 6)
                 .help(model.library.data_path)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                // Rilasciare qui = radice.
+                .dropDestination(for: String.self) { items, _ in model.drop(items, into: "") }
         }
     }
 
-    private func connection(_ id: String) -> Conn? {
-        guard let n = id.split(separator: ":").last, let v = UInt64(n), id.hasPrefix("c:") || id.hasPrefix("fav:") else { return nil }
-        return model.conn(v)
+    /// Cartella di destinazione: la cartella stessa o quella della connessione.
+    private func dropTarget(_ node: Node) -> String? {
+        if let f = node.folder { return f.path }
+        if node.id == "favorites" || node.id.hasPrefix("fav:") { return nil }
+        return node.conn.map { normGroup($0.group) }
+    }
+
+    @ViewBuilder private func menu(for ids: Set<String>) -> some View {
+        let conns = ids.compactMap(AppModel.connID).compactMap { model.conn($0) }
+        if ids.isEmpty {
+            newMenu(in: "")
+            Button(L("Nuova cartella…", "New folder…")) { model.newFolder(in: "") }
+        } else if ids.count == 1, let id = ids.first, id.hasPrefix("f:") {
+            let path = String(id.dropFirst(2))
+            newMenu(in: path)
+            Button(L("Nuova sottocartella…", "New subfolder…")) { model.newFolder(in: path) }
+            Divider()
+            Button(L("Rinomina…", "Rename…")) { model.renameFolder(path) }
+            ColorMenu(meta: meta) { model.setFolderStyle(path, color: $0) }
+            IconMenu(meta: meta) { model.setFolderStyle(path, icon: $0) }
+            MoveMenu(exclude: path) { model.moveFolder(path, to: $0) }
+            Divider()
+            Button(L("Elimina cartella…", "Delete folder…"), role: .destructive) { model.deleteFolder(path) }
+        } else if !conns.isEmpty {
+            Button(conns.count == 1 ? L("Connetti", "Connect") : L("Connetti tutte (\(conns.count))", "Connect all (\(conns.count))")) { model.openAll(conns) }
+            if conns.count == 1, let c = conns.first {
+                if c.protocol == .rdp {
+                    Button(L("Apri in Windows App", "Open in Windows App")) { model.openExternal(c) }
+                } else if c.protocol == .vnc {
+                    Button(L("Apri in Condivisione schermo", "Open in Screen Sharing")) { model.openExternal(c) }
+                }
+                Divider()
+                Button(L("Modifica…", "Edit…")) { model.editing = c }
+                Button(L("Duplica", "Duplicate")) { model.duplicate(c) }
+                Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
+                    model.toggleFavorite(c)
+                }
+                Button(L("Copia indirizzo", "Copy address")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(c.address, forType: .string)
+                }
+            }
+            Divider()
+            ColorMenu(meta: meta) { model.setStyle(conns, color: $0) }
+            IconMenu(meta: meta) { model.setStyle(conns, icon: $0) }
+            MoveMenu(exclude: nil) { model.moveConnections(conns.map(\.id), to: $0) }
+            Divider()
+            Button(conns.count == 1 ? L("Elimina", "Delete") : L("Elimina (\(conns.count))", "Delete (\(conns.count))"), role: .destructive) {
+                model.delete(conns)
+            }
+        }
+    }
+
+    @ViewBuilder private func newMenu(in folder: String) -> some View {
+        Menu(L("Nuova connessione", "New connection")) {
+            ForEach(Proto.allCases) { p in
+                Button { model.newConnection(p, in: folder) } label: { Label(p.label, systemImage: p.symbol) }
+            }
+        }
+    }
+}
+
+/// Voce dell'albero con i figli (cartelle apribili, stato salvato come su Windows).
+struct NodeView: View {
+    @EnvironmentObject var model: AppModel
+    let node: Node
+    let dropTarget: (Node) -> String?
+
+    var body: some View {
+        if let children = node.children {
+            DisclosureGroup(isExpanded: model.search.isEmpty ? model.isExpanded(node) : .constant(true)) {
+                ForEach(children) { child in
+                    AnyView(NodeView(node: child, dropTarget: dropTarget))
+                }
+            } label: {
+                row
+            }
+        } else {
+            row
+        }
+    }
+
+    private var row: some View {
+        Row(node: node)
+            .draggable(node.id)
+            .dropDestination(for: String.self) { items, _ in
+                guard let target = dropTarget(node) else { return false }
+                return model.drop(items, into: target)
+            }
     }
 }
 
@@ -87,7 +175,7 @@ struct Row: View {
     var body: some View {
         if let c = node.conn {
             HStack(spacing: 8) {
-                Image(systemName: c.protocol.symbol)
+                Image(systemName: sfSymbol(forIcon: c.icon) ?? c.protocol.symbol)
                     .foregroundStyle(SwiftUI.Color(hex: c.color) ?? .secondary)
                     .frame(width: 18)
                 VStack(alignment: .leading, spacing: 1) {
@@ -103,7 +191,9 @@ struct Row: View {
             Label {
                 Text(node.name)
             } icon: {
-                Image(systemName: "folder.fill").foregroundStyle(SwiftUI.Color(hex: node.folder?.color) ?? .accentColor)
+                Image(systemName: sfSymbol(forIcon: node.folder?.icon).map { $0 + ".fill" }.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil ? $0 : nil }
+                      ?? sfSymbol(forIcon: node.folder?.icon) ?? "folder.fill")
+                    .foregroundStyle(SwiftUI.Color(hex: node.folder?.color) ?? .accentColor)
             }
         }
     }

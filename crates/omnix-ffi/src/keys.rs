@@ -10,6 +10,7 @@
 
 /// Codice del tasto del Mac → scancode PC (0xE0xx = esteso). Tastiera ANSI: per le ISO
 /// l'app scambia prima § (0x0A) e ` (0x32).
+#[cfg_attr(windows, allow(dead_code))]
 pub fn scancode(mac: u16) -> Option<u16> {
     Some(match mac {
         0x00 => 0x1E, // A

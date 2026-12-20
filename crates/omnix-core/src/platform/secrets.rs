@@ -81,4 +81,47 @@ mod imp {
     pub fn cred_delete(_target: &str) {}
 }
 
-pub use imp::{cred_delete, cred_read, cred_write};
+/// Archivio in memoria per i test: mai il Portachiavi / Credential Manager vero. Attivo nei
+/// test di unità e quando c'è la variabile OMNIX_TEST_SECRETS (test di integrazione).
+mod memory {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static MAP: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+
+    pub fn active() -> bool {
+        cfg!(test) || std::env::var_os("OMNIX_TEST_SECRETS").is_some()
+    }
+    pub fn read(target: &str) -> Option<String> {
+        MAP.lock().unwrap().as_ref()?.get(target).cloned()
+    }
+    pub fn write(target: &str, secret: &str) {
+        MAP.lock().unwrap().get_or_insert_with(HashMap::new).insert(target.to_string(), secret.to_string());
+    }
+    pub fn delete(target: &str) {
+        if let Some(m) = MAP.lock().unwrap().as_mut() {
+            m.remove(target);
+        }
+    }
+}
+
+pub fn cred_read(target: &str) -> Option<String> {
+    if memory::active() {
+        return memory::read(target);
+    }
+    imp::cred_read(target)
+}
+
+pub fn cred_write(target: &str, user: &str, secret: &str) {
+    if memory::active() {
+        return memory::write(target, secret);
+    }
+    imp::cred_write(target, user, secret)
+}
+
+pub fn cred_delete(target: &str) {
+    if memory::active() {
+        return memory::delete(target);
+    }
+    imp::cred_delete(target)
+}

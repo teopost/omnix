@@ -73,7 +73,7 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
 final class AppModel: ObservableObject {
     @Published var library = Library(data_path: "")
     @Published var search = ""
-    @Published var selection: String?
+    @Published var selection = Set<String>()
     @Published var tabs: [SessionTab] = []
     @Published var activeTab: UUID?
     @Published var editing: Conn?
@@ -100,9 +100,23 @@ final class AppModel: ObservableObject {
 
     func conn(_ id: UInt64?) -> Conn? { connections.first { $0.id == id } }
 
-    var selectedConn: Conn? {
-        guard let s = selection, s.hasPrefix("c:"), let id = UInt64(s.dropFirst(2)) else { return nil }
-        return conn(id)
+    /// Connessioni selezionate (anche dai Preferiti).
+    var selectedConns: [Conn] {
+        selection.compactMap { Self.connID($0) }.compactMap { conn($0) }
+    }
+
+    var selectedConn: Conn? { selection.count == 1 ? selectedConns.first : nil }
+
+    /// Cartella selezionata (una sola).
+    var selectedFolder: String? {
+        guard selection.count == 1, let s = selection.first, s.hasPrefix("f:") else { return nil }
+        return String(s.dropFirst(2))
+    }
+
+    /// "c:12" / "fav:12" → 12.
+    static func connID(_ key: String) -> UInt64? {
+        guard key.hasPrefix("c:") || key.hasPrefix("fav:"), let n = key.split(separator: ":").last else { return nil }
+        return UInt64(n)
     }
 
     func reload() {
@@ -123,10 +137,19 @@ final class AppModel: ObservableObject {
             }
             .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             .map { f in Node(id: "f:" + f.path, name: String(f.path.split(separator: "/").last ?? ""), folder: f, children: children(of: f.path)) }
-            let conns = connections.filter { $0.group.trimmingCharacters(in: CharacterSet(charactersIn: "/")) == path }
+            let conns = connections.filter { normGroup($0.group) == path }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                 .map { Node(id: "c:\($0.id)", name: $0.name, conn: $0) }
-            return subs + conns
+            // Ordine scelto a mano (come su Windows), poi cartelle e connessioni in ordine alfabetico.
+            let order = library.order?[path] ?? []
+            func rank(_ n: Node) -> Int {
+                let key = n.folder != nil ? "f:\(n.name)" : n.id
+                return order.firstIndex(of: key) ?? Int.max
+            }
+            return (subs + conns).enumerated().sorted { a, b in
+                let (ra, rb) = (rank(a.element), rank(b.element))
+                return ra != rb ? ra < rb : a.offset < b.offset
+            }.map(\.element)
         }
         let favs = connections.filter(\.favorite).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         if !favs.isEmpty {
@@ -218,21 +241,28 @@ final class AppModel: ObservableObject {
 
     // MARK: modifiche
 
-    func newConnection(_ p: Proto) {
-        let group = selectedConn?.group ?? (selection?.hasPrefix("f:") == true ? String(selection!.dropFirst(2)) : "")
+    /// Cartella in cui creare: quella selezionata o quella della connessione selezionata.
+    var currentFolder: String { selectedFolder ?? selectedConn.map { normGroup($0.group) } ?? "" }
+
+    func newConnection(_ p: Proto, in folder: String? = nil) {
+        let group = folder ?? currentFolder
         editing = Conn(id: 0, name: "", group: group, protocol: p, host: "", port: 0, address: "", username: "", description: "", notes: "",
                        favorite: false, synced: false, color: nil, icon: nil, credential: "", has_password: false, last_used: 0,
                        domain: "", identity_file: "", extra_args: "", persist: .none, start_dir: "")
     }
 
-    func delete(_ c: Conn) {
+    func delete(_ list: [Conn]) {
+        guard !list.isEmpty else { return }
         let alert = NSAlert()
-        alert.messageText = L("Eliminare «\(c.name)»?", "Delete \"\(c.name)\"?")
+        alert.messageText = list.count == 1 ? L("Eliminare «\(list[0].name)»?", "Delete \"\(list[0].name)\"?")
+            : L("Eliminare le \(list.count) connessioni selezionate?", "Delete the \(list.count) selected connections?")
+        alert.informativeText = L("Anche le password salvate nel Portachiavi.", "Their passwords saved in the Keychain too.")
         alert.alertStyle = .warning
         alert.addButton(withTitle: L("Elimina", "Delete"))
         alert.addButton(withTitle: L("Annulla", "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        if let e = Core.delete(c.id) { errorText = e }
+        report(Core.action("conn.delete", ["ids": list.map(\.id)]))
+        selection = []
         reload()
     }
 

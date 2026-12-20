@@ -100,6 +100,7 @@ fn vnc_session() {
     let home = std::env::temp_dir().join(format!("omnix-vnc-test-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     std::env::set_var("HOME", &home);
+    std::env::set_var("OMNIX_TEST_SECRETS", "1");
     let lang = CString::new("en").unwrap();
     omnix_set_language(lang.as_ptr());
 

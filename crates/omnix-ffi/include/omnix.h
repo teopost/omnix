@@ -36,6 +36,16 @@ void omnix_set_password(uint64_t id, const char *password);
 
 void omnix_free(char *s);
 
+/* Operazioni sui dati: JSON {"op": ..., ...} → JSON (con "error" se non riesce).
+ * folder.create {parent, name} · folder.rename {path, name} · folder.move {path, target}
+ * folder.info {path} · folder.delete {path, mode: "move_up"|"all"} · folder.style {path, color, icon}
+ * conn.get {id} · conn.move {ids, target} · conn.duplicate {id} · conn.delete {ids}
+ * cred.list · cred.save {id (0 = nuova), campi, password?} · cred.delete {id}
+ * meta (colori, icone, profili, gateway) · settings.get · settings.set {lang?, backup_dir?, backup_keep?}
+ * ui.collapse {key, collapsed} (cartella chiusa nell'albero, come su Windows)
+ * data.check {dir} · data.move {dir ("" = locale), mode: "use"|"replace"} */
+char *omnix_action(const char *json);
+
 /* ---- Sessioni grafiche (VNC, RDP) ----
  *
  * Il protocollo gira in un thread di rete. Gli eventi arrivano con `cb` da quel thread

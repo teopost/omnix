@@ -4282,36 +4282,11 @@ impl App {
             }
             Key::Folder(path) => {
                 let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
-                if self.store.connections.iter().any(|c| inside(&c.group) && c.is_synced()) {
-                    self.set_status(&tf!("La cartella contiene VM di vCenter: non si può spostare. {vc_msg}", "The folder contains vCenter VMs and can't be moved. {vc_msg}"), pal().warn);
-                    return;
-                }
-                let name = path.rsplit('/').next().unwrap_or(path);
-                let new_path = if target.is_empty() { name.to_string() } else { format!("{target}/{name}") };
-                if self.folder_exists(&new_path) {
-                    self.set_status(&tf!("Esiste già una cartella «{name}» in {shown}.", "A folder named \"{name}\" already exists in {shown}."), pal().warn);
-                    return;
-                }
-                for c in self.store.connections.iter_mut().filter(|c| inside(&c.group)) {
-                    c.group = format!("{new_path}{}", &c.group[path.len()..]);
-                }
-                for f in self.store.folder_list.iter_mut().filter(|f| inside(f)) {
-                    *f = format!("{new_path}{}", &f[path.len()..]);
-                }
-                // Colore e icona delle cartelle spostate.
-                let styled: Vec<String> = self.store.folders.keys().filter(|g| inside(g)).cloned().collect();
-                for g in styled {
-                    if let Some(st) = self.store.folders.remove(&g) {
-                        self.store.folders.insert(format!("{new_path}{}", &g[path.len()..]), st);
-                    }
-                }
-                // Ordine manuale delle cartelle spostate.
-                let ordered: Vec<String> = self.store.order.keys().filter(|g| inside(g)).cloned().collect();
-                for g in ordered {
-                    if let Some(o) = self.store.order.remove(&g) {
-                        self.store.order.insert(format!("{new_path}{}", &g[path.len()..]), o);
-                    }
-                }
+                let name = crate::tree::folder_name(path).to_string();
+                let new_path = match self.store.move_folder(path, target) {
+                    Ok(p) => p,
+                    Err(e) => return self.set_status(&e, pal().warn),
+                };
                 // Mantiene lo stato chiuso/aperto delle sottocartelle.
                 let moved: Vec<String> = self.collapsed.iter().filter(|g| inside(g)).cloned().collect();
                 for g in moved {
@@ -5564,20 +5539,8 @@ impl App {
 
     fn duplicate_selected(&mut self) {
         let Some(id) = self.selected_conn() else { return };
-        let Some(mut c) = self.store.get(id).cloned() else { return };
-        let pw = c.password();
-        c.id = self.store.alloc_id();
-        c.name = tf!("{} (copia)", "{} (copy)", c.display_name());
-        // La copia di una VM del vCenter è una connessione manuale: libera da spostare e
-        // modificare, e la sincronizzazione non la tocca.
-        c.source.clear();
-        c.vm = None;
-        c.favorite = false;
-        if let Some(p) = pw {
-            c.set_password(Some(&p));
-        }
-        self.sel = Some(Key::Conn(c.id));
-        self.store.upsert(c);
+        let Some(new_id) = self.store.duplicate_connection(id) else { return };
+        self.sel = Some(Key::Conn(new_id));
         self.save();
         self.rebuild_rows();
     }
@@ -6128,12 +6091,12 @@ impl App {
         let title = if parent.is_empty() { t!("Nuova cartella", "New folder").to_string() } else { tf!("Nuova cartella in {}", "New folder in {}", parent.replace('/', " › ")) };
         let Some(name) = self.ask_folder_name(&title, "") else { return };
         let path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
-        if self.folder_exists(&path) {
-            self.set_status(&tf!("La cartella «{name}» esiste già.", "The folder \"{name}\" already exists."), pal().warn);
-        } else {
-            self.store.folder_list.push(path.clone());
-            self.save();
-            self.set_status(&tf!("Cartella «{name}» creata: trascinaci dentro le connessioni.", "Folder \"{name}\" created: drag connections into it."), pal().ok);
+        match self.store.create_folder(&parent, &name) {
+            Err(e) => self.set_status(&e, pal().warn),
+            Ok(_) => {
+                self.save();
+                self.set_status(&tf!("Cartella «{name}» creata: trascinaci dentro le connessioni.", "Folder \"{name}\" created: drag connections into it."), pal().ok);
+            }
         }
         // La nuova cartella va mostrata (e selezionata).
         self.collapsed.remove(CONN_SECTION);
@@ -6156,60 +6119,19 @@ impl App {
 
     fn rename_folder(&mut self) {
         let Some(Key::Folder(path)) = self.sel.clone() else { return };
-        let old = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let old = crate::tree::folder_name(&path).to_string();
         let Some(name) = self.ask_folder_name(t!("Rinomina cartella", "Rename folder"), &old) else { return };
         if name == old {
             return;
         }
-        let parent = parent_folder(&path).to_string();
-        let new_path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+        let new_path = match self.store.rename_folder(&path, &name) {
+            Ok(p) => p,
+            Err(e) => return self.set_status(&e, pal().warn),
+        };
         let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
-        if self.store.connections.iter().any(|c| inside(&norm_group(&c.group)) && c.is_synced()) {
-            self.set_status(
-                t!(
-                    "La cartella contiene VM di vCenter: il suo nome lo decide la sincronizzazione (Sorgenti vCenter › Raggruppa per).",
-                    "The folder contains vCenter VMs: its name is set by the sync (vCenter sources › Group by)."
-                ),
-                pal().warn,
-            );
-            return;
-        }
-        if !name.eq_ignore_ascii_case(&old) && self.folder_exists(&new_path) {
-            self.set_status(&tf!("Esiste già una cartella «{name}».", "A folder named \"{name}\" already exists."), pal().warn);
-            return;
-        }
-        let re = |g: &str| format!("{new_path}{}", &g[path.len()..]);
-        for c in self.store.connections.iter_mut() {
-            let g = norm_group(&c.group);
-            if inside(&g) {
-                c.group = re(&g);
-            }
-        }
-        for f in self.store.folder_list.iter_mut() {
-            let g = norm_group(f);
-            if inside(&g) {
-                *f = re(&g);
-            }
-        }
-        for g in self.store.folders.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-            if let Some(st) = self.store.folders.remove(&g) {
-                self.store.folders.insert(re(&g), st);
-            }
-        }
-        for g in self.store.order.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-            if let Some(o) = self.store.order.remove(&g) {
-                self.store.order.insert(re(&g), o);
-            }
-        }
-        // Posizione nella cartella madre.
-        if let Some(o) = self.store.order.get_mut(&parent) {
-            for k in o.iter_mut().filter(|k| **k == format!("f:{old}")) {
-                *k = format!("f:{name}");
-            }
-        }
         for g in self.collapsed.iter().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
             self.collapsed.remove(&g);
-            self.collapsed.insert(re(&g));
+            self.collapsed.insert(format!("{new_path}{}", &g[path.len()..]));
         }
         self.sel = Some(Key::Folder(new_path));
         self.save();
@@ -6220,12 +6142,12 @@ impl App {
     /// superiore (predefinito) oppure eliminare tutto.
     fn delete_folder(&mut self) {
         let Some(Key::Folder(path)) = self.sel.clone() else { return };
-        let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
-        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let name = crate::tree::folder_name(&path).to_string();
         let parent = parent_folder(&path).to_string();
-        let ids: Vec<u64> = self.store.connections.iter().filter(|c| inside(&norm_group(&c.group))).map(|c| c.id).collect();
+        let ids = self.store.connections_in(&path);
         let n = ids.len();
         let synced = ids.iter().filter(|id| self.store.get(**id).is_some_and(|c| c.is_synced())).count();
+        let mut mode = crate::tree::DeleteMode::All;
         if n > 0 {
             const MOVE_UP: i32 = 1001;
             const DELETE_ALL: i32 = 1002;
@@ -6251,49 +6173,8 @@ impl App {
             );
             match r {
                 MOVE_UP => {
-                    // Contenuto (sottocartelle comprese) un livello più su.
-                    let re = |g: &str| {
-                        let rest = g[path.len()..].trim_start_matches('/');
-                        match (parent.is_empty(), rest.is_empty()) {
-                            (true, _) => rest.to_string(),
-                            (false, true) => parent.clone(),
-                            (false, false) => format!("{parent}/{rest}"),
-                        }
-                    };
-                    for c in self.store.connections.iter_mut().filter(|c| !c.is_synced()) {
-                        let g = norm_group(&c.group);
-                        if inside(&g) {
-                            c.group = re(&g);
-                        }
-                    }
-                    let mut list: Vec<String> = Vec::new();
-                    for f in &self.store.folder_list {
-                        let g = norm_group(f);
-                        let nf = if inside(&g) { re(&g) } else { g };
-                        if !nf.is_empty() && !list.contains(&nf) {
-                            list.push(nf);
-                        }
-                    }
-                    self.store.folder_list = list;
-                    for g in self.store.folders.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-                        if let Some(st) = self.store.folders.remove(&g) {
-                            let ng = re(&g);
-                            if g != path && !ng.is_empty() {
-                                self.store.folders.entry(ng).or_insert(st);
-                            }
-                        }
-                    }
-                    for g in self.store.order.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-                        if let Some(o) = self.store.order.remove(&g) {
-                            if g != path {
-                                self.store.order.entry(re(&g)).or_insert(o);
-                            }
-                        }
-                    }
-                    if let Some(o) = self.store.order.get_mut(&parent) {
-                        o.retain(|k| *k != format!("f:{name}"));
-                    }
-                    let moved = n - synced;
+                    let d = self.store.delete_folder(&path, crate::tree::DeleteMode::MoveUp);
+                    let moved = d.moved;
                     let msg = if synced > 0 {
                         tf!(
                             "{moved} connessioni spostate in {up}; la cartella resta per le {synced} VM di vCenter.",
@@ -6322,20 +6203,13 @@ impl App {
                     if message_box(self.hwnd, &q, t!("Elimina tutto", "Delete everything"), MB_YESNO | MB_ICONWARNING) != IDYES {
                         return;
                     }
-                    for id in &ids {
-                        self.store.remove(*id);
-                    }
                     self.multi.clear();
+                    mode = crate::tree::DeleteMode::All;
                 }
                 _ => return,
             }
         }
-        self.store.folder_list.retain(|f| !inside(&norm_group(f)));
-        self.store.folders.retain(|g, _| !inside(g));
-        self.store.order.retain(|g, _| !inside(g));
-        if let Some(o) = self.store.order.get_mut(&parent) {
-            o.retain(|k| *k != format!("f:{name}"));
-        }
+        self.store.delete_folder(&path, mode);
         self.sel = if parent.is_empty() { Some(Key::Conns) } else { Some(Key::Folder(parent)) };
         self.save();
         self.rebuild_rows();

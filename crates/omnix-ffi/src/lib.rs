@@ -17,6 +17,8 @@ use omnix_core::look;
 use omnix_core::store::{Connection, Protocol, Store};
 use omnix_core::{i18n, onepass, rules, ssh, t, tf};
 
+mod actions;
+pub use actions::omnix_action;
 mod keys;
 mod remote;
 pub use remote::*;
@@ -26,7 +28,7 @@ mod rdp;
 
 // ------------------------------------------------------------------ stringhe C
 
-fn out(v: Value) -> *mut c_char {
+pub(crate) fn out(v: Value) -> *mut c_char {
     CString::new(v.to_string()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
 }
 
@@ -49,13 +51,13 @@ pub extern "C" fn omnix_free(s: *mut c_char) {
 /// Lingua scelta dall'app (quella del sistema). Vince l'impostazione salvata, se c'è.
 static SYSTEM_LANG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-fn apply_language(store: &Store) {
+pub(crate) fn apply_language(store: &Store) {
     let saved = store.ui.lang.trim();
     let lang = if saved.is_empty() { SYSTEM_LANG.lock().unwrap().clone() } else { saved.to_string() };
     i18n::apply(&lang);
 }
 
-fn load() -> Result<Store, String> {
+pub(crate) fn load() -> Result<Store, String> {
     let s = Store::load_checked()?;
     apply_language(&s);
     onepass::configure(&s.onepassword);
@@ -188,6 +190,7 @@ pub extern "C" fn omnix_load() -> *mut c_char {
             "connections": s.connections.iter().map(|c| view(&s, c)).collect::<Vec<_>>(),
             "folders": folders(&s),
             "order": s.order,
+            "collapsed": s.ui.collapsed,
         })),
         Err(e) => out(json!({ "error": e, "data_path": Store::path().display().to_string() })),
     }

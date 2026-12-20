@@ -21,6 +21,7 @@ struct OmnixApp: App {
                         Button(p.label) { model.newConnection(p) }
                     }
                 }
+                Button(L("Nuova cartella…", "New folder…")) { model.newFolder() }.keyboardShortcut("n", modifiers: [.command, .shift])
             }
             CommandMenu(L("Sessione", "Session")) {
                 Button(L("Riconnetti", "Reconnect")) { model.reconnect() }.keyboardShortcut("r")
@@ -33,7 +34,25 @@ struct OmnixApp: App {
                 Divider()
                 Button(L("Ricarica connessioni", "Reload connections")) { model.reload() }.keyboardShortcut("r", modifiers: [.command, .shift])
             }
+            CommandGroup(after: .appSettings) {
+                OpenWindowButton(title: L("Credenziali…", "Credentials…"), id: "credentials")
+            }
         }
+        Window(L("Credenziali", "Credentials"), id: "credentials") {
+            CredentialsView().environmentObject(model)
+        }
+        Settings {
+            SettingsView().environmentObject(model)
+        }
+    }
+}
+
+struct OpenWindowButton: View {
+    @Environment(\.openWindow) private var openWindow
+    let title: String
+    let id: String
+    var body: some View {
+        Button(title) { openWindow(id: id) }.keyboardShortcut("k", modifiers: [.command, .shift])
     }
 }
 
