@@ -521,6 +521,8 @@ struct VcenterSettings: View {
     @State private var draft = VcSource.new()
     @State private var attrs = ""
     @State private var busy = false
+    @State private var available: [String] = []
+    @State private var pickingAttrs = false
 
     var body: some View {
         HSplitView {
@@ -561,7 +563,7 @@ struct VcenterSettings: View {
                     if draft.group_by == "company" {
                         HStack {
                             TextField(L("Attributi (uno per livello, separati da virgola)", "Attributes (one per level, comma separated)"), text: $attrs)
-                            Button(L("Leggi dal vCenter", "Read from vCenter")) { readAttributes() }
+                            Button(L("Scegli dal vCenter…", "Choose from vCenter…")) { readAttributes() }
                                 .disabled(busy || draft.url.trimmingCharacters(in: .whitespaces).isEmpty || draft.credential == 0)
                             if busy { ProgressView().controlSize(.small) }
                         }
@@ -600,6 +602,7 @@ struct VcenterSettings: View {
             .formStyle(.grouped)
             .frame(minWidth: 400, maxWidth: .infinity)
         }
+        .sheet(isPresented: $pickingAttrs) { attrSheet }
         .onAppear(perform: load)
         .onChange(of: selected) {
             if let v = list.first(where: { $0.id == selected }) { draft = v; attrs = v.group_attrs.joined(separator: ", ") }
@@ -628,26 +631,67 @@ struct VcenterSettings: View {
     private func readAttributes() {
         busy = true
         var d = draft
-        d.group_attrs = attrs.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        d.group_attrs = currentAttrs
         let f = d.encoded()
         Task.detached {
             let r = Core.action("vc.attributes", f)
             await MainActor.run {
                 busy = false
                 if let v = model.report(r), let a = v["attributes"] as? [String] {
-                    let alert = NSAlert()
-                    alert.messageText = L("Custom attribute del vCenter", "vCenter custom attributes")
-                    alert.informativeText = a.isEmpty ? L("Nessuno.", "None.")
-                        : a.joined(separator: "\n") + L("\n\n«Usa» li mette nel campo Attributi, nell'ordine (uno per livello di cartelle): poi togli quelli che non servono.",
-                                                       "\n\n\"Use\" puts them in the Attributes field, in order (one per folder level): then remove the ones you don't need.")
-                    if !a.isEmpty {
-                        alert.addButton(withTitle: L("Usa", "Use"))
-                        alert.addButton(withTitle: L("Chiudi", "Close"))
+                    if a.isEmpty {
+                        model.errorText = L("Il vCenter non ha custom attribute.", "The vCenter has no custom attributes.")
+                    } else {
+                        available = a
+                        pickingAttrs = true
                     }
-                    if alert.runModal() == .alertFirstButtonReturn, !a.isEmpty { attrs = a.joined(separator: ", ") }
                 }
             }
         }
+    }
+
+    /// Scelta degli attributi: ognuno è un livello di cartelle, nell'ordine in cui li scegli.
+    private var attrSheet: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L("Custom attribute del vCenter", "vCenter custom attributes")).font(.headline)
+            Text(L("Clicca gli attributi nell'ordine dei livelli di cartelle (il primo è la cartella principale, il secondo la sottocartella…). Clic di nuovo per toglierlo.",
+                   "Click the attributes in folder-level order (the first is the top folder, the second the subfolder…). Click again to remove it."))
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            List(available, id: \.self) { name in
+                let level = currentAttrs.firstIndex { $0.caseInsensitiveCompare(name) == .orderedSame }
+                Button { toggleAttr(name) } label: {
+                    HStack {
+                        Image(systemName: level == nil ? "circle" : "checkmark.circle.fill")
+                            .foregroundStyle(level == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tint))
+                        Text(name)
+                        Spacer()
+                        if let l = level { Text(L("livello \(l + 1)", "level \(l + 1)")).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            LabeledContent(L("Livelli", "Levels")) {
+                Text(currentAttrs.isEmpty ? L("nessuno", "none") : currentAttrs.joined(separator: " › ")).lineLimit(2)
+            }
+            HStack {
+                Button(L("Azzera", "Clear")) { attrs = "" }.disabled(currentAttrs.isEmpty)
+                Spacer()
+                Button(L("Fine", "Done")) { pickingAttrs = false }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(width: 460, height: 480)
+    }
+
+    private var currentAttrs: [String] {
+        attrs.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    /// Come su Windows: clic su un attributo = lo aggiunge come livello successivo, o lo toglie.
+    private func toggleAttr(_ name: String) {
+        var cur = currentAttrs
+        if let i = cur.firstIndex(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) { cur.remove(at: i) } else { cur.append(name) }
+        attrs = cur.joined(separator: ", ")
     }
 
     private func delete() {
