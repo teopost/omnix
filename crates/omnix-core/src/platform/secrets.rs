@@ -59,8 +59,22 @@ mod imp {
     const SERVICE: &str = "Omnix";
 
     pub fn cred_read(target: &str) -> Option<String> {
-        let b = get_generic_password(SERVICE, target).ok()?;
-        String::from_utf8(b).ok()
+        cred_read_checked(target).ok().flatten()
+    }
+
+    /// Come `cred_read`, ma distingue "nessuna password" (Ok(None)) da "il Portachiavi non la
+    /// dà" (accesso negato, richiesta annullata...).
+    pub fn cred_read_checked(target: &str) -> Result<Option<String>, String> {
+        match get_generic_password(SERVICE, target) {
+            Ok(b) => Ok(String::from_utf8(b).ok()),
+            Err(e) if e.code() == -25300 => Ok(None), // errSecItemNotFound
+            Err(e) => Err(crate::tf!(
+                "Omnix non ha potuto leggere la password dal Portachiavi ({}, codice {}). Riprova e, quando macOS chiede il permesso, scegli «Consenti sempre».",
+                "Omnix could not read the password from the Keychain ({}, code {}). Try again and choose \"Always Allow\" when macOS asks.",
+                e.message().unwrap_or_default(),
+                e.code()
+            )),
+        }
     }
 
     pub fn cred_write(target: &str, _user: &str, secret: &str) {
@@ -125,6 +139,22 @@ pub fn cred_read(target: &str) -> Option<String> {
         return memory::read(target);
     }
     imp::cred_read(target)
+}
+
+/// Legge la password segnalando se l'archivio la nega (su macOS il Portachiavi può rifiutare
+/// l'accesso); `Ok(None)` = nessuna password salvata.
+pub fn cred_read_checked(target: &str) -> Result<Option<String>, String> {
+    if memory::active() {
+        return Ok(memory::read(target));
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        imp::cred_read_checked(target)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        Ok(imp::cred_read(target))
+    }
 }
 
 pub fn cred_write(target: &str, user: &str, secret: &str) {

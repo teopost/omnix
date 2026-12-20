@@ -433,7 +433,14 @@ fn login_of(cred: &Credential) -> Result<(String, String), String> {
     } else {
         r.username.clone()
     };
-    Ok((user, r.password.unwrap_or_default()))
+    match r.password {
+        Some(pw) if !pw.is_empty() => Ok((user, pw)),
+        _ => Err(tf!(
+            "Il profilo «{}» non ha una password salvata: aprilo in Credenziali e inseriscila.",
+            "The profile \"{}\" has no saved password: open it in Credentials and enter it.",
+            cred.name
+        )),
+    }
 }
 
 /// Scarica l'elenco delle VM (bloccante: da chiamare in un thread).

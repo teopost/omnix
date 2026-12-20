@@ -181,7 +181,7 @@ impl Credential {
         match self.source {
             CredSource::Local => {
                 if need_password {
-                    r.password = self.local_password();
+                    r.password = crate::platform::secrets::cred_read_checked(&self.target())?;
                 }
             }
             CredSource::OnePassword if !need_password && self.quick_username().is_some() => {
