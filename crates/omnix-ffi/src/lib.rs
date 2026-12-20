@@ -436,8 +436,15 @@ fn session(id: u64, tab: u32) -> Result<Value, String> {
                     env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
                 }
             }
+            // Sessione persistente sul server (tmux, screen, herdr): nome e righe che Omnix
+            // riconosce nell'output (nuova, ripresa, programma assente).
+            let persist = (c.protocol == Protocol::Ssh && !c.persist.is_none() && c.launcher == omnix_core::store::Launcher::Ssh).then(|| {
+                let name = ssh::persist_session_name(&c, tab.max(1) as usize);
+                json!({ "tool": c.persist.tool(), "name": name, "markers": ssh::persist_markers(c.persist, &name) })
+            });
             json!({
                 "kind": "terminal",
+                "persist": persist,
                 "title": title,
                 "command": ssh::unix_command_line_via(&c, tab.max(1) as usize, via.as_ref().map(|(f, a)| (f.as_str(), a.as_str()))),
                 "via": gateway.as_ref().map(|g| g.label.clone()),
@@ -500,6 +507,13 @@ pub(crate) fn transfer(v: &Value) -> Result<Value, String> {
             let size: u64 = files.iter().map(|f| total_size(f)).sum();
             args.extend(scp_args(&c, &files, &s("dir")));
             Ok(json!({ "program": "/usr/bin/scp", "args": args, "env": env, "host": host, "size": size, "size_label": human_size(size) }))
+        }
+        "ssh.persist.kill" => {
+            let tab = v.get("tab").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+            let name = ssh::persist_session_name(&c, tab);
+            let cmd = ssh::persist_remote_command(c.persist, &name, ssh::PersistCmd::Kill);
+            args.extend(ssh_exec_args(&c, &cmd));
+            Ok(json!({ "program": "/usr/bin/ssh", "args": args, "env": env, "host": host, "name": name, "tool": c.persist.tool() }))
         }
         _ => {
             let name = s("name");

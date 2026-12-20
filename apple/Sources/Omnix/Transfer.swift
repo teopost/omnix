@@ -35,7 +35,14 @@ final class OmnixTermView: LocalProcessTerminalView {
 
     override func send(source: TerminalView, data: ArraySlice<UInt8>) {
         // Solo i tasti digitati (thread principale), non le risposte automatiche del terminale.
-        if Thread.isMainThread, data.contains(13), let tab { MainActor.assumeIsolated { tab.commandStarted() } }
+        if Thread.isMainThread, data.contains(13), let tab {
+            // Sessione finita: Invio riconnette (come su Windows).
+            if MainActor.assumeIsolated({ !tab.running }) {
+                MainActor.assumeIsolated { tab.reconnect() }
+                return
+            }
+            MainActor.assumeIsolated { tab.commandStarted() }
+        }
         super.send(source: source, data: data)
     }
 

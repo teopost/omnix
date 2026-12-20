@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @State private var columns = NavigationSplitViewVisibility.all
 
     private var selectedGateway: Gateway? {
         guard model.selection.count == 1, let id = model.selection.first, id.hasPrefix("g:") else { return nil }
@@ -19,13 +20,26 @@ struct ContentView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             Sidebar()
                 .navigationSplitViewColumnWidth(min: 230, ideal: 290, max: 440)
         } detail: {
             Detail()
         }
         .searchable(text: $model.search, placement: .sidebar, prompt: L("Cerca", "Search"))
+        .toolbar(model.sessionOnly ? .hidden : .automatic, for: .windowToolbar)
+        .onChange(of: model.sessionOnly) { _, on in
+            withAnimation { columns = on ? .detailOnly : .all }
+            if let w = NSApp.keyWindow, w.styleMask.contains(.fullScreen) != on { w.toggleFullScreen(nil) }
+        }
+        .onChange(of: model.activeTab) { _, t in if t == nil { model.sessionOnly = false } }
+        // Uscendo dallo schermo intero (Esc, pulsante verde) si torna alla vista normale.
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { n in
+            if (n.object as? NSWindow)?.contentView?.subviews.isEmpty == false, model.sessionOnly,
+               !model.tabs.contains(where: { $0.detachedWindow === n.object as? NSWindow }) {
+                model.sessionOnly = false
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 QuickConnectField()
@@ -587,13 +601,13 @@ struct Detail: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if !model.tabs.isEmpty {
+            if !model.tabs.isEmpty, !model.sessionOnly {
                 TabStrip()
             }
             ZStack {
                 ForEach(model.tabs.filter { $0.detachedWindow == nil }) { t in
                     Group {
-                        if let r = t as? RemoteTab { RemoteTabView(tab: r) } else { SessionHost(view: t.hostView) }
+                        if let r = t as? RemoteTab { RemoteTabView(tab: r) } else if let tt = t as? TermTab { TermTabView(tab: tt) } else { SessionHost(view: t.hostView) }
                     }
                     .opacity(t.id == model.activeTab ? 1 : 0)
                     .allowsHitTesting(t.id == model.activeTab)
@@ -717,6 +731,21 @@ struct TabButton: View {
                 Button(L("Riporta nella finestra principale", "Back to the main window"), systemImage: "rectangle.on.rectangle") { model.reattach(tab) }
             }
             TabColorMenu(tab: tab)
+            Button(L("Solo la sessione, a schermo intero", "Session only, full screen"), systemImage: "arrow.up.left.and.arrow.down.right") {
+                model.show(tabID: tab.id); model.sessionOnly = true
+            }
+            if let r = tab as? RemoteTab, r.proto == .rdp {
+                Button(L("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del"), systemImage: "keyboard") { r.ctrlAltDel() }.disabled(!tab.running)
+            }
+            if let c = conn, c.protocol != .local {
+                Menu(L("Copia negli appunti", "Copy to clipboard"), systemImage: "doc.on.doc") {
+                    Button(L("Nome utente", "Username"), systemImage: "person") { model.copyLogin(c, password: false) }
+                    Button("Password", systemImage: "key") { model.copyLogin(c, password: true) }
+                    Divider()
+                    Button(L("Indirizzo (\(c.address))", "Address (\(c.address))"), systemImage: "point.3.filled.connected.trianglepath.dotted") { model.copyText(c.address, L("Indirizzo copiato: \(c.address)", "Address copied: \(c.address)")) }
+                    Button(L("Nome", "Name"), systemImage: "textformat") { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
+                }
+            }
             if let c = conn {
                 if c.id >= (1 << 60) {
                     Button(L("Salva come connessione…", "Save as connection…"), systemImage: "plus") { model.keepAdhoc(c) }
@@ -729,6 +758,9 @@ struct TabButton: View {
             Button(L("Salva le schede come spazio di lavoro…", "Save the tabs as a workspace…"), systemImage: "plus") { model.newWorkspace() }
             Divider()
             Button(L("Chiudi", "Close"), systemImage: "xmark") { model.close(tab) }
+            if let t = tab as? TermTab, let p = t.spec.persist {
+                Button(L("Termina la sessione \(p.tool) e chiudi", "End the \(p.tool) session and close"), systemImage: "xmark.octagon") { t.killPersistentAndClose() }
+            }
             Button(L("Chiudi le altre", "Close the others"), systemImage: "xmark.square") { model.tabs.filter { $0.id != tab.id }.forEach(model.close) }
         }
     }

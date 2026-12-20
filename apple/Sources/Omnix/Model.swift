@@ -25,8 +25,21 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
     var cmdTimer: Timer?
     let lastOutput = OutputClock()
 
-    init(connID: UInt64, spec: SessionSpec) {
+    /// Numero della sessione per la connessione (nome della sessione persistente: omnix-<id>-<n>).
+    var index = 1
+    /// Stato della sessione persistente.
+    @Published var phase: PersistPhase = .waiting
+    var retryUntil: Date?
+    var retryTimer: Timer?
+    var phaseTimer: Timer?
+    var postTimer: Timer?
+    var postQueue: [String] = []
+    var killing = false
+    var startedAt = Date()
+
+    init(connID: UInt64, spec: SessionSpec, index: Int = 1) {
         self.spec = spec
+        self.index = index
         view = OmnixTermView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         super.init(connID: connID, title: spec.title ?? "Omnix")
         view.processDelegate = self
@@ -52,16 +65,21 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
         let shell = ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         view.startProcess(executable: shell, args: ["-l", "-c", spec.command ?? "exec $SHELL -l"], environment: vars, execName: nil, currentDirectory: spec.cwd)
         running = true
+        sessionStarted()
     }
 
     override var hostView: NSView { view }
 
     override func close() {
+        retryTimer?.invalidate(); phaseTimer?.invalidate(); postTimer?.invalidate(); cmdTimer?.invalidate()
+        retryUntil = nil
         if running { view.terminate() }
     }
 
     override func reconnect() {
         guard !running else { return }
+        retryTimer?.invalidate()
+        retryTimer = nil
         view.feed(text: "\u{1b}c")
         start()
     }
@@ -83,9 +101,7 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
     nonisolated func processTerminated(source: TerminalView, exitCode: Int32?) {
         Task { @MainActor in
             self.running = false
-            let note = L("\r\n[Omnix] Sessione terminata (codice \(exitCode ?? -1)). ⌘R per riconnettere.\r\n",
-                         "\r\n[Omnix] Session ended (code \(exitCode ?? -1)). ⌘R to reconnect.\r\n")
-            self.view.feed(text: note)
+            self.sessionEnded(code: exitCode ?? -1)
         }
     }
 }
@@ -120,6 +136,8 @@ final class AppModel: ObservableObject {
     @Published var paletteOpen = false
     /// Panoramica delle sessioni (⌘⇧O).
     @Published var overviewOpen = false
+    /// Solo la sessione a schermo intero (senza pannello e schede), come Ctrl+Shift+Invio su Windows.
+    @Published var sessionOnly = false
     /// Risultato di un comando in una finestra.
     @Published var output: CommandOutput?
     /// Connessioni al volo (connessione rapida), non salvate nel file dati.
@@ -262,7 +280,7 @@ final class AppModel: ObservableObject {
         }
         switch spec.kind {
         case "terminal":
-            let t = TermTab(connID: c.id, spec: spec)
+            let t = TermTab(connID: c.id, spec: spec, index: tabs.filter { $0.connID == c.id }.count + 1)
             t.via = spec.via
             tabs.append(t)
             activeTab = t.id

@@ -271,7 +271,7 @@ fn act(v: &Value) -> Result<Value, String> {
         let d = omnix_core::shell::human_duration(u(v, "secs"));
         return Ok(json!({ "text": tf!("«{short}{ell}» terminato dopo {d}", "\"{short}{ell}\" finished after {d}") }));
     }
-    if op == "ssh.upload" || op == "ssh.download" {
+    if op == "ssh.upload" || op == "ssh.download" || op == "ssh.persist.kill" {
         return crate::transfer(v);
     }
     if op == "conn.copy" {

@@ -44,6 +44,11 @@ struct OmnixApp: App {
                 Button(L("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del")) { (model.activeSession as? RemoteTab)?.ctrlAltDel() }
                     .disabled(!(model.activeSession is RemoteTab))
                 Button(L("Dashboard", "Dashboard")) { model.activeTab = nil }.keyboardShortcut("0")
+                Button(model.sessionOnly ? L("Esci da «Solo la sessione»", "Exit \"Session only\"") : L("Solo la sessione, a schermo intero", "Session only, full screen")) {
+                    model.sessionOnly.toggle()
+                }
+                .keyboardShortcut(.return, modifiers: [.command, .shift])
+                .disabled(model.activeSession == nil && !model.sessionOnly)
                 Button(L("Panoramica delle sessioni", "Sessions overview")) { model.overviewOpen = true }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(model.tabs.isEmpty)

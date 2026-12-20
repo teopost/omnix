@@ -78,5 +78,25 @@ fn upload_and_download() {
     let o = run(&dl, Stdio::piped());
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("OMNIX:NOFILE"));
+
+    // Sessione persistente (screen): informazioni nella sessione e «Termina e chiudi».
+    let pid = call(omnix_save_connection(
+        CString::new(json!({"protocol":"ssh","name":"p","host":host,"port":port.parse::<u16>().unwrap(),"username":user,"identity_file":key,"persist":"screen",
+            "extra_args":"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"}).to_string()).unwrap().as_ptr(),
+    ))["id"].as_u64().unwrap();
+    let spec = call(omnix_ffi::omnix_session(pid, 2));
+    let name = spec["persist"]["name"].as_str().unwrap().to_string();
+    assert_eq!(name, format!("omnix-{pid}-2"), "{spec}");
+    assert_eq!(spec["persist"]["markers"].as_array().unwrap().len(), 3);
+    assert!(spec["command"].as_str().unwrap().contains(&name));
+    assert!(Command::new("screen").args(["-dmS", &name, "sleep", "300"]).status().unwrap().success());
+    let alive = || String::from_utf8_lossy(&Command::new("screen").arg("-ls").output().unwrap().stdout).contains(&format!(".{name}"));
+    assert!(alive());
+    let k = act(json!({"op":"ssh.persist.kill","id":pid,"tab":2}));
+    assert_eq!(k["name"], name.as_str());
+    let o = run(&k, Stdio::null());
+    assert!(o.status.success(), "kill: {}", String::from_utf8_lossy(&o.stderr));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!alive(), "sessione screen ancora attiva");
     let _ = std::fs::remove_dir_all(&home);
 }

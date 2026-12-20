@@ -153,7 +153,7 @@ struct DetachedSession: View {
 
     var body: some View {
         Group {
-            if let r = tab as? RemoteTab { RemoteTabView(tab: r) } else { SessionHost(view: tab.hostView) }
+            if let r = tab as? RemoteTab { RemoteTabView(tab: r) } else if let t = tab as? TermTab { TermTabView(tab: t) } else { SessionHost(view: tab.hostView) }
         }
         .frame(minWidth: 400, minHeight: 260)
         .toolbar {
@@ -297,11 +297,13 @@ extension OmnixTermView {
 
 extension TermTab {
     /// Invio digitato: se la riga è un prompt con un comando, se ne misura la durata (come su Windows).
-    func commandStarted() {
-        guard let (line, full) = view.cursorLine(), !full,
+    func commandStarted(typed: String? = nil) {
+        // Dentro tmux/screen (schermo alternativo) il prompt è comunque riconoscibile.
+        let persistent = phase == .new || phase == .resumed
+        guard let (line, full) = view.cursorLine(), !full || persistent,
               case .success(let v) = Core.action("term.line", ["line": line]) else { return }
-        let cmd = v["command"] as? String ?? ""
-        if cmd.isEmpty || v["user_prompt"] as? Bool == true { return }
+        let cmd = typed ?? (v["command"] as? String ?? "")
+        if cmd.isEmpty || (typed == nil && v["user_prompt"] as? Bool == true) { return }
         cmdStart = (Date(), cmd)
         cmdTimer?.invalidate()
         cmdTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
@@ -314,7 +316,8 @@ extension TermTab {
     private func cmdTick() {
         guard let (start, cmd) = cmdStart, running else { stopCmd(); return }
         let last = lastOutput.value
-        guard last > start, Date().timeIntervalSince(last) >= 1.5, let (line, full) = view.cursorLine(), !full,
+        let persistent = phase == .new || phase == .resumed
+        guard last > start, Date().timeIntervalSince(last) >= 1.5, let (line, full) = view.cursorLine(), !full || persistent,
               case .success(let v) = Core.action("term.line", ["line": line]), v["prompt"] as? Bool == true else { return }
         stopCmd()
         let secs = Int(last.timeIntervalSince(start))
@@ -326,5 +329,40 @@ extension TermTab {
         cmdStart = nil
         cmdTimer?.invalidate()
         cmdTimer = nil
+    }
+}
+
+// MARK: - terminale con barra di stato
+
+/// Terminale con la barra di stato in basso (persistenza tmux, gateway, riconnessione).
+struct TermTabView: View {
+    @ObservedObject var tab: TermTab
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SessionHost(view: tab.view)
+            if tab.spec.persist != nil || tab.via != nil {
+                HStack(spacing: 14) {
+                    if let s = tab.persistStatus {
+                        Label(s, systemImage: tab.phase == .missing ? "exclamationmark.triangle" : "infinity")
+                            .foregroundStyle(tab.phase == .missing ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+                    }
+                    if let v = tab.via {
+                        Label(L("Via \(v)", "Through \(v)"), systemImage: "point.3.connected.trianglepath.dotted").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if !tab.running {
+                        Text(tab.retryUntil != nil ? L("Riconnessione automatica…", "Reconnecting automatically…") : L("Sessione terminata", "Session ended"))
+                            .foregroundStyle(.orange)
+                        Button(L("Riconnetti", "Reconnect")) { tab.reconnect() }.controlSize(.small)
+                    }
+                }
+                .font(.caption)
+                .lineLimit(1)
+                .padding(.horizontal, 10).frame(height: 22)
+                .background(.bar)
+                .overlay(alignment: .top) { Divider() }
+            }
+        }
     }
 }

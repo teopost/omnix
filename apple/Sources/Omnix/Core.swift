@@ -104,6 +104,13 @@ struct TermLook: Codable {
     var ansi: [UInt32]
 }
 
+struct PersistInfo: Codable {
+    var tool: String
+    var name: String
+    /// Righe stampate prima di agganciarsi: [nuova, ripresa, programma assente].
+    var markers: [String]
+}
+
 struct SessionSpec: Codable {
     var kind: String?
     var title: String?
@@ -111,6 +118,8 @@ struct SessionSpec: Codable {
     var cwd: String?
     var env: [String: String]?
     var post_commands: String?
+    /// Sessione persistente sul server (tmux, screen, herdr).
+    var persist: PersistInfo?
     var rdp_file: String?
     var url: String?
     /// Percorso del gateway SSH ("dmz › bastion"), se la connessione passa da uno.
