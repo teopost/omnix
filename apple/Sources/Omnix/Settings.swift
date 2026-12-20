@@ -28,6 +28,9 @@ struct CredentialDetail: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: CredView
     @State private var password = ""
+    @State private var picking = false
+    @State private var chosenRef = ""
+    @State private var testing = false
 
     init(cred: CredView, inSheet: Bool = false) {
         self.cred = cred
@@ -55,9 +58,17 @@ struct CredentialDetail: View {
                         SecureField(cred.has_password ? L("Password (salvata: lascia vuoto per tenerla)", "Password (saved: leave empty to keep it)")
                                     : L("Password", "Password"), text: $password)
                     } else {
-                        TextField(L("Elemento 1Password", "1Password item"), text: $draft.op_ref, prompt: Text("op://Vault/Elemento"))
-                        Text(L("Riferimento dell'elemento (op://vault/elemento): utente e password si leggono con la CLI «op» al momento della connessione.",
-                               "Item reference (op://vault/item): username and password are read with the «op» CLI when connecting."))
+                        LabeledContent(L("Elemento", "Item")) {
+                            HStack {
+                                Text(draft.op_label.isEmpty ? (draft.op_ref.isEmpty ? L("nessuno", "none") : draft.op_ref) : draft.op_label)
+                                    .foregroundStyle(draft.op_ref.isEmpty ? .secondary : .primary).lineLimit(1)
+                                Button(L("Scegli…", "Choose…")) { picking = true }
+                            }
+                        }
+                        TextField(L("Riferimento", "Reference"), text: $draft.op_ref, prompt: Text("op://Vault/Elemento"))
+                            .onChange(of: draft.op_ref) { _, new in if new != chosenRef { draft.op_label = "" } }
+                        Text(L("Scegli vault ed elemento con «Scegli…». Utente e password si leggono con la CLI «op» al momento della connessione.",
+                               "Pick vault and item with \"Choose…\". Username and password are read with the «op» CLI when connecting."))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -68,18 +79,64 @@ struct CredentialDetail: View {
             .formStyle(.grouped)
             HStack {
                 Button(L("Elimina", "Delete"), role: .destructive) { if inSheet { dismiss() }; model.deleteCredential(cred) }
+                Button(L("Verifica", "Test")) { test() }.disabled(testing)
+                if testing { ProgressView().controlSize(.small) }
                 Spacer()
                 if inSheet { Button(L("Annulla", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction) }
                 Button(L("Salva", "Save")) { save() }.keyboardShortcut("s").disabled(draft.name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             .padding()
         }
+        .sheet(isPresented: $picking) {
+            OnePasswordPicker(current: draft.op_ref) { item in
+                chosenRef = item.reference
+                draft.op_ref = item.reference
+                draft.op_label = item.label
+            }
+            .environmentObject(model)
+        }
+    }
+
+    private func fields() -> [String: Any] {
+        ["id": draft.id, "name": draft.name.trimmingCharacters(in: .whitespaces), "folder": normGroup(draft.folder),
+         "username": draft.username.trimmingCharacters(in: .whitespaces), "domain": draft.domain.trimmingCharacters(in: .whitespaces),
+         "source": draft.source, "op_ref": draft.op_ref.trimmingCharacters(in: .whitespaces), "op_label": draft.op_label]
+    }
+
+    /// Come «Verifica» su Windows: utente risolto e se la password si legge.
+    private func test() {
+        if draft.source == "local", !password.isEmpty {
+            let u = draft.domain.isEmpty ? draft.username : "\(draft.domain)\\\(draft.username)"
+            alert(L("Utente: \(u.isEmpty ? "-" : u)\npassword disponibile (\(password.count) caratteri)", "Username: \(u.isEmpty ? "-" : u)\npassword available (\(password.count) characters)"))
+            return
+        }
+        testing = true
+        let f = fields()
+        Task.detached {
+            let r = Core.action("cred.test", f)
+            await MainActor.run {
+                testing = false
+                switch r {
+                case .success(let v):
+                    let u = (v["user"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "-"
+                    let n = (v["password_len"] as? NSNumber)?.intValue ?? 0
+                    alert(L("Utente: \(u)\n", "Username: \(u)\n") + (n > 0 ? L("password disponibile (\(n) caratteri)", "password available (\(n) characters)") : L("nessuna password", "no password")))
+                case .failure(let e): alert(e.localizedDescription, warning: true)
+                }
+            }
+        }
+    }
+
+    private func alert(_ text: String, warning: Bool = false) {
+        let a = NSAlert()
+        a.messageText = L("Verifica credenziali", "Test credentials")
+        a.informativeText = text
+        a.alertStyle = warning ? .warning : .informational
+        a.runModal()
     }
 
     private func save() {
-        var f: [String: Any] = ["id": draft.id, "name": draft.name.trimmingCharacters(in: .whitespaces), "folder": normGroup(draft.folder),
-                                "username": draft.username.trimmingCharacters(in: .whitespaces), "domain": draft.domain.trimmingCharacters(in: .whitespaces),
-                                "source": draft.source, "op_ref": draft.op_ref.trimmingCharacters(in: .whitespaces)]
+        var f = fields()
         if draft.source == "local", !password.isEmpty { f["password"] = password }
         guard model.report(Core.action("cred.save", f)) != nil else { return }
         password = ""
@@ -346,5 +403,132 @@ struct CommandsSettings: View {
         }
         guard model.report(Core.action("cmd.save", ["commands": enc])) != nil else { return }
         load()
+    }
+}
+
+// MARK: - scelta di un elemento 1Password
+
+struct OpItem: Codable, Identifiable, Hashable {
+    var vault: String
+    var id: String
+    var title: String
+    var vault_name: String
+    var username: String
+    var reference: String
+    var label: String
+    var key: String { vault + "/" + id }
+}
+
+struct OpVault: Codable, Hashable {
+    var id: String
+    var name: String
+}
+
+/// Come il selettore di Windows: vault (o tutti), ricerca per titolo, utente o vault, elenco.
+/// Vault ed elementi vengono dalla cache (solo metadati); «Aggiorna» li rilegge da 1Password.
+struct OnePasswordPicker: View {
+    let current: String
+    let onPick: (OpItem) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var vaults: [OpVault] = []
+    @State private var vault = ""
+    @State private var items: [OpItem] = []
+    @State private var query = ""
+    @State private var selected: String?
+    @State private var busy = false
+    @State private var error: String?
+
+    private var shown: [OpItem] {
+        let q = query.lowercased()
+        return q.isEmpty ? items : items.filter { $0.title.lowercased().contains(q) || $0.username.lowercased().contains(q) || $0.vault_name.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(L("Elemento 1Password", "1Password item")).font(.headline)
+            HStack {
+                Picker("Vault", selection: $vault) {
+                    Label(L("Tutti i vault", "All vaults"), systemImage: "square.grid.2x2").tag("")
+                    ForEach(vaults, id: \.id) { v in Label(v.name, systemImage: "lock").tag(v.id) }
+                }
+                .onChange(of: vault) { loadItems(refresh: false) }
+                if busy { ProgressView().controlSize(.small) }
+            }
+            TextField(L("Cerca: titolo, utente o vault", "Search: title, user or vault"), text: $query)
+                .textFieldStyle(.roundedBorder)
+            if let e = error {
+                ScrollView { Text(e).foregroundStyle(.red).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
+                    .frame(maxHeight: .infinity)
+            } else {
+                List(shown, selection: $selected) { i in
+                    HStack {
+                        GlyphView(glyph: .onePassword, size: 13)
+                        Text(i.title).lineLimit(1)
+                        Spacer()
+                        Text(i.username).foregroundStyle(.secondary).lineLimit(1)
+                        if vault.isEmpty { Text(i.vault_name).font(.caption).foregroundStyle(.tertiary).lineLimit(1) }
+                    }
+                    .tag(i.key)
+                }
+                .contextMenu(forSelectionType: String.self) { _ in } primaryAction: { _ in choose() }
+            }
+            HStack {
+                Button(L("Aggiorna", "Refresh")) { loadVaults(refresh: true) }.disabled(busy)
+                Spacer()
+                Button(L("Annulla", "Cancel")) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button(L("Scegli", "Choose")) { choose() }.keyboardShortcut(.defaultAction).disabled(selected == nil)
+            }
+        }
+        .padding()
+        .frame(width: 620, height: 520)
+        .onAppear {
+            // Si parte dal vault dell'elemento attuale (op://vault/elemento).
+            let parts = current.replacingOccurrences(of: "op://", with: "").split(separator: "/").map(String.init)
+            if parts.count >= 2 { vault = parts[0]; selected = parts[0] + "/" + parts[1] }
+            loadVaults(refresh: false)
+        }
+    }
+
+    private func choose() {
+        guard let k = selected, let i = items.first(where: { $0.key == k }) else { return }
+        onPick(i)
+        dismiss()
+    }
+
+    private func loadVaults(refresh: Bool) {
+        busy = true
+        error = nil
+        Task.detached {
+            let r = Core.action("op.vaults", ["refresh": refresh])
+            await MainActor.run {
+                switch r {
+                case .success(let v):
+                    vaults = (try? JSONDecoder().decode([OpVault].self, from: JSONSerialization.data(withJSONObject: v["vaults"] ?? []))) ?? []
+                    if !vault.isEmpty, !vaults.contains(where: { $0.id == vault }) { vault = "" }
+                    loadItems(refresh: refresh)
+                case .failure(let e):
+                    busy = false
+                    error = e.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func loadItems(refresh: Bool) {
+        busy = true
+        error = nil
+        let v = vault
+        Task.detached {
+            let r = Core.action("op.items", ["vault": v, "refresh": refresh])
+            await MainActor.run {
+                busy = false
+                guard v == vault else { return }
+                switch r {
+                case .success(let x):
+                    items = (try? JSONDecoder().decode([OpItem].self, from: JSONSerialization.data(withJSONObject: x["items"] ?? []))) ?? []
+                case .failure(let e): error = e.localizedDescription
+                }
+            }
+        }
     }
 }

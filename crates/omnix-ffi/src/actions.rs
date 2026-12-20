@@ -152,6 +152,58 @@ fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+fn onepassword(op: &str, v: &Value) -> Result<Value, String> {
+    use omnix_core::onepass;
+    let mode = onepass::active_mode();
+    let refresh = v.get("refresh").and_then(Value::as_bool).unwrap_or(false);
+    match op {
+        "op.vaults" => {
+            let mut vaults = onepass::cache(mode).vaults;
+            if vaults.is_empty() || refresh {
+                vaults = onepass::refresh_vaults(mode).map_err(op_hint)?;
+            }
+            Ok(json!({ "vaults": vaults }))
+        }
+        "op.items" => {
+            let id = s(v, "vault");
+            let vault = if id.is_empty() { None } else { onepass::cache(mode).vaults.into_iter().find(|x| x.id == id) };
+            let cached = if refresh { None } else { onepass::cache(mode).items_of(vault.as_ref().map(|x| x.id.as_str())) };
+            let items = match cached {
+                Some(i) => i,
+                None => {
+                    onepass::refresh_items(mode, vault.as_ref()).map_err(op_hint)?;
+                    onepass::cache(mode).items_of(vault.as_ref().map(|x| x.id.as_str())).unwrap_or_default()
+                }
+            };
+            Ok(json!({ "items": items.iter().map(|i| json!({
+                "vault": i.vault, "id": i.id, "title": i.title, "vault_name": i.vault_name, "username": i.username,
+                "reference": i.link().reference(), "label": i.link().label(),
+            })).collect::<Vec<_>>() }))
+        }
+        // Verifica di un profilo (anche non salvato): utente e se la password si legge.
+        _ => {
+            let store = load()?;
+            let base = store.credential(u(v, "id")).cloned().unwrap_or_default();
+            let c = merge(&base, v)?;
+            let r = c.resolve(true).map_err(op_hint)?;
+            let user = if r.domain.is_empty() { r.username.clone() } else { format!("{}\\{}", r.domain, r.username) };
+            Ok(json!({ "user": user, "password_len": r.password.map(|p| p.chars().count()).unwrap_or(0) }))
+        }
+    }
+}
+
+/// Sul Mac la CLI `op` di solito manca: si dice come installarla.
+fn op_hint(e: String) -> String {
+    if cfg!(target_vendor = "apple") && e.contains("(op)") {
+        tf!(
+            "{e}\n\nInstalla la CLI di 1Password (brew install 1password-cli) e in 1Password › Impostazioni › Sviluppatore attiva «Integra con la CLI di 1Password».",
+            "{e}\n\nInstall the 1Password CLI (brew install 1password-cli) and in 1Password › Settings › Developer enable \"Integrate with 1Password CLI\"."
+        )
+    } else {
+        e
+    }
+}
+
 fn act(v: &Value) -> Result<Value, String> {
     let op = s(v, "op");
     // Impostazioni che non richiedono il file dati leggibile.
@@ -167,6 +219,10 @@ fn act(v: &Value) -> Result<Value, String> {
     }
     if op == "vc.sync" {
         return vc_sync(u(v, "id"));
+    }
+    // 1Password: vault ed elementi (solo metadati) dalla cache, o riletti con `refresh`.
+    if op == "op.vaults" || op == "op.items" || op == "cred.test" {
+        return onepassword(op, v);
     }
     let mut store = load()?;
     Ok(match op {
