@@ -137,7 +137,7 @@ struct Sidebar: View {
                 ForEach(favWs) { w in WorkspaceRow(workspace: w).tag("wfav:\(w.id)") }
                 ForEach(model.favorites) { c in ConnRow(conn: c).tag("fav:\(c.id)").draggable("fav:\(c.id)") }
             } header: {
-                SectionHeader(title: L("Preferiti", "Favorites"), symbol: "star.fill")
+                SectionHeader(title: L("Preferiti", "Favorites"), glyph: .starFill, color: WinPalette.star, count: model.favorites.count + favWs.count)
             }
         }
         Section(isExpanded: model.sectionExpanded(SectionKey.workspaces)) {
@@ -146,7 +146,7 @@ struct Sidebar: View {
                 Hint(text: L("Salva le schede aperte come spazio di lavoro", "Save the open tabs as a workspace"))
             }
         } header: {
-            SectionHeader(title: L("Spazi di lavoro", "Workspaces"), symbol: "square.stack.3d.up.fill") {
+            SectionHeader(title: L("Spazi di lavoro", "Workspaces"), glyph: .grid, color: WinPalette.accent, count: model.workspaces.count) {
                 Button(L("Nuovo con le schede aperte…", "New with the open tabs…")) { model.newWorkspace() }
             }
         }
@@ -155,7 +155,7 @@ struct Sidebar: View {
                 NodeView(node: node, dropTarget: dropTarget)
             }
         } header: {
-            SectionHeader(title: L("Connessioni", "Connections"), symbol: "server.rack") {
+            SectionHeader(title: L("Connessioni", "Connections"), glyph: .globe, count: model.connections.count) {
                 ForEach(Proto.allCases) { p in Button { model.newConnection(p, in: "") } label: { Label(p.label, systemImage: p.symbol) } }
                 Divider()
                 Button(L("Nuova cartella…", "New folder…")) { model.newFolder(in: "") }
@@ -168,7 +168,7 @@ struct Sidebar: View {
                 Hint(text: L("Server di salto (jump host) per le reti interne", "Jump hosts for internal networks"))
             }
         } header: {
-            SectionHeader(title: L("Gateway SSH", "SSH gateways"), symbol: "point.3.connected.trianglepath.dotted") {
+            SectionHeader(title: L("Gateway SSH", "SSH gateways"), glyph: .network, count: model.gateways.count) {
                 Button(L("Nuovo gateway SSH…", "New SSH gateway…")) { model.newGateway() }
             }
         }
@@ -178,7 +178,7 @@ struct Sidebar: View {
                 Hint(text: L("Utente e password usati da più connessioni", "Username and password shared by connections"))
             }
         } header: {
-            SectionHeader(title: L("Credenziali", "Credentials"), symbol: "person.badge.key.fill") {
+            SectionHeader(title: L("Credenziali", "Credentials"), glyph: .key, count: model.credentials.count) {
                 Button(L("Nuovo profilo…", "New profile…")) { model.newCredential() }
             }
         }
@@ -202,7 +202,7 @@ struct Sidebar: View {
         if !t.isEmpty, !t.contains(" ") {
             Section {
                 Button { model.quickConnect(t) } label: {
-                    Label { Text(L("Connetti al volo a «\(t)»", "Quick connect to \"\(t)\"")) } icon: { Badge(symbol: "bolt.fill", color: .pink) }
+                    Label { Text(L("Connetti al volo a «\(t)»", "Quick connect to \"\(t)\"")) } icon: { GlyphView(glyph: .bolt, color: WinPalette.accent) }
                 }
                 .buttonStyle(.plain)
             }
@@ -320,24 +320,31 @@ struct Sidebar: View {
 /// Intestazione di sezione con il pulsante "+" (menu).
 struct SectionHeader<MenuContent: View>: View {
     let title: String
-    let symbol: String
+    let glyph: Glyph
+    let color: SwiftUI.Color
+    let count: Int
     @ViewBuilder var menu: () -> MenuContent
     @State private var hover = false
 
-    init(title: String, symbol: String, @ViewBuilder menu: @escaping () -> MenuContent = { EmptyView() }) {
+    init(title: String, glyph: Glyph, color: SwiftUI.Color = WinPalette.textDim, count: Int, @ViewBuilder menu: @escaping () -> MenuContent = { EmptyView() }) {
         self.title = title
-        self.symbol = symbol
+        self.glyph = glyph
+        self.color = color
+        self.count = count
         self.menu = menu
     }
 
+    /// Come su Windows: glifo colorato, titolo in maiuscolo, numero di elementi.
     var body: some View {
         HStack(spacing: 5) {
-            Text(title)
+            GlyphView(glyph: glyph, color: color, size: 12)
+            Text(title.uppercased()).font(.caption.bold())
             Spacer()
-            if MenuContent.self != EmptyView.self {
+            if MenuContent.self != EmptyView.self && hover {
                 Menu { menu() } label: { Image(systemName: "plus") }
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .opacity(hover ? 1 : 0)
+            } else {
+                Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
             }
         }
         .contentShape(Rectangle())
@@ -424,9 +431,7 @@ struct FolderRow: View {
         let n = model.connections.filter { normGroup($0.group) == folder.path || normGroup($0.group).hasPrefix(folder.path + "/") }.count
         let open = model.connections.contains { (normGroup($0.group) == folder.path || normGroup($0.group).hasPrefix(folder.path + "/")) && model.openCount($0.id) > 0 }
         HStack(spacing: 7) {
-            Image(systemName: sfSymbol(forIcon: folder.icon).map { NSImage(systemSymbolName: $0 + ".fill", accessibilityDescription: nil) != nil ? $0 + ".fill" : $0 } ?? "folder.fill")
-                .foregroundStyle(Color(hex: folder.color) ?? Color(red: 0.36, green: 0.62, blue: 0.95))
-                .frame(width: 18)
+            GlyphView(glyph: Glyph.icon(folder.icon) ?? .folder, color: WinPalette.hex(folder.color) ?? WinPalette.folder)
             Text(name).lineLimit(1)
             Spacer(minLength: 4)
             if open { Circle().fill(.green).frame(width: 5, height: 5) }
@@ -442,7 +447,7 @@ struct WorkspaceRow: View {
     var body: some View {
         let open = workspace.items.filter { model.openCount($0) > 0 }.count
         HStack(spacing: 7) {
-            Badge(symbol: "square.stack.3d.up.fill", color: .orange)
+            GlyphView(glyph: .grid, color: WinPalette.accent)
             Text(workspace.name).lineLimit(1)
             Spacer(minLength: 4)
             if open > 0 { Circle().fill(.green).frame(width: 5, height: 5) }
@@ -456,7 +461,7 @@ struct GatewayRow: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Badge(symbol: "point.3.connected.trianglepath.dotted", color: .teal)
+            GlyphView(glyph: .network, color: WinPalette.ssh)
             Text(gateway.name).lineLimit(1)
             Text(gateway.host).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 4)
@@ -470,7 +475,7 @@ struct CredentialRow: View {
 
     var body: some View {
         HStack(spacing: 7) {
-            Badge(symbol: cred.source == "1password" ? "lock.shield.fill" : "key.fill", color: cred.source == "1password" ? .blue : .yellow)
+            GlyphView(glyph: cred.source == "1password" ? .onePassword : .key)
             Text(cred.folder.isEmpty ? cred.name : "\(cred.folder) › \(cred.name)").lineLimit(1)
             Spacer(minLength: 4)
             if cred.used_by > 0 { Text("\(cred.used_by)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary) }
@@ -559,7 +564,7 @@ struct TabButton: View {
     var body: some View {
         let active = tab.id == model.activeTab
         let conn = model.conn(tab.connID)
-        let tint = conn.flatMap { Color(hex: $0.color) } ?? conn?.protocol.tint ?? .gray
+        let tint = conn?.glyphColor ?? .gray
         HStack(spacing: 7) {
             if let c = conn { ConnBadge(conn: c, size: 15) }
             Text(tab.title).lineLimit(1)
@@ -618,7 +623,7 @@ struct Dashboard: View {
         let c = conn
         let sessions = model.tabs.filter { $0.connID == c.id }
         VStack(spacing: 0) {
-            DetailHeader(symbol: sfSymbol(forIcon: c.icon) ?? c.protocol.badgeSymbol, color: Color(hex: c.color) ?? c.protocol.tint,
+            DetailHeader(glyph: c.glyph, color: c.glyphColor,
                          title: c.name, subtitle: "\(c.protocol.label)  ·  \(c.address)") {
                 CommandsMenu(conn: c).fixedSize()
                 Button(L("Proprietà", "Properties")) { model.editing = c }

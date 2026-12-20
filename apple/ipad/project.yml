@@ -28,6 +28,7 @@ targets:
     sources:
       - path: Sources
       - path: ../Sources/Omnix/Core.swift
+      - path: ../Sources/Omnix/Icons.swift
     dependencies:
       - package: SwiftTerm
     info:

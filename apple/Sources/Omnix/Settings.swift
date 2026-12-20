@@ -33,7 +33,7 @@ struct CredentialDetail: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            DetailHeader(symbol: draft.source == "1password" ? "lock.shield.fill" : "key.fill", color: draft.source == "1password" ? .blue : .yellow,
+            DetailHeader(glyph: draft.source == "1password" ? .onePassword : .key, color: WinPalette.textDim,
                          title: draft.name, subtitle: L("Profilo di credenziali", "Credential profile") + (cred.summary.isEmpty ? "" : "  ·  " + cred.summary))
             Form {
                 Section {

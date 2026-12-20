@@ -249,18 +249,18 @@ struct PadRoot: View {
                         }
                     }
                     if !model.favorites.isEmpty {
-                        Section(L("Preferiti", "Favorites")) {
+                        Section {
                             ForEach(model.favorites) { ConnLine(conn: $0).tag($0.id) }
-                        }
+                        } header: { PadSectionHeader(title: L("Preferiti", "Favorites"), glyph: .starFill, color: WinPalette.star, count: model.favorites.count) }
                     }
-                    Section(L("Connessioni", "Connections")) {
+                    Section {
                         FolderTree(parent: "", deleting: $deleting)
                         if model.connections.isEmpty {
                             Text(L("Nessuna connessione. Creane una con +, oppure scegli in Impostazioni la cartella dei dati condivisa con il Mac o con Windows.",
                                    "No connections. Create one with +, or choose in Settings the data folder shared with the Mac or Windows."))
                                 .font(.callout).foregroundStyle(.secondary)
                         }
-                    }
+                    } header: { PadSectionHeader(title: L("Connessioni", "Connections"), glyph: .globe, count: model.connections.count) }
                 }
             }
             .navigationTitle("Omnix")
@@ -354,7 +354,10 @@ struct FolderTree: View {
             DisclosureGroup {
                 FolderTree(parent: f, deleting: $deleting)
             } label: {
-                Label(String(f.split(separator: "/").last ?? ""), systemImage: "folder")
+                Label { Text(String(f.split(separator: "/").last ?? "")) } icon: {
+                    GlyphView(glyph: Glyph.icon(model.library.folders?.first { $0.path == f }?.icon) ?? .folder,
+                              color: WinPalette.hex(model.library.folders?.first { $0.path == f }?.color) ?? WinPalette.folder)
+                }
                     .contextMenu {
                         Button { model.editing = EditTarget(connID: 0, folder: f, proto: .ssh) } label: { Label(L("Nuova connessione qui", "New connection here"), systemImage: "plus") }
                         Button { model.newFolder(in: f) } label: { Label(L("Nuova sottocartella", "New subfolder"), systemImage: "folder.badge.plus") }
@@ -374,10 +377,7 @@ struct ConnLine: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: sfSymbol(forIcon: conn.icon) ?? conn.protocol.symbol)
-                .foregroundStyle(.white)
-                .frame(width: 26, height: 26)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color(hexString: conn.color) ?? conn.protocol.tint))
+            GlyphView(glyph: conn.glyph, color: conn.glyphColor, size: 20)
             VStack(alignment: .leading) {
                 Text(conn.name)
                 Text(showPath && !conn.group.isEmpty ? "\(conn.group.replacingOccurrences(of: "/", with: " › ")) · \(conn.address)" : conn.address)
@@ -404,17 +404,6 @@ struct ConnLine: View {
     }
 }
 
-extension Proto {
-    var tint: Color {
-        switch self {
-        case .rdp: .blue
-        case .ssh: .teal
-        case .vnc: .purple
-        case .local: .gray
-        }
-    }
-}
-
 struct ConnDetail: View {
     @EnvironmentObject var model: PadModel
     let conn: Conn
@@ -423,7 +412,7 @@ struct ConnDetail: View {
         Form {
             Section {
                 HStack(spacing: 14) {
-                    Image(systemName: conn.protocol.symbol).font(.largeTitle).foregroundStyle(conn.protocol.tint)
+                    GlyphView(glyph: conn.glyph, color: conn.glyphColor, size: 34)
                     VStack(alignment: .leading) {
                         Text(conn.name).font(.title2.bold())
                         Text("\(conn.protocol.label) · \(conn.address)").foregroundStyle(.secondary)
@@ -474,5 +463,22 @@ extension Color {
 
     init(rgb: UInt32) {
         self.init(red: Double((rgb >> 16) & 0xFF) / 255, green: Double((rgb >> 8) & 0xFF) / 255, blue: Double(rgb & 0xFF) / 255)
+    }
+}
+
+/// Intestazione di sezione come su Windows: glifo colorato, titolo in maiuscolo, numero.
+struct PadSectionHeader: View {
+    let title: String
+    let glyph: Glyph
+    var color: Color = WinPalette.textDim
+    let count: Int
+
+    var body: some View {
+        HStack(spacing: 6) {
+            GlyphView(glyph: glyph, color: color, size: 13)
+            Text(title.uppercased()).font(.caption.bold())
+            Spacer()
+            Text("\(count)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+        }
     }
 }

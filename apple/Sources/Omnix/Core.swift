@@ -13,14 +13,8 @@ enum Proto: String, Codable, CaseIterable, Identifiable {
         case .local: L("Locale", "Local")
         }
     }
-    var symbol: String {
-        switch self {
-        case .rdp: "display"
-        case .ssh: "terminal"
-        case .vnc: "rectangle.on.rectangle"
-        case .local: "apple.terminal"
-        }
-    }
+    /// Simbolo per i menu: lo stesso glifo dell'app Windows.
+    var symbol: String { glyph.menuSymbol }
     var defaultPort: Int {
         switch self {
         case .rdp: 3389
@@ -294,30 +288,8 @@ struct Meta: Codable {
     }
 }
 
-/// Icone di Omnix (chiavi di omnix_core::look::ICONS) → simboli SF.
-func sfSymbol(forIcon key: String?) -> String? {
-    switch key ?? "" {
-    case "monitor": "display"
-    case "terminal": "terminal"
-    case "server": "server.rack"
-    case "database": "cylinder.split.1x2"
-    case "network": "network"
-    case "cloud": "cloud"
-    case "vmware": "cube"
-    case "globe": "globe"
-    case "home": "house"
-    case "work": "briefcase"
-    case "people": "person.2"
-    case "lightning": "bolt"
-    case "lab": "flask"
-    case "shield": "shield"
-    case "key": "key"
-    case "star": "star"
-    case "warning": "exclamationmark.triangle"
-    case "folder": "folder"
-    default: nil
-    }
-}
+/// Icone di Omnix (chiavi di omnix_core::look::ICONS) → simbolo SF del glifo di Windows (menu).
+func sfSymbol(forIcon key: String?) -> String? { Glyph.icon(key)?.menuSymbol }
 
 struct CoreError: LocalizedError {
     let message: String

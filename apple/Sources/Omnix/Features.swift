@@ -539,7 +539,7 @@ struct QuickPalette: View {
                 if model.openCount(c.id) > 0 { Circle().fill(.green).frame(width: 7, height: 7) }
                 Text(c.protocol.label).font(.caption).foregroundStyle(selected ? .white.opacity(0.8) : .secondary)
             case .workspace(let w):
-                Badge(symbol: "square.stack.3d.up.fill", color: .orange, size: 22)
+                GlyphView(glyph: .grid, color: WinPalette.accent, size: 20)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(w.name)
                     Text(L("Spazio di lavoro · \(w.items.count) connessioni", "Workspace · \(w.items.count) connections"))
@@ -547,7 +547,7 @@ struct QuickPalette: View {
                 }
                 Spacer()
             case .quick(let t):
-                Badge(symbol: "bolt.fill", color: .pink, size: 22)
+                GlyphView(glyph: .bolt, color: WinPalette.accent, size: 20)
                 Text(L("Connetti al volo a «\(t)»", "Quick connect to \"\(t)\""))
                 Spacer()
             }
@@ -620,7 +620,7 @@ struct GatewayDetail: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            DetailHeader(symbol: "point.3.connected.trianglepath.dotted", color: .teal, title: g.name.isEmpty ? g.host : g.name,
+            DetailHeader(glyph: .network, color: WinPalette.ssh, title: g.name.isEmpty ? g.host : g.name,
                          subtitle: L("Gateway SSH", "SSH gateway") + (gateway.route.isEmpty ? "" : "  ·  " + gateway.route))
             Form {
                 Section {
@@ -695,14 +695,14 @@ struct GatewayDetail: View {
 
 /// Intestazione dei pannelli: icona grande, titolo, sottotitolo.
 struct DetailHeader<Trailing: View>: View {
-    let symbol: String
-    let color: Color
+    let glyph: Glyph
+    let color: SwiftUI.Color
     let title: String
     let subtitle: String
     @ViewBuilder var trailing: () -> Trailing
 
-    init(symbol: String, color: Color, title: String, subtitle: String, @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
-        self.symbol = symbol
+    init(glyph: Glyph, color: SwiftUI.Color, title: String, subtitle: String, @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
+        self.glyph = glyph
         self.color = color
         self.title = title
         self.subtitle = subtitle
@@ -711,7 +711,7 @@ struct DetailHeader<Trailing: View>: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Badge(symbol: symbol, color: color, size: 44)
+            GlyphView(glyph: glyph, color: color, size: 34)
             VStack(alignment: .leading, spacing: 3) {
                 Text(title).font(.title2.bold()).lineLimit(1)
                 Text(subtitle).foregroundStyle(.secondary).lineLimit(1)
@@ -786,7 +786,7 @@ struct FolderDashboard: View {
         let conns = model.connections.filter { normGroup($0.group) == path || normGroup($0.group).hasPrefix(path + "/") }
         let f = model.library.folders?.first { $0.path == path }
         VStack(spacing: 0) {
-            DetailHeader(symbol: sfSymbol(forIcon: f?.icon) ?? "folder.fill", color: Color(hex: f?.color) ?? .accentColor, title: folderName(path),
+            DetailHeader(glyph: Glyph.icon(f?.icon) ?? .folderOpen, color: WinPalette.hex(f?.color) ?? WinPalette.folder, title: folderName(path),
                          subtitle: parentFolder(path).isEmpty ? L("Cartella", "Folder") : parentFolder(path).replacingOccurrences(of: "/", with: " › ")) {
                 Button { model.openAll(conns) } label: { Label(L("Connetti tutte", "Connect all"), systemImage: "play.fill") }
                     .disabled(conns.isEmpty)
@@ -814,7 +814,7 @@ struct WorkspaceDashboard: View {
     var body: some View {
         let conns = workspace.items.compactMap { model.conn($0) }
         VStack(spacing: 0) {
-            DetailHeader(symbol: "square.stack.3d.up.fill", color: .orange, title: workspace.name,
+            DetailHeader(glyph: .grid, color: WinPalette.accent, title: workspace.name,
                          subtitle: L("Spazio di lavoro · \(conns.count) connessioni", "Workspace · \(conns.count) connections")) {
                 Button { model.openWorkspace(workspace) } label: { Label(L("Apri", "Open"), systemImage: "play.fill") }
                     .keyboardShortcut(.defaultAction).disabled(conns.isEmpty)
@@ -883,7 +883,7 @@ struct HomeDashboard: View {
                             ForEach(model.workspaces) { w in
                                 Button { model.openWorkspace(w) } label: {
                                     HStack(spacing: 10) {
-                                        Badge(symbol: "square.stack.3d.up.fill", color: .orange, size: 30)
+                                        GlyphView(glyph: .grid, color: WinPalette.accent, size: 26)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(w.name).lineLimit(1)
                                             Text(L("\(w.items.count) connessioni", "\(w.items.count) connections")).font(.caption).foregroundStyle(.secondary)
@@ -952,7 +952,7 @@ struct HomeDashboard: View {
 /// Icona quadrata colorata con il simbolo bianco (come le icone dei tipi di connessione).
 struct Badge: View {
     let symbol: String
-    let color: Color
+    let color: SwiftUI.Color
     var size: CGFloat = 18
 
     var body: some View {
@@ -964,36 +964,12 @@ struct Badge: View {
     }
 }
 
-extension Proto {
-    /// Colore del tipo di connessione (quando la connessione non ne ha uno suo).
-    var tint: Color {
-        switch self {
-        case .rdp: Color(red: 0.16, green: 0.47, blue: 0.95)
-        case .ssh: Color(red: 0.22, green: 0.25, blue: 0.30)
-        case .vnc: Color(red: 0.55, green: 0.33, blue: 0.85)
-        case .local: Color(red: 0.42, green: 0.45, blue: 0.50)
-        }
-    }
-}
-
 struct ConnBadge: View {
     let conn: Conn
-    var size: CGFloat = 18
+    var size: CGFloat = 15
 
     var body: some View {
-        Badge(symbol: sfSymbol(forIcon: conn.icon).map { NSImage(systemSymbolName: $0 + ".fill", accessibilityDescription: nil) != nil ? $0 + ".fill" : $0 }
-              ?? conn.protocol.badgeSymbol,
-              color: Color(hex: conn.color) ?? conn.protocol.tint, size: size)
+        GlyphView(glyph: conn.glyph, color: conn.glyphColor, size: size)
     }
 }
 
-extension Proto {
-    var badgeSymbol: String {
-        switch self {
-        case .rdp: "display"
-        case .ssh: "chevron.left.forwardslash.chevron.right"
-        case .vnc: "rectangle.on.rectangle"
-        case .local: "terminal.fill"
-        }
-    }
-}
