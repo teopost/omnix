@@ -25,6 +25,22 @@ pub fn local_time_hms() -> (u16, u16, u16) {
     }
 }
 
+/// Data e ora locali "gg/mm/aaaa hh:mm" (ultima sincronizzazione, ecc.).
+pub fn now_label() -> String {
+    #[cfg(windows)]
+    {
+        let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!("{:02}/{:02}/{} {:02}:{:02}", t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute)
+    }
+    #[cfg(not(windows))]
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        format!("{:02}/{:02}/{} {:02}:{:02}", tm.tm_mday, tm.tm_mon + 1, tm.tm_year + 1900, tm.tm_hour, tm.tm_min)
+    }
+}
+
 /// Cartella di Omnix su questo computer: dati (se non se ne sceglie un'altra), cache e registri.
 /// - Windows: `%APPDATA%\Omnix`
 /// - macOS / iPadOS: `~/Library/Application Support/Omnix` (sull'iPad, nel contenitore dell'app)

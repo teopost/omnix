@@ -114,6 +114,40 @@ fn adapt(template: &str) -> String {
     template.replace("ping -t ", "ping ")
 }
 
+/// Sincronizza una sorgente vCenter (rete: può durare). Aggiorna esito e data.
+fn vc_sync(id: u64) -> Result<Value, String> {
+    let store = load()?;
+    let src = store.vcenters.iter().find(|v| v.id == id).cloned().ok_or_else(|| t!("Sorgente vCenter non trovata.", "vCenter source not found.").to_string())?;
+    let cred = store.credential(src.credential).cloned().ok_or_else(|| {
+        tf!("vCenter «{}»: nessun profilo di credenziali impostato.", "vCenter \"{}\": no credential profile set.", src.name)
+    })?;
+    drop(store);
+    let result = omnix_core::vcenter::fetch(&src, &cred);
+    // Si rilegge: nel frattempo i dati possono essere cambiati.
+    let mut store = load()?;
+    let out = match result {
+        Ok(vms) => {
+            let st = omnix_core::vcenter::apply(&mut store, &src, &vms);
+            let summary = st.summary();
+            if let Some(v) = store.vcenters.iter_mut().find(|v| v.id == id) {
+                v.last_sync = omnix_core::platform::now_label();
+                v.last_result = summary.clone();
+            }
+            save(&store)?;
+            Ok(json!({ "summary": tf!("vCenter «{}» sincronizzato: {} VM, {}", "vCenter \"{}\" synced: {} VMs, {}", src.name, vms.len() - st.skipped, summary) }))
+        }
+        Err(e) => {
+            if let Some(v) = store.vcenters.iter_mut().find(|v| v.id == id) {
+                v.last_sync = omnix_core::platform::now_label();
+                v.last_result = tf!("errore: {e}", "error: {e}");
+            }
+            let _ = store.save();
+            Err(tf!("Sincronizzazione di «{}» non riuscita: {e}", "Sync of \"{}\" failed: {e}", src.name))
+        }
+    };
+    out
+}
+
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -126,6 +160,9 @@ fn act(v: &Value) -> Result<Value, String> {
         let f = dir.join("connections.json");
         let readable = std::fs::read(&f).ok().map(|b| serde_json::from_slice::<Store>(&b).is_ok());
         return Ok(json!({ "exists": f.exists(), "readable": readable.unwrap_or(false), "current": Store::path().display().to_string() }));
+    }
+    if op == "vc.sync" {
+        return vc_sync(u(v, "id"));
     }
     let mut store = load()?;
     Ok(match op {
@@ -435,6 +472,132 @@ fn act(v: &Value) -> Result<Value, String> {
             store.upsert(c);
             save(&store)?;
             json!({ "id": id })
+        }
+        // ---------------------------------------------------------------- regole
+        "rules.list" => {
+            use omnix_core::rules;
+            let mut fields: Vec<Value> = rules::FIELDS.iter().map(|(k, _)| json!({ "key": k, "label": rules::field_label(k) })).collect();
+            for a in rules::known_attributes(&store.connections) {
+                let k = format!("{}{a}", rules::ATTR_PREFIX);
+                fields.push(json!({ "key": k, "label": rules::field_label(&k) }));
+            }
+            json!({
+                "rules": store.rules.iter().map(|r| {
+                    let mut x = serde_json::to_value(r).unwrap_or(Value::Null);
+                    x["title"] = json!(r.title());
+                    x["matches"] = json!(store.connections.iter().filter(|c| r.matches(c)).count());
+                    x
+                }).collect::<Vec<_>>(),
+                "fields": fields,
+                "ops": rules::Op::ALL.iter().map(|o| json!({ "key": o, "label": o.label(), "needs_value": o.needs_value() })).collect::<Vec<_>>(),
+            })
+        }
+        "rules.values" => {
+            let vals = omnix_core::rules::known_values(&store.connections, s(v, "field"));
+            json!({ "values": vals.into_iter().take(60).map(|(v, n)| json!({ "value": v, "count": n })).collect::<Vec<_>>() })
+        }
+        // Connessioni a cui si applica una regola (anteprima nell'editor).
+        "rules.preview" => {
+            let r: omnix_core::rules::Rule = serde_json::from_value(v.get("rule").cloned().unwrap_or(json!({}))).map_err(|e| e.to_string())?;
+            let hits: Vec<String> = store.connections.iter().filter(|c| r.matches(c)).map(|c| c.display_name()).collect();
+            json!({ "count": hits.len(), "names": hits.into_iter().take(12).collect::<Vec<_>>(), "title": r.title() })
+        }
+        "rules.save" => {
+            let mut list: Vec<omnix_core::rules::Rule> = serde_json::from_value(v.get("rules").cloned().unwrap_or(json!([]))).map_err(|e| e.to_string())?;
+            for r in &mut list {
+                if r.id == 0 {
+                    r.id = store.alloc_id();
+                }
+            }
+            store.rules = list;
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // ---------------------------------------------------------------- vCenter
+        "vc.list" => json!({
+            "sources": store.vcenters.iter().map(|s| {
+                let mut x = serde_json::to_value(s).unwrap_or(Value::Null);
+                x["count"] = json!(store.connections.iter().filter(|c| c.source.starts_with(&format!("vc:{}:", s.id))).count());
+                x
+            }).collect::<Vec<_>>(),
+            "group_by": omnix_core::vcenter::GroupBy::ALL.iter().map(|g| json!({ "key": g, "label": g.label() })).collect::<Vec<_>>(),
+            "missing": omnix_core::vcenter::MissingAttr::ALL.iter().map(|g| json!({ "key": g, "label": g.label() })).collect::<Vec<_>>(),
+        }),
+        "vc.save" => {
+            let id = u(v, "id");
+            let mut src = if id == 0 { omnix_core::vcenter::VcenterSource { id: store.alloc_id(), ..Default::default() } } else {
+                store.vcenters.iter().find(|x| x.id == id).cloned().ok_or_else(|| t!("Sorgente vCenter non trovata.", "vCenter source not found.").to_string())?
+            };
+            src = merge(&src, v)?;
+            if src.url.trim().is_empty() {
+                return Err(t!("Indica l'indirizzo del vCenter.", "Enter the vCenter address.").into());
+            }
+            let id = src.id;
+            match store.vcenters.iter_mut().find(|x| x.id == id) {
+                Some(x) => *x = src,
+                None => store.vcenters.push(src),
+            }
+            save(&store)?;
+            json!({ "id": id })
+        }
+        // keep = le connessioni importate restano (diventano manuali); altrimenti si eliminano.
+        "vc.delete" => {
+            let id = u(v, "id");
+            let keep = v.get("keep").and_then(Value::as_bool).unwrap_or(true);
+            let prefix = format!("vc:{id}:");
+            let ids: Vec<u64> = store.connections.iter().filter(|c| c.source.starts_with(&prefix)).map(|c| c.id).collect();
+            for cid in ids {
+                if !keep {
+                    store.remove(cid);
+                } else if let Some(c) = store.connections.iter_mut().find(|c| c.id == cid) {
+                    c.source.clear();
+                }
+            }
+            store.vcenters.retain(|x| x.id != id);
+            save(&store)?;
+            json!({ "ok": true })
+        }
+        // Custom attribute del vCenter (per il raggruppamento): richiede la rete.
+        "vc.attributes" => {
+            let src = store.vcenters.iter().find(|x| x.id == u(v, "id")).cloned().ok_or_else(|| t!("Salva prima la sorgente.", "Save the source first.").to_string())?;
+            let cred = store.credential(src.credential).cloned().ok_or_else(|| t!("Scegli un profilo di credenziali.", "Choose a credential profile.").to_string())?;
+            json!({ "attributes": omnix_core::vcenter::list_attributes(&src, &cred)? })
+        }
+        "vc.auto" => json!({ "ids": store.vcenters.iter().filter(|v| v.sync_on_start).map(|v| v.id).collect::<Vec<_>>() }),
+        // ---------------------------------------------------------------- importazione
+        "import.csv" => {
+            let list = omnix_core::import::import_csv(s(v, "path"))?;
+            let n = omnix_core::import::merge_csv(&mut store, list);
+            save(&store)?;
+            json!({ "message": tf!("Importate {n} connessioni.", "Imported {n} connections.") })
+        }
+        "import.rdm.check" => {
+            let r = omnix_core::import::import_rdm(s(v, "path"), "RDM")?;
+            json!({ "with_password": r.with_password, "connections": r.connections.len(), "credentials": r.credentials.len() })
+        }
+        "import.rdm" => {
+            let mut r = omnix_core::import::import_rdm(s(v, "path"), "RDM")?;
+            let csv = s(v, "csv");
+            let matched = if csv.is_empty() { None } else { Some(omnix_core::import::apply_rdm_csv(&mut r, csv)?) };
+            let (with_pw, skipped) = (r.with_password, r.skipped.clone());
+            let m = omnix_core::import::merge_rdm(&mut store, r);
+            save(&store)?;
+            json!({ "message": m.message(with_pw, &skipped, matched.as_ref(), t!("Portachiavi", "Keychain")), "added": m.added })
+        }
+        // ---------------------------------------------------------------- aspetto del terminale
+        "term.get" => {
+            use omnix_core::termstyle;
+            json!({
+                "style": store.terminal,
+                "schemes": termstyle::SCHEMES.iter().map(|sc| json!({
+                    "name": sc.name, "label": sc.label(), "fg": sc.fg, "bg": sc.bg, "cursor": sc.cursor, "ansi": sc.ansi,
+                })).collect::<Vec<_>>(),
+            })
+        }
+        "term.set" => {
+            store.terminal = merge(&store.terminal, v.get("style").unwrap_or(&json!({})))?;
+            save(&store)?;
+            json!({ "ok": true })
         }
         // Cartella aperta/chiusa nell'albero (condiviso con Windows: ui.collapsed).
         "ui.collapse" => {

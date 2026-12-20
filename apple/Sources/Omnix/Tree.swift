@@ -4,10 +4,6 @@
 import AppKit
 import SwiftUI
 
-/// "A / B//C/" → "A/B/C".
-func normGroup(_ g: String) -> String {
-    g.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: "/")
-}
 
 func parentFolder(_ p: String) -> String {
     guard let i = p.lastIndex(of: "/") else { return "" }

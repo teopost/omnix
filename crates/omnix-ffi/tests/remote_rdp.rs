@@ -15,9 +15,17 @@ use omnix_ffi::*;
 use serde_json::Value;
 
 static EVENTS: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+/// Sessione aperta, per rispondere alla domanda sul certificato.
+static HANDLE: std::sync::atomic::AtomicPtr<OmnixRemoteOpaque> = std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+type OmnixRemoteOpaque = omnix_ffi::Remote;
 
 extern "C" fn on_event(_ctx: *mut c_void, ev: i32, text: *const c_char) {
     let s = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+    if ev == 10 {
+        // Certificato autofirmato: accettato e ricordato (la seconda volta non deve chiedere).
+        let h = HANDLE.load(std::sync::atomic::Ordering::SeqCst) as usize;
+        std::thread::spawn(move || omnix_remote_cert(h as *mut omnix_ffi::Remote, true, true));
+    }
     if ev != 2 {
         eprintln!("evento {ev}: {s}");
     }
@@ -69,12 +77,14 @@ fn rdp_session() {
     // Senza password: la chiede.
     let spec = CString::new(format!(r#"{{"id":{id},"width":1280,"height":800,"scale":100}}"#)).unwrap();
     let h = omnix_remote_open(spec.as_ptr(), on_event, std::ptr::null_mut());
+    HANDLE.store(h, std::sync::atomic::Ordering::SeqCst);
     assert!(wait_event(7, 10).is_some(), "NEED_LOGIN atteso");
     omnix_remote_close(h);
     EVENTS.lock().unwrap().clear();
 
     let spec = CString::new(format!(r#"{{"id":{id},"password":"{pw}","width":1280,"height":800,"scale":100,"keyboard_layout":1033}}"#)).unwrap();
     let h = omnix_remote_open(spec.as_ptr(), on_event, std::ptr::null_mut());
+    HANDLE.store(h, std::sync::atomic::Ordering::SeqCst);
     wait_event(1, 30).expect("CONNECTED");
     wait_event(2, 30).expect("FRAME");
     let (mut w, mut hh) = (0u32, 0u32);
@@ -104,6 +114,16 @@ fn rdp_session() {
     let _ = std::fs::write(home.with_extension("bgra"), &buf);
     assert!(!EVENTS.lock().unwrap().iter().any(|(e, _)| *e == 3), "sessione chiusa");
 
+    omnix_remote_close(h);
+    let asked = EVENTS.lock().unwrap().iter().filter(|(e, _)| *e == 10).count();
+    eprintln!("domande sul certificato: {asked}");
+
+    // Di nuovo: il certificato è ricordato, nessuna domanda.
+    EVENTS.lock().unwrap().clear();
+    let h = omnix_remote_open(spec.as_ptr(), on_event, std::ptr::null_mut());
+    HANDLE.store(h, std::sync::atomic::Ordering::SeqCst);
+    wait_event(1, 30).expect("CONNECTED la seconda volta");
+    assert!(!EVENTS.lock().unwrap().iter().any(|(e, _)| *e == 10), "certificato già ricordato: niente domanda");
     omnix_remote_close(h);
     call(omnix_delete_connection(id));
     let _ = std::fs::remove_dir_all(&home);

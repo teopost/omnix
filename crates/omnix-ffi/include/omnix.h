@@ -61,6 +61,7 @@ enum {
     OMNIX_EV_NEED_LOGIN = 7,     /* servono utente e password (RDP, Apple ARD) */
     OMNIX_EV_WRONG_LOGIN = 8,
     OMNIX_EV_STATUS = 9,         /* text = stato (connessione, riconnessione) */
+    OMNIX_EV_CERT = 10,          /* text = JSON {host, fingerprint, reason, changed}: rispondere con omnix_remote_cert */
 };
 
 typedef struct OmnixRemote OmnixRemote;
@@ -89,5 +90,9 @@ void omnix_remote_paste(OmnixRemote *h, const char *text);
 /* Dimensione della vista in pixel e scala in percentuale (RDP). */
 void omnix_remote_resize(OmnixRemote *h, uint32_t w, uint32_t hh, uint32_t scale);
 void omnix_remote_ctrl_alt_del(OmnixRemote *h);
+/* Risposta alla domanda sul certificato del server (RDP). */
+void omnix_remote_cert(OmnixRemote *h, bool accept, bool remember);
+/* Da chiamare spesso sul thread principale: appunti RDP con NSPasteboard. */
+void omnix_remote_poll(OmnixRemote *h);
 
 #endif

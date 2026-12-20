@@ -25,6 +25,7 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
         super.init(connID: connID, title: spec.title ?? "Omnix")
         view.processDelegate = self
         view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        if let s = spec.style { view.apply(s) }
         start()
     }
 
@@ -97,6 +98,7 @@ final class AppModel: ObservableObject {
         reload()
         Self.shared = self
         reopenLastSession()
+        autoSyncVcenter()
         // Omnix --connect "Nome connessione" (come Omnix.exe su Windows).
         let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--connect"), i + 1 < args.count {
@@ -168,7 +170,7 @@ final class AppModel: ObservableObject {
             }
             .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             .map { f in Node(id: "f:" + f.path, name: String(f.path.split(separator: "/").last ?? ""), folder: f, children: children(of: f.path)) }
-            let conns = connections.filter { normGroup($0.group) == path }
+            let conns = connections.filter { normGroup($0.group) == path && $0.hidden != true }
                 .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
                 .map { Node(id: "c:\($0.id)", name: $0.name, conn: $0) }
             // Ordine scelto a mano (come su Windows), poi cartelle e connessioni in ordine alfabetico.
@@ -194,6 +196,7 @@ final class AppModel: ObservableObject {
     var searchResults: [Node] {
         let words = search.lowercased().split(separator: " ")
         return connections.filter { c in
+            if c.hidden_search == true { return false }
             let hay = "\(c.name) \(c.host) \(c.username) \(c.group) \(c.description)".lowercased()
             return words.allSatisfy { hay.contains($0) }
         }

@@ -91,10 +91,13 @@ struct SettingsView: View {
     var body: some View {
         TabView {
             GeneralSettings().tabItem { Label(L("Generale", "General"), systemImage: "gearshape") }
-            CommandsSettings().tabItem { Label(L("Comandi", "Commands"), systemImage: "terminal") }
+            TerminalSettings().tabItem { Label(L("Terminale", "Terminal"), systemImage: "terminal") }
+            CommandsSettings().tabItem { Label(L("Comandi", "Commands"), systemImage: "command") }
+            RulesSettings().tabItem { Label(L("Regole", "Rules"), systemImage: "wand.and.stars") }
+            VcenterSettings().tabItem { Label("vCenter", systemImage: "server.rack") }
         }
         .environmentObject(model)
-        .frame(width: 640, height: 560)
+        .frame(width: 760, height: 600)
     }
 }
 

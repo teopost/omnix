@@ -60,6 +60,22 @@ struct Conn: Codable, Identifiable, Hashable {
     var extra_args: String
     var persist: Persist
     var start_dir: String
+    /// VM di vCenter spenta da nascondere (impostazione della sorgente), anche nella ricerca.
+    var hidden: Bool?
+    var hidden_search: Bool?
+    var vm: VmView?
+    var mac: String?
+}
+
+struct VmView: Codable, Hashable {
+    var vcenter: String
+    var name: String
+    var power: String
+    var on: Bool
+    var os: String
+    var datacenter: String
+    var folder: String
+    var dns: String
 }
 
 struct Folder: Codable, Hashable {
@@ -80,6 +96,19 @@ struct Library: Codable {
     var error: String?
 }
 
+/// Aspetto effettivo di un terminale (da omnix_session: globale + connessione).
+struct TermLook: Codable {
+    var font: String
+    var size: Double
+    var cursor: String
+    var bold_bright: Bool
+    var scrollback: Int
+    var fg: UInt32
+    var bg: UInt32
+    var cursor_color: UInt32
+    var ansi: [UInt32]
+}
+
 struct SessionSpec: Codable {
     var kind: String?
     var title: String?
@@ -91,6 +120,7 @@ struct SessionSpec: Codable {
     var url: String?
     /// Percorso del gateway SSH ("dmz › bastion"), se la connessione passa da uno.
     var via: String?
+    var style: TermLook?
     var error: String?
 }
 
@@ -166,6 +196,11 @@ nonisolated(unsafe) var uiEnglish = !(Locale.preferredLanguages.first ?? "en").h
 
 /// Testo nella lingua corrente, come `t!` in Rust.
 func L(_ it: String, _ en: String) -> String { uiEnglish ? en : it }
+
+/// "A / B//C/" → "A/B/C".
+func normGroup(_ g: String) -> String {
+    g.split(separator: "/").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: "/")
+}
 
 enum Core {
     fileprivate static func take(_ p: UnsafeMutablePointer<CChar>?) -> Data {

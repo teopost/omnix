@@ -28,6 +28,13 @@ struct OmnixApp: App {
                 Divider()
                 Button(L("Ricerca rapida…", "Quick search…")) { model.paletteOpen = true }.keyboardShortcut("k")
             }
+            CommandGroup(after: .importExport) {
+                Menu(L("Importa", "Import")) {
+                    Button(L("Da file CSV…", "From CSV file…")) { model.importCSV() }
+                    Button(L("Da Remote Desktop Manager…", "From Remote Desktop Manager…")) { model.importRDM() }
+                }
+                Button(L("Sincronizza vCenter", "Sync vCenter")) { model.syncAllVcenter() }
+            }
             CommandMenu(L("Sessione", "Session")) {
                 Button(L("Riconnetti", "Reconnect")) { model.reconnect() }.keyboardShortcut("r")
                 Button(L("Chiudi scheda", "Close tab")) {

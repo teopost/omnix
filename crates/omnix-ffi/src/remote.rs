@@ -26,12 +26,18 @@ pub const EV_NEED_LOGIN: i32 = 7;
 pub const EV_WRONG_LOGIN: i32 = 8;
 /// Messaggio di stato (connessione in corso, riconnessione...).
 pub const EV_STATUS: i32 = 9;
+/// Certificato del server da confermare (RDP): JSON {host, fingerprint, reason, changed}.
+/// Si risponde con omnix_remote_cert.
+pub const EV_CERT: i32 = 10;
 
 pub type Callback = extern "C" fn(ctx: *mut c_void, event: i32, text: *const c_char);
 
 /// Stato condiviso tra il thread di rete, l'interfaccia e il protocollo.
 pub struct Shared {
     pub fb: Mutex<Fb>,
+    /// Risposta alla domanda sul certificato: (accettato, da ricordare).
+    pub cert: Mutex<Option<(bool, bool)>>,
+    pub cert_cv: std::sync::Condvar,
     frame_pending: AtomicBool,
     pub stop: AtomicBool,
     cb: Mutex<Option<(Callback, usize)>>,
@@ -52,6 +58,24 @@ impl Shared {
 
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+
+    /// Chiede all'utente se accettare il certificato e aspetta la risposta (al massimo 5
+    /// minuti; chiudendo la sessione = rifiutato).
+    pub fn ask_cert(&self, json: &str) -> (bool, bool) {
+        *self.cert.lock().unwrap() = None;
+        self.emit(EV_CERT, json);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        let mut g = self.cert.lock().unwrap();
+        loop {
+            if let Some(a) = *g {
+                return a;
+            }
+            if self.stopped() || std::time::Instant::now() > deadline {
+                return (false, false);
+            }
+            g = self.cert_cv.wait_timeout(g, std::time::Duration::from_millis(250)).unwrap().0;
+        }
     }
 }
 
@@ -76,6 +100,8 @@ pub trait Backend: Send + Sync {
     fn resize(&self, _w: u32, _h: u32, _scale: u32) {}
     fn ctrl_alt_del(&self);
     fn stop(&self);
+    /// Lavoro da fare sul thread principale (appunti del Mac); chiamato spesso dall'app.
+    fn poll(&self) {}
 }
 
 enum Pressed {
@@ -196,6 +222,8 @@ pub struct OpenSpec {
 fn shared(cb: Callback, ctx: *mut c_void) -> Arc<Shared> {
     Arc::new(Shared {
         fb: Mutex::new(Fb::default()),
+        cert: Mutex::new(None),
+        cert_cv: std::sync::Condvar::new(),
         frame_pending: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         cb: Mutex::new(Some((cb, ctx as usize))),
@@ -317,6 +345,21 @@ pub extern "C" fn omnix_remote_paste(h: *mut Remote, text: *const c_char) {
 #[no_mangle]
 pub extern "C" fn omnix_remote_resize(h: *mut Remote, w: u32, hh: u32, scale: u32) {
     with(h, |r| r.backend.resize(w, hh, scale));
+}
+
+/// Risposta alla domanda sul certificato (EV_CERT).
+#[no_mangle]
+pub extern "C" fn omnix_remote_cert(h: *mut Remote, accept: bool, remember: bool) {
+    with(h, |r| {
+        *r.shared.cert.lock().unwrap() = Some((accept, remember));
+        r.shared.cert_cv.notify_all();
+    });
+}
+
+/// Da chiamare sul thread principale a intervalli brevi (appunti RDP del Mac).
+#[no_mangle]
+pub extern "C" fn omnix_remote_poll(h: *mut Remote) {
+    with(h, |r| r.backend.poll());
 }
 
 #[no_mangle]

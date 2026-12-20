@@ -75,13 +75,16 @@ con chiave corta che xrdp invia. Con Windows e con il server FreeRDP funziona.
 | Password salvate e 1Password via SSH_ASKPASS, conferma chiave host | ✅ |
 | Sessioni persistenti tmux / screen / herdr, launcher herdr e personalizzato | ✅ |
 | Terminale locale (shell dell'utente, cartella di partenza) | ✅ |
-| Regole (risoluzione come su Windows) | ✅ lettura, ❌ editor |
-| RDP integrato (IronRDP): TLS/NLA, RD Gateway, desktop che segue la finestra, Retina, Ctrl+Alt+Canc | ✅ (appunti ❌, certificato del server accettato senza conferma) |
+| Regole: editor con condizioni, valori presenti, anteprima delle connessioni interessate, ordine | ✅ (Impostazioni › Regole) |
+| RDP integrato (IronRDP): TLS/NLA, RD Gateway, desktop che segue la finestra, Retina, Ctrl+Alt+Canc, appunti condivisi (testo, immagini, file), conferma del certificato del server con impronta ricordata | ✅ |
 | VNC integrato (`omnix_core::rfb`, lo stesso di Windows): password VNC, Apple ARD, appunti | ✅ |
 | RDP/VNC con app esterne (Windows App, Condivisione schermo) | ✅ menu contestuale |
 | `Omnix --connect "Nome"` | ✅ |
-| vCenter, importazione CSV/RDM | ❌ interfaccia da fare (logica già in omnix-core) |
-| Aspetto del terminale, aggiornamenti (Sparkle), firma e notarizzazione | ❌ |
+| vCenter: sorgenti, raggruppamento, sincronizzazione (anche all'avvio), VM spente nascoste | ✅ (Impostazioni › vCenter, File › Sincronizza vCenter) |
+| Importazione da CSV e da Remote Desktop Manager (password dal CSV, che poi si può cestinare) | ✅ (File › Importa) |
+| Aspetto del terminale: schema di colori, font, dimensione, cursore, cronologia; anche per singola connessione | ✅ (Impostazioni › Terminale) |
+| Firma ad-hoc | ✅ (build-app.sh) |
+| Firma Developer ID e notarizzazione, aggiornamenti (Sparkle) | ❌ servono un account Apple Developer e un certificato Developer ID |
 
 ### Prova dei gateway
 
@@ -93,3 +96,23 @@ una chiave: per esempio un container OpenSSH e, nella stessa rete Docker, il ser
 
 Su macOS il file di configurazione dei gateway va in una cartella senza spazi (la cartella
 temporanea): ssh ripete il percorso di `-F` senza virgolette nel ProxyCommand dei salti.
+
+## iPad
+
+`apple/ipad/` contiene l'app per iPad (SwiftUI e UIKit), che usa la stessa libreria Rust
+compilata per iOS e condivide `Core.swift` con l'app Mac.
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+brew install xcodegen
+./apple/ipad/build-ipad.sh run      # simulatore
+./apple/ipad/build-ipad.sh device   # iPad vero (team di firma da scegliere in Xcode)
+```
+
+| Funzione | Stato |
+|---|---|
+| Connessioni (stesso file `connections.json`): cartelle, preferiti, ricerca, dettagli | ✅ |
+| RDP e VNC integrati: tocco (tocco = clic, pressione lunga = tasto destro, un dito = trascina, due dita = scorri), mouse e trackpad, tastiera fisica e a schermo, Ctrl+Alt+Canc, incolla | ✅ |
+| Credenziali richieste e salvate nel Portachiavi, conferma del certificato RDP | ✅ |
+| SSH | ❌ l'iPad non può avviare `ssh`: serve un client SSH integrato (per esempio russh in omnix-ffi) e un terminale (SwiftTerm per iOS) |
+| Modifica delle connessioni, cartella dei dati condivisa (iCloud Drive / File) | ❌ |

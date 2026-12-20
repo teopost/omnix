@@ -7338,122 +7338,13 @@ shell working directory:s:{}
             }
         }
 
-        // Voci credenziali di RDM -> profili (riusati se esiste già uno uguale).
-        let mut profile_of: HashMap<String, u64> = HashMap::new();
-        let (mut new_profiles, mut profile_pw) = (0usize, 0usize);
-        for rc in &r.credentials {
-            let existing = self.store.credentials.iter().find(|c| {
-                c.name.eq_ignore_ascii_case(&rc.name) && c.username.eq_ignore_ascii_case(&rc.username) && c.domain.eq_ignore_ascii_case(&rc.domain)
-            });
-            let cred = match existing {
-                Some(c) => c.clone(),
-                None => {
-                    let c = crate::creds::Credential {
-                        id: self.store.alloc_id(),
-                        name: rc.name.clone(),
-                        username: rc.username.clone(),
-                        domain: rc.domain.clone(),
-                        ..Default::default()
-                    };
-                    self.store.credentials.push(c.clone());
-                    new_profiles += 1;
-                    c
-                }
-            };
-            if let Some(pw) = &rc.password {
-                if cred.source == crate::creds::CredSource::Local && cred.local_password().as_deref() != Some(pw.as_str()) {
-                    cred.set_local_password(Some(pw));
-                    profile_pw += 1;
-                }
-            }
-            profile_of.insert(rc.id.clone(), cred.id);
-        }
-
-        let key = |c: &Connection| (c.protocol == Protocol::Rdp, c.name.to_lowercase(), c.host.to_lowercase(), c.effective_port());
-        let mut have: HashMap<_, u64> = self.store.connections.iter().map(|c| (key(c), c.id)).collect();
-        let (mut added, mut dup, mut rdp, mut conn_pw, mut linked, mut updated) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        for rc in r.connections {
-            let profile = rc.cred_ref.as_ref().and_then(|id| profile_of.get(id)).copied();
-            if let Some(&id) = have.get(&key(&rc.conn)) {
-                // Già presente: si completano password e profilo, senza toccare scelte fatte a mano.
-                dup += 1;
-                let Some(c) = self.store.connections.iter_mut().find(|c| c.id == id) else { continue };
-                let mut changed = false;
-                if let Some(pw) = &rc.password {
-                    if c.password().is_none() {
-                        c.set_password(Some(pw));
-                        conn_pw += 1;
-                        changed = true;
-                    }
-                }
-                if let Some(pid) = profile {
-                    if !c.credential_manual && c.op_link.is_none() {
-                        c.credential = pid;
-                        c.credential_manual = true;
-                        linked += 1;
-                        changed = true;
-                    }
-                }
-                updated += changed as usize;
-                continue;
-            }
-            let mut c = rc.conn;
-            c.id = self.store.alloc_id();
-            if let Some(pid) = profile {
-                c.credential = pid;
-                c.credential_manual = true;
-                linked += 1;
-            }
-            if let Some(pw) = &rc.password {
-                c.set_password(Some(pw));
-                conn_pw += 1;
-            }
-            rdp += (c.protocol == Protocol::Rdp) as usize;
-            have.insert(key(&c), c.id);
-            self.store.upsert(c);
-            added += 1;
-        }
-        if added + updated + new_profiles + profile_pw > 0 {
+        let (with_pw, skipped) = (r.with_password, r.skipped.clone());
+        let m = crate::import::merge_rdm(&mut self.store, r);
+        if m.added + m.updated + m.new_profiles + m.profile_passwords > 0 {
             self.save();
             self.rebuild_rows();
         }
-
-        let mut msg = if added == 0 {
-            t!("Nessuna connessione nuova da importare.", "No new connections to import.").to_string()
-        } else {
-            tf!(
-                "Importate {added} connessioni ({rdp} RDP, {} SSH) nella cartella «RDM».",
-                "Imported {added} connections ({rdp} RDP, {} SSH) into the \"RDM\" folder.",
-                added - rdp
-            )
-        };
-        if dup > 0 {
-            msg += &tf!("\nGià presenti, non duplicate: {dup} (completate: {updated}).", "\nAlready present, not duplicated: {dup} (completed: {updated}).");
-        }
-        if !r.credentials.is_empty() {
-            msg += &tf!(
-                "\nProfili credenziali dalle voci di RDM: {} ({new_profiles} nuovi), usati da {linked} connessioni.",
-                "\nCredential profiles from RDM entries: {} ({new_profiles} new), used by {linked} connections.",
-                r.credentials.len()
-            );
-        }
-        if csv_path.is_some() {
-            msg += &tf!(
-                "\nPassword salvate nel Gestione credenziali di Windows: {conn_pw} delle connessioni, {profile_pw} dei profili (dal CSV: {} connessioni e {} credenziali abbinate).",
-                "\nPasswords saved in Windows Credential Manager: {conn_pw} for connections, {profile_pw} for profiles (from the CSV: {} connections and {} credentials matched).",
-                matched.connections,
-                matched.credentials
-            );
-        } else if r.with_password > 0 {
-            msg += t!(
-                "\n\nPassword non importate: serve l'export CSV di RDM. Puoi rifare l'importazione con il CSV: le connessioni già importate vengono solo completate.",
-                "\n\nPasswords not imported: the RDM CSV export is needed. You can import again with the CSV: connections already imported are just completed."
-            );
-        }
-        if !r.skipped.is_empty() {
-            let list: Vec<String> = r.skipped.iter().map(|(k, n)| format!("{k} {n}")).collect();
-            msg += &tf!("\nVoci non importate (tipi non gestiti): {}.", "\nEntries not imported (unsupported types): {}.", list.join(", "));
-        }
+        let msg = m.message(with_pw, &skipped, csv_path.as_ref().map(|_| &matched), t!("Gestione credenziali di Windows", "Windows Credential Manager"));
         message_box(self.hwnd, &msg, "Omnix", MB_ICONINFORMATION);
 
         // Il CSV contiene le password in chiaro: meglio non lasciarlo in giro.
@@ -7476,11 +7367,7 @@ shell working directory:s:{}
         };
         match crate::import::import_csv(&path) {
             Ok(list) => {
-                let n = list.len();
-                for mut c in list {
-                    c.id = self.store.alloc_id();
-                    self.store.upsert(c);
-                }
+                let n = crate::import::merge_csv(&mut self.store, list);
                 self.save();
                 self.rebuild_rows();
                 message_box(self.hwnd, &tf!("Importate {n} connessioni.", "Imported {n} connections."), "Omnix", MB_ICONINFORMATION);

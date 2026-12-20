@@ -106,5 +106,48 @@ fn gateways_commands_workspaces_quick() {
     let s = call(omnix_session(id, 1));
     assert!(!s["command"].as_str().unwrap().contains("-J"));
 
+    // Regole: colore e credenziale per dominio, anteprima, effetto sull'elenco.
+    let cred = act(json!({"op":"cred.save","id":0,"name":"ACME admin","username":"administrator"}))["id"].as_u64().unwrap();
+    let web = call(omnix_save_connection(CString::new(json!({"id":0,"protocol":"ssh","name":"web","host":"web.acme.test"}).to_string()).unwrap().as_ptr()))["id"].as_u64().unwrap();
+    let rule = json!({"id":0,"name":"","enabled":true,"any":false,"conds":[{"field":"domain","op":"is","value":"acme.test"}],"credential":cred,"color":"red","icon":"server"});
+    let pv = act(json!({"op":"rules.preview","rule":rule}));
+    assert_eq!(pv["count"], 1);
+    act(json!({"op":"rules.save","rules":[rule]}));
+    let rl = act(json!({"op":"rules.list"}));
+    assert!(rl["rules"][0]["id"].as_u64().unwrap() > 0);
+    assert_eq!(rl["rules"][0]["matches"], 1);
+    assert!(rl["fields"].as_array().unwrap().iter().any(|f| f["key"] == "domain"));
+    let lib = call(omnix_load());
+    let w = lib["connections"].as_array().unwrap().iter().find(|c| c["id"] == web).unwrap();
+    assert_eq!((w["icon"].as_str(), w["credential"].as_str().map(|c| c.starts_with("ACME admin"))), (Some("server"), Some(true)));
+    assert!(w["color"].as_str().unwrap().starts_with('#'));
+    assert_eq!(act(json!({"op":"rules.values","field":"domain"}))["values"][0]["value"], "acme.test");
+
+    // Aspetto del terminale: globale + della connessione, nella sessione.
+    let t = act(json!({"op":"term.get"}));
+    assert!(t["schemes"].as_array().unwrap().len() > 3);
+    let second = t["schemes"][1]["name"].as_str().unwrap().to_string();
+    act(json!({"op":"term.set","style":{"size":15.0,"scheme":second}}));
+    call(omnix_save_connection(CString::new(json!({"id":web,"term":{"size":18.0}}).to_string()).unwrap().as_ptr()));
+    let st = &call(omnix_session(web, 1))["style"];
+    assert_eq!((st["size"].as_f64(), st["ansi"].as_array().map(|a| a.len())), (Some(18.0), Some(16)));
+    assert_eq!(act(json!({"op":"term.get"}))["style"]["scheme"], second.as_str());
+
+    // Importazione CSV.
+    let csv = home.join("in.csv");
+    std::fs::write(&csv, "Name;Host;Protocol;User;Folder\nsrv1;10.1.1.1;RDP;admin;Import\\Sub\nsrv2;10.1.1.2;SSH;root;Import\n").unwrap();
+    let r = act(json!({"op":"import.csv","path":csv}));
+    assert!(r["message"].as_str().unwrap().contains('2'), "{r}");
+    let lib = call(omnix_load());
+    assert!(lib["connections"].as_array().unwrap().iter().any(|c| c["name"] == "srv1" && c["group"] == "Import/Sub"));
+
+    // vCenter: sorgente salvata e tolta (senza rete), connessioni importate mantenute.
+    let vc = act(json!({"op":"vc.save","id":0,"name":"Lab VC","url":"vc.lab.test","credential":cred}))["id"].as_u64().unwrap();
+    let l = act(json!({"op":"vc.list"}));
+    assert_eq!((l["sources"][0]["name"].as_str(), l["sources"][0]["count"].as_u64()), (Some("Lab VC"), Some(0)));
+    assert!(l["group_by"].as_array().unwrap().len() >= 4);
+    act(json!({"op":"vc.delete","id":vc,"keep":true}));
+    assert!(act(json!({"op":"vc.list"}))["sources"].as_array().unwrap().is_empty());
+
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -19,6 +19,70 @@ pub struct Rdp {
     sender: Arc<Mutex<Option<RdpInputSender>>>,
     db: Mutex<Database>,
     buttons: Mutex<u8>,
+    /// Appunti del Mac (NSPasteboard): solo dal thread principale.
+    #[cfg(target_os = "macos")]
+    clip: Mutex<Option<MainThread<ironrdp_cliprdr_native::MacClipboard>>>,
+}
+
+/// Oggetto usato solo dal thread principale (creato, interrogato e rilasciato lì).
+#[cfg(target_os = "macos")]
+struct MainThread<T>(T);
+#[cfg(target_os = "macos")]
+unsafe impl<T> Send for MainThread<T> {}
+
+/// Messaggi degli appunti verso la sessione (il mittente arriva quando parte il client).
+#[derive(Debug)]
+struct ClipProxy(Arc<Mutex<Option<RdpInputSender>>>);
+
+impl ironrdp_cliprdr::backend::ClipboardMessageProxy for ClipProxy {
+    fn send_clipboard_message(&self, message: ironrdp_cliprdr::backend::ClipboardMessage) {
+        if let Some(s) = self.0.lock().unwrap().as_ref() {
+            let _ = s.send_clipboard(message);
+        }
+    }
+}
+
+// ------------------------------------------------------------------ certificati
+
+/// Certificati RDP accettati: host → impronta SHA-256 (per computer, non nel file sincronizzato,
+/// come fa il Desktop remoto di Windows).
+fn known_certs_path() -> std::path::PathBuf {
+    omnix_core::store::Store::local_dir().join("rdp-certificates.json")
+}
+
+fn known_certs() -> std::collections::BTreeMap<String, String> {
+    std::fs::read(known_certs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+fn remember_cert(host: &str, fp: &str) {
+    let mut m = known_certs();
+    m.insert(host.to_lowercase(), fp.to_string());
+    let p = known_certs_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, serde_json::to_vec_pretty(&m).unwrap_or_default());
+}
+
+fn fingerprint(der: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(der).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
+}
+
+/// Il certificato non è valido per il sistema (autofirmato, nome diverso…): si accetta se è
+/// quello già confermato per l'host, altrimenti si chiede all'utente.
+fn cert_check(sh: &Arc<Shared>, host: &str, der: &[u8], reason: &str) -> bool {
+    let fp = fingerprint(der);
+    let known = known_certs().get(&host.to_lowercase()).cloned();
+    if known.as_deref() == Some(fp.as_str()) {
+        return true;
+    }
+    let q = serde_json::json!({ "host": host, "fingerprint": fp, "reason": reason, "changed": known.is_some() });
+    let (ok, remember) = sh.ask_cert(&q.to_string());
+    if ok && remember {
+        remember_cert(host, &fp);
+    }
+    ok
 }
 
 impl Rdp {
@@ -101,26 +165,63 @@ impl Backend for Rdp {
             s.request_close();
         }
     }
+    fn poll(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(c) = self.clip.lock().unwrap().as_mut() {
+            c.0.poll();
+        }
+    }
 }
 
+/// Da chiamare sul thread principale (gli appunti del Mac nascono e vivono lì).
 pub fn start(sh: Arc<Shared>, spec: OpenSpec) -> Rdp {
     let sender = Arc::new(Mutex::new(None));
     let s2 = sender.clone();
+    // Gli appunti del Mac si possono creare solo dal thread principale (l'app); altrove (test)
+    // la sessione resta senza appunti.
+    #[cfg(target_os = "macos")]
+    let main = unsafe { libc::pthread_main_np() } == 1;
+    #[cfg(target_os = "macos")]
+    let (clip, factory) = match main.then(|| ironrdp_cliprdr_native::MacClipboard::new(ClipProxy(sender.clone()))) {
+        Some(Ok(c)) => {
+            let f = c.backend_factory();
+            (Some(MainThread(c)), Some(f))
+        }
+        _ => (None, None),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let factory: Option<Box<dyn ironrdp_cliprdr::backend::CliprdrBackendFactory + Send>> = {
+        let _ = ClipProxy(sender.clone());
+        None
+    };
     std::thread::spawn(move || {
-        if let Err(e) = run(&sh, &s2, spec) {
+        if let Err(e) = run(&sh, &s2, spec, factory) {
             if !sh.stopped() {
                 sh.emit(EV_CLOSED, &e);
             }
         }
     });
-    Rdp { sender, db: Mutex::new(Database::new()), buttons: Mutex::new(0) }
+    Rdp {
+        sender,
+        db: Mutex::new(Database::new()),
+        buttons: Mutex::new(0),
+        #[cfg(target_os = "macos")]
+        clip: Mutex::new(clip),
+    }
 }
 
-fn run(sh: &Arc<Shared>, sender: &Mutex<Option<RdpInputSender>>, spec: OpenSpec) -> Result<(), String> {
+fn run(
+    sh: &Arc<Shared>,
+    sender: &Mutex<Option<RdpInputSender>>,
+    spec: OpenSpec,
+    clipboard: Option<Box<dyn ironrdp_cliprdr::backend::CliprdrBackendFactory + Send>>,
+) -> Result<(), String> {
     let (w, h, scale) = (spec.width, spec.height, spec.scale);
     let layout = spec.keyboard_layout;
     let target = crate::remote_target(&spec)?;
     let mut conn = target.conn.clone();
+    // Nome dell'host per il certificato (anche quando ci si collega al tunnel locale).
+    let cert_host = conn.host.trim().to_string();
     // Gateway SSH: il client si collega al tunnel locale, tenuto aperto finché dura la sessione.
     let _tunnel = match &target.gateway {
         Some(g) => {
@@ -181,6 +282,11 @@ fn run(sh: &Arc<Shared>, sender: &Mutex<Option<RdpInputSender>>, spec: OpenSpec)
         } else {
             ironrdp::pdu::rdp::capability_sets::MajorPlatformType::MACINTOSH
         });
+    // Certificato: valido per il sistema, oppure confermato dall'utente (impronta ricordata).
+    let sh_cert = sh.clone();
+    b = b.with_certificate_validation(ironrdp_tls::CertificateValidation::Strict).with_certificate_validation_callback(Arc::new(
+        move |der: &[u8], _name: &str, reason: &str| cert_check(&sh_cert, &cert_host, der, reason),
+    ));
     let config = b.build().map_err(|e| format!("{e:#}"))?;
 
     if sh.stopped() {
@@ -189,7 +295,10 @@ fn run(sh: &Arc<Shared>, sender: &Mutex<Option<RdpInputSender>>, spec: OpenSpec)
     sh.emit(EV_STATUS, &tf!("Connessione a {}…", "Connecting to {}…", c.address()));
     let rt = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|e| e.to_string())?);
     let (out_tx, mut out_rx) = output_channel(64);
-    let client = RdpClient::new(config, out_tx).with_desktop_updates();
+    let mut client = RdpClient::new(config, out_tx).with_desktop_updates();
+    if let Some(f) = clipboard.filter(|_| c.redirect_clipboard) {
+        client = client.with_cliprdr_backend_factory(f);
+    }
     *sender.lock().unwrap() = Some(client.input_sender());
     if sh.stopped() {
         return Ok(());

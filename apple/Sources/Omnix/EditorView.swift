@@ -34,6 +34,14 @@ struct ConnEdit: Codable {
     var icon = ""
     var favorite = false
     var source = ""
+    /// Aspetto del terminale solo per questa connessione (vuoto = impostazioni generali).
+    var term = TermOverride()
+
+    struct TermOverride: Codable {
+        var scheme = ""
+        var font = ""
+        var size: Double = 0
+    }
 
     init() {}
 
@@ -48,6 +56,7 @@ struct ConnEdit: Codable {
         launcher = v(.launcher, "ssh"); launch = v(.launch, ""); post_commands = v(.post_commands, ""); persist = v(.persist, .none)
         notes = v(.notes, ""); credential = v(.credential, 0); credential_manual = v(.credential_manual, false)
         color = v(.color, ""); icon = v(.icon, ""); favorite = v(.favorite, false); source = v(.source, "")
+        term = v(.term, TermOverride())
     }
 
     var synced: Bool { !source.isEmpty }
@@ -81,6 +90,9 @@ struct ConnEdit: Codable {
         case .local:
             break
         }
+        if `protocol` == .ssh || `protocol` == .local {
+            f["term"] = ["scheme": term.scheme, "font": term.font, "size": term.size]
+        }
         return f
     }
 }
@@ -97,6 +109,8 @@ struct EditorView: View {
     @State private var hasPassword = false
     @State private var clearPassword = false
     @State private var loaded = false
+    @State private var schemes: [SchemeDef] = []
+    @State private var fonts: [String] = []
 
     /// Scelta della credenziale: auto (regole), own (utente e password propri), id del profilo.
     private var credChoice: Binding<String> {
@@ -124,6 +138,7 @@ struct EditorView: View {
                 case .vnc: vnc
                 case .local: local
                 }
+                if e.protocol == .ssh || e.protocol == .local { appearance }
                 Section(L("Note", "Notes")) {
                     TextEditor(text: $e.notes).frame(minHeight: 70).font(.body)
                 }
@@ -269,12 +284,36 @@ struct EditorView: View {
         }
     }
 
+    private var appearance: some View {
+        Section(L("Aspetto", "Appearance")) {
+            Picker(L("Schema di colori", "Color scheme"), selection: $e.term.scheme) {
+                Text(L("Come nelle impostazioni", "As in settings")).tag("")
+                ForEach(schemes) { Text($0.label).tag($0.name) }
+            }
+            Picker(L("Font", "Font"), selection: $e.term.font) {
+                Text(L("Come nelle impostazioni", "As in settings")).tag("")
+                ForEach(fonts, id: \.self) { Text($0).tag($0) }
+            }
+            Picker(L("Dimensione", "Size"), selection: $e.term.size) {
+                Text(L("Come nelle impostazioni", "As in settings")).tag(0.0)
+                ForEach([9.0, 10, 11, 12, 13, 14, 15, 16, 18, 20, 24, 28], id: \.self) { Text("\(Int($0)) pt").tag($0) }
+            }
+            if !e.term.scheme.isEmpty {
+                SchemePreview(scheme: schemes.first { $0.name == e.term.scheme }, font: e.term.font, size: e.term.size > 0 ? e.term.size : 13)
+            }
+        }
+    }
+
     // MARK: azioni
 
     private func load() {
         guard !loaded else { return }
         loaded = true
         meta = Meta.load()
+        if case .success(let t) = Core.action("term.get"), let d = try? JSONSerialization.data(withJSONObject: t["schemes"] ?? []) {
+            schemes = (try? JSONDecoder().decode([SchemeDef].self, from: d)) ?? []
+        }
+        fonts = monospaceFonts()
         if conn.id != 0, let obj = model.report(Core.action("conn.get", ["id": conn.id])),
            let raw = obj["connection"], let d = try? JSONSerialization.data(withJSONObject: raw),
            let c = try? JSONDecoder().decode(ConnEdit.self, from: d) {

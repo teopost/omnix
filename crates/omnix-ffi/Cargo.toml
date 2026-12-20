@@ -18,3 +18,11 @@ ironrdp = { version = "0.19", features = ["client", "client-gateway", "client-cl
 ironrdp-rdpfile = "0.1"
 ironrdp-propertyset = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+ironrdp-cliprdr = "0.10"
+ironrdp-tls = { version = "0.3", features = ["rustls"] }
+sha2 = "0.10"
+
+# Appunti RDP con il Mac (NSPasteboard): testo, immagini e file.
+[target.'cfg(target_os = "macos")'.dependencies]
+ironrdp-cliprdr-native = "0.10"
+libc = "0.2"

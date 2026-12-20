@@ -99,6 +99,14 @@ struct ConnView {
     extra_args: String,
     persist: omnix_core::store::Persist,
     start_dir: String,
+    /// VM spenta da nascondere nel pannello (impostazione della sorgente vCenter) e anche
+    /// nella ricerca.
+    hidden: bool,
+    hidden_search: bool,
+    /// Dati della VM se arriva da vCenter.
+    vm: Option<Value>,
+    mac: String,
+    ssh_gateway: u64,
 }
 
 fn hex(rgb: u32) -> String {
@@ -153,6 +161,14 @@ fn view(store: &Store, c: &Connection) -> ConnView {
         extra_args: c.extra_args.clone(),
         persist: c.persist,
         start_dir: c.start_dir.clone(),
+        hidden: omnix_core::vcenter::VmInfo::hidden_off(c, &store.vcenters, false),
+        hidden_search: omnix_core::vcenter::VmInfo::hidden_off(c, &store.vcenters, true),
+        vm: c.vm.as_ref().map(|v| json!({
+            "vcenter": v.vcenter, "name": v.vm_name, "power": v.power_state, "on": v.powered_on(), "os": v.guest_os,
+            "datacenter": v.datacenter, "folder": v.folder, "dns": v.dns_name,
+        })),
+        mac: c.mac.clone(),
+        ssh_gateway: c.ssh_gateway,
     }
 }
 
@@ -426,6 +442,7 @@ fn session(id: u64, tab: u32) -> Result<Value, String> {
                 "cwd": if c.protocol == Protocol::Local { ssh::unix_start_dir(&c) } else { omnix_core::platform::home().display().to_string() },
                 "env": env,
                 "post_commands": c.post_commands,
+                "style": term_style(&store, &c),
             })
         }
         Protocol::Rdp => json!({ "kind": "rdp", "title": title, "rdp_file": rdp_file(&c), "via": gateway.as_ref().map(|g| g.label.clone()) }),
@@ -433,6 +450,21 @@ fn session(id: u64, tab: u32) -> Result<Value, String> {
             let user = if c.username.trim().is_empty() { String::new() } else { format!("{}@", c.username.trim()) };
             json!({ "kind": "vnc", "title": title, "url": format!("vnc://{user}{}:{}", c.host.trim(), c.effective_port()), "via": gateway.as_ref().map(|g| g.label.clone()) })
         }
+    })
+}
+
+/// Aspetto effettivo del terminale (impostazioni globali + quelle della connessione), con i
+/// colori dello schema.
+fn term_style(store: &Store, c: &Connection) -> Value {
+    let st = store.terminal.with(&c.term);
+    let sc = st.scheme();
+    json!({
+        "font": if st.font.is_empty() { omnix_core::termstyle::default_font() } else { st.font.clone() },
+        "size": st.size,
+        "cursor": st.cursor,
+        "bold_bright": st.bold_bright,
+        "scrollback": st.scrollback,
+        "fg": sc.fg, "bg": sc.bg, "cursor_color": sc.cursor, "ansi": sc.ansi,
     })
 }
 

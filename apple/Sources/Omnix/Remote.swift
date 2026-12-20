@@ -54,6 +54,8 @@ final class RemoteTab: SessionTab {
     private var relay: Unmanaged<Relay>?
     private var started = false
     private var lastPasteboard = NSPasteboard.general.changeCount
+    /// Appunti RDP: il modulo nativo va interrogato dal thread principale.
+    private var pollTimer: Timer?
 
     init(connID: UInt64, proto: Proto, title: String) {
         self.proto = proto
@@ -84,9 +86,18 @@ final class RemoteTab: SessionTab {
         relay = r
         handle = omnix_remote_open(json, remoteCallback, r.toOpaque())
         view.handle = handle
+        if proto == .rdp {
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let h = self?.handle { omnix_remote_poll(h) }
+                }
+            }
+        }
     }
 
     private func disconnect() {
+        pollTimer?.invalidate()
+        pollTimer = nil
         if let h = handle {
             omnix_remote_close(h)
         }
@@ -144,6 +155,8 @@ final class RemoteTab: SessionTab {
             view.refresh()
         case OMNIX_EV_STATUS:
             if case .connected = phase {} else { phase = .connecting(text) }
+        case OMNIX_EV_CERT:
+            askCertificate(text)
         case OMNIX_EV_CLIPBOARD:
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -160,6 +173,35 @@ final class RemoteTab: SessionTab {
             phase = .closed(text.isEmpty ? L("Connessione chiusa.", "Connection closed.") : text)
             disconnect()
         }
+    }
+
+    /// Certificato del server non valido per il sistema (autofirmato, nome diverso) o cambiato:
+    /// si mostra l'impronta e si chiede se proseguire, come il Desktop remoto di Windows.
+    private func askCertificate(_ json: String) {
+        let info = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
+        let host = info["host"] as? String ?? title
+        let changed = info["changed"] as? Bool ?? false
+        let alert = NSAlert()
+        alert.alertStyle = changed ? .critical : .warning
+        alert.messageText = changed
+            ? L("Il certificato di «\(host)» è CAMBIATO", "The certificate of \"\(host)\" has CHANGED")
+            : L("Il certificato di «\(host)» non è verificabile", "The certificate of \"\(host)\" cannot be verified")
+        var text = changed
+            ? L("È diverso da quello accettato in precedenza: può essere stato rinnovato, oppure qualcuno si sta mettendo in mezzo.",
+                "It differs from the one accepted before: it may have been renewed, or someone may be intercepting the connection.")
+            : L("È normale per i server con un certificato autofirmato. Prosegui solo se ti aspetti questo server.",
+                "This is normal for servers with a self-signed certificate. Continue only if you expect this server.")
+        text += "\n\n" + L("Impronta SHA-256:", "SHA-256 fingerprint:") + "\n" + (info["fingerprint"] as? String ?? "")
+        if let r = info["reason"] as? String, !r.isEmpty { text += "\n\n" + r }
+        alert.informativeText = text
+        alert.addButton(withTitle: L("Connetti e ricorda", "Connect and remember"))
+        alert.addButton(withTitle: L("Connetti solo questa volta", "Connect this time only"))
+        alert.addButton(withTitle: L("Annulla", "Cancel"))
+        let done: (NSApplication.ModalResponse) -> Void = { [weak self] r in
+            guard let self, let h = self.handle else { return }
+            omnix_remote_cert(h, r != .alertThirdButtonReturn, r == .alertFirstButtonReturn)
+        }
+        if let w = view.window { alert.beginSheetModal(for: w, completionHandler: done) } else { done(alert.runModal()) }
     }
 
     /// Chiede utente (se serve) e password, poi riprova.
