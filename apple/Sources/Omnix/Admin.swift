@@ -561,7 +561,9 @@ struct VcenterSettings: View {
                     if draft.group_by == "company" {
                         HStack {
                             TextField(L("Attributi (uno per livello, separati da virgola)", "Attributes (one per level, comma separated)"), text: $attrs)
-                            Button(L("Leggi dal vCenter", "Read from vCenter")) { readAttributes() }.disabled(draft.id == 0 || busy)
+                            Button(L("Leggi dal vCenter", "Read from vCenter")) { readAttributes() }
+                                .disabled(busy || draft.url.trimmingCharacters(in: .whitespaces).isEmpty || draft.credential == 0)
+                            if busy { ProgressView().controlSize(.small) }
                         }
                         Picker(L("VM senza il primo attributo", "VMs without the first attribute"), selection: $draft.missing_attr) {
                             ForEach(missing, id: \.key) { Text($0.label).tag($0.key) }
@@ -610,7 +612,9 @@ struct VcenterSettings: View {
         list = (try? dec.decode([VcSource].self, from: JSONSerialization.data(withJSONObject: r["sources"] ?? []))) ?? []
         groupBy = (try? dec.decode([KeyLabel].self, from: JSONSerialization.data(withJSONObject: r["group_by"] ?? []))) ?? []
         missing = (try? dec.decode([KeyLabel].self, from: JSONSerialization.data(withJSONObject: r["missing"] ?? []))) ?? []
-        if let v = list.first(where: { $0.id == selected }) { draft = v }
+        // All'apertura si mostra la prima sorgente (una maschera vuota sembrerebbe quella esistente).
+        if selected == nil, draft.id == 0, let first = list.first { selected = first.id }
+        if let v = list.first(where: { $0.id == selected }) { draft = v; attrs = v.group_attrs.joined(separator: ", ") }
     }
 
     private func save() {
@@ -623,16 +627,24 @@ struct VcenterSettings: View {
 
     private func readAttributes() {
         busy = true
-        let id = draft.id
+        var d = draft
+        d.group_attrs = attrs.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let f = d.encoded()
         Task.detached {
-            let r = Core.action("vc.attributes", ["id": id])
+            let r = Core.action("vc.attributes", f)
             await MainActor.run {
                 busy = false
                 if let v = model.report(r), let a = v["attributes"] as? [String] {
                     let alert = NSAlert()
                     alert.messageText = L("Custom attribute del vCenter", "vCenter custom attributes")
-                    alert.informativeText = a.isEmpty ? L("Nessuno.", "None.") : a.joined(separator: "\n")
-                    alert.runModal()
+                    alert.informativeText = a.isEmpty ? L("Nessuno.", "None.")
+                        : a.joined(separator: "\n") + L("\n\n«Usa» li mette nel campo Attributi, nell'ordine (uno per livello di cartelle): poi togli quelli che non servono.",
+                                                       "\n\n\"Use\" puts them in the Attributes field, in order (one per folder level): then remove the ones you don't need.")
+                    if !a.isEmpty {
+                        alert.addButton(withTitle: L("Usa", "Use"))
+                        alert.addButton(withTitle: L("Chiudi", "Close"))
+                    }
+                    if alert.runModal() == .alertFirstButtonReturn, !a.isEmpty { attrs = a.joined(separator: ", ") }
                 }
             }
         }

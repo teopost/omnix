@@ -619,7 +619,12 @@ fn act(v: &Value) -> Result<Value, String> {
         }
         // Custom attribute del vCenter (per il raggruppamento): richiede la rete.
         "vc.attributes" => {
-            let src = store.vcenters.iter().find(|x| x.id == u(v, "id")).cloned().ok_or_else(|| t!("Salva prima la sorgente.", "Save the source first.").to_string())?;
+            // Anche da una sorgente non ancora salvata o modificata: valgono i dati della maschera.
+            let base = store.vcenters.iter().find(|x| x.id == u(v, "id")).cloned().unwrap_or_default();
+            let src = merge(&base, v)?;
+            if src.url.trim().is_empty() {
+                return Err(t!("Indica l'indirizzo del vCenter.", "Enter the vCenter address.").into());
+            }
             let cred = store.credential(src.credential).cloned().ok_or_else(|| t!("Scegli un profilo di credenziali.", "Choose a credential profile.").to_string())?;
             json!({ "attributes": omnix_core::vcenter::list_attributes(&src, &cred)? })
         }
