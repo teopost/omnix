@@ -201,7 +201,18 @@ extension AppModel {
 
     /// Wake-on-LAN delle connessioni con l'indirizzo MAC.
     func wake(_ list: [Conn]) {
-        guard let r = report(Core.action("wol", ["ids": list.map(\.id)])) else { return }
+        // In background: l'invio (e la prima richiesta di macOS per la rete locale) non deve
+        // bloccare l'interfaccia.
+        let ids = list.map(\.id)
+        notify(L("Invio del pacchetto Wake-on-LAN…", "Sending the Wake-on-LAN packet…"))
+        Task.detached {
+            let res = Core.action("wol", ["ids": ids])
+            await MainActor.run { self.wakeDone(res) }
+        }
+    }
+
+    private func wakeDone(_ res: Result<[String: Any], Error>) {
+        guard let r = report(res) else { return }
         let sent = r["sent"] as? [String] ?? []
         let errors = r["errors"] as? [String] ?? []
         if !errors.isEmpty { errorText = errors.joined(separator: "\n") }
