@@ -514,6 +514,7 @@ struct ConnRow: View {
         HStack(spacing: 7) {
             ConnBadge(conn: conn)
             Text(conn.name).lineLimit(1)
+                .foregroundStyle(conn.isOff ? AnyShapeStyle(WinPalette.textFaint) : AnyShapeStyle(.primary))
             if showPath, !conn.group.isEmpty {
                 Text(conn.group.replacingOccurrences(of: "/", with: " › ")).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             } else if !conn.description.isEmpty {
@@ -529,7 +530,7 @@ struct ConnRow: View {
                 .help(L("Sessioni aperte: \(open)", "Open sessions: \(open)"))
             }
         }
-        .help(conn.address)
+        .help(conn.isOff ? L("\(conn.address) — VM spenta", "\(conn.address) — VM powered off") : conn.address)
     }
 }
 

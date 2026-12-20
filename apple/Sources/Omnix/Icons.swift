@@ -133,6 +133,7 @@ enum WinPalette {
     static let local = dynamic(light: 0xB86E00, dark: 0xF0A23C)
     static let folder = dynamic(light: 0xD6981C, dark: 0xE9B44C)
     static let textDim = dynamic(light: 0x5C5C68, dark: 0xA0A0AA)
+    static let textFaint = dynamic(light: 0x9A9AA6, dark: 0x6C6C76)
     static let star = Color(red: 0xD6 / 255, green: 0x9E / 255, blue: 0)
 
     static func proto(_ p: Proto) -> Color {
@@ -194,7 +195,9 @@ extension Conn {
     /// Glifo della connessione: icona scelta (o dalle regole, già risolta nel campo) o del protocollo.
     var glyph: Glyph { Glyph.icon(icon) ?? self.protocol.glyph }
     /// Colore: quello della connessione (o delle regole), altrimenti del protocollo.
-    var glyphColor: Color { WinPalette.hex(color) ?? self.protocol.tint }
+    /// VM di vCenter spenta o sospesa: icona grigia (come su Windows).
+    var isOff: Bool { vm.map { !$0.on } ?? false }
+    var glyphColor: Color { isOff ? WinPalette.textFaint : (WinPalette.hex(color) ?? self.protocol.tint) }
 }
 
 // MARK: - immagini per menu ed elenchi (anche i glifi disegnati a mano)
