@@ -1,0 +1,4 @@
+module COmnix {
+    header "omnix.h"
+    export *
+}

@@ -1,0 +1,13 @@
+[package]
+name = "omnix-ffi"
+version = "0.1.9"
+edition = "2021"
+description = "Omnix: interfaccia C (JSON) di omnix-core per l'app macOS / iPadOS in Swift"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+omnix-core = { path = "../omnix-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

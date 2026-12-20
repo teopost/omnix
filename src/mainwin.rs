@@ -957,32 +957,9 @@ impl App {
     }
 
     /// Profilo temporaneo per un elemento 1Password collegato alla connessione (letto con l'app).
-    fn op_cred(&self, l: &crate::onepass::OpLink) -> Credential {
-        // Utente e password si leggono dall'elemento, con l'app 1Password.
-        Credential {
-            name: format!("1Password · {}", l.title),
-            source: CredSource::OnePassword,
-            op_ref: l.reference(),
-            op_label: l.label(),
-            op_access: Some(crate::onepass::OpMode::Desktop),
-            ..Default::default()
-        }
-    }
-
-    /// Credenziale effettiva della connessione e da dove viene. Ordine: scelta a mano, elemento
-    /// 1Password collegato, regole,
-    /// utente e password della connessione.
+    /// Credenziale effettiva della connessione e da dove viene (vedi `Store::credential_for`).
     fn cred_for(&self, c: &Connection) -> (Option<Credential>, String) {
-        if c.credential_manual {
-            return (self.store.credential(c.credential).cloned(), String::new());
-        }
-        if let Some(l) = &c.op_link {
-            return (Some(self.op_cred(l)), t!("elemento 1Password collegato", "linked 1Password item").into());
-        }
-        match self.store.effective_credential(c) {
-            (id, Some(r)) => (self.store.credential(id).cloned(), tf!("regola «{}»", "rule \"{}\"", r.title())),
-            (id, None) => (self.store.credential(id).cloned(), String::new()),
-        }
+        self.store.credential_for(c)
     }
 
     /// Profilo che "Automatica" userebbe per questa connessione (la prima regola che assegna una

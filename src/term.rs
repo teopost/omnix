@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::session::{notify_main, SessionEvent};
 use crate::store::{Connection, Launcher, LocalShell, Persist, Protocol};
 use crate::util::*;
+pub use omnix_core::ssh::{persist_markers, persist_remote_command, persist_session_name, ssh_target, PersistCmd};
 
 const WM_TERM_DIRTY: u32 = WM_APP + 10;
 const WM_TERM_EXIT: u32 = WM_APP + 11;
@@ -286,93 +287,6 @@ pub fn ssh_command_line_via(c: &Connection, conf: &str, alias: &str) -> String {
     format!("{} -F {} -J {} {} {}", quote_arg(&find_ssh()), quote_arg(conf), alias, ssh_options(c), quote_arg(&ssh_target(c)))
 }
 
-/// Cosa chiedere al programma della sessione persistente sul server.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PersistCmd {
-    /// Riaggancia la sessione (o la crea); senza il programma apre la shell di login.
-    Attach,
-    /// Termina la sessione.
-    Kill,
-}
-
-/// Nome della sessione persistente di una connessione: `omnix-<id>`, `omnix-<id>-2` per la
-/// seconda scheda aperta sulla stessa connessione, ecc. Solo caratteri sicuri per la shell.
-pub fn persist_session_name(c: &Connection, index: usize) -> String {
-    let base = if c.id != 0 {
-        c.id.to_string()
-    } else {
-        c.host.trim().chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' { ch } else { '_' }).collect()
-    };
-    if index <= 1 {
-        format!("omnix-{base}")
-    } else {
-        format!("omnix-{base}-{index}")
-    }
-}
-
-/// Righe stampate dal comando remoto prima di avviare tmux o herdr: Omnix le riconosce
-/// nell'output (sessione nuova, ripresa, programma assente). Niente apici: finiscono dentro
-/// `sh -c '...'`.
-pub fn persist_markers(tool: Persist, name: &str) -> [String; 3] {
-    let t = tool.tool();
-    [
-        tf!("[omnix] {t} {}: nuova sessione", "[omnix] {t} {}: new session", name),
-        tf!("[omnix] {t} {}: sessione ripresa", "[omnix] {t} {}: session resumed", name),
-        tf!(
-            "[omnix] {t} non trovato sul server: questa sessione non sopravvive alla disconnessione.",
-            "[omnix] {t} not found on the server: this session will not survive a disconnection."
-        ),
-    ]
-}
-
-/// Comando remoto (una sola stringa, eseguita dalla shell dell'utente sul server).
-/// `sh -c` perché funzioni anche con fish o csh; il PATH aggiunge le cartelle dove tmux, screen
-/// e herdr stanno spesso e che una shell non di login non ha (herdr si installa in ~/.local/bin). La
-/// pausa dopo la riga stampata serve alla ConPTY: se il programma passa subito allo schermo
-/// alternativo, la riga non arriva mai a Omnix.
-pub fn persist_remote_command(tool: Persist, name: &str, cmd: PersistCmd) -> String {
-    let path = r#"PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/snap/bin"; export PATH"#;
-    let t = tool.tool();
-    let body = match cmd {
-        PersistCmd::Attach => {
-            let [new, resumed, missing] = persist_markers(tool, name);
-            // Sessione già viva? tmux: has-session (nome esatto); herdr: stato "running" nella
-            // tabella di `herdr session list` (le sessioni ferme restano in elenco); screen:
-            // l'identificativo "pid.nome" esatto in `screen -ls` (screen -r accetta anche nomi
-            // solo simili: omnix-5 prenderebbe omnix-5-2).
-            let (pre, alive, attach) = match tool {
-                Persist::Herdr => (
-                    String::new(),
-                    format!(r#"herdr session list 2>/dev/null | grep -Eq "^{name}[[:space:]]+running([[:space:]]|$)""#),
-                    format!("exec herdr --session {name}"),
-                ),
-                Persist::Screen => (
-                    format!("{}; ", screen_find(name)),
-                    r#"[ -n "$s" ]"#.to_string(),
-                    format!(r#"if [ -n "$s" ]; then exec screen -D -r "$s"; fi; exec screen -S {name}"#),
-                ),
-                _ => (String::new(), format!("tmux has-session -t ={name} 2>/dev/null"), format!("exec tmux new-session -A -s {name}")),
-            };
-            format!(
-                r#"{path}; if command -v {t} >/dev/null 2>&1; then {pre}if {alive}; then echo "{resumed}"; else echo "{new}"; fi; sleep 0.3 2>/dev/null || sleep 1; {attach}; fi; echo "{missing}"; exec "${{SHELL:-/bin/sh}}" -l"#
-            )
-        }
-        PersistCmd::Kill => match tool {
-            Persist::Herdr => format!("{path}; herdr session stop {name}"),
-            Persist::Screen => format!(r#"{path}; {}; [ -n "$s" ] && screen -S "$s" -X quit"#, screen_find(name)),
-            _ => format!("{path}; tmux kill-session -t ={name}"),
-        },
-    };
-    format!("sh -c '{body}'")
-}
-
-/// Comando sh che mette in `$s` l'identificativo "pid.nome" della sessione screen con quel nome
-/// esatto (vuoto se non c'è).
-fn screen_find(name: &str) -> String {
-    let re = name.replace('.', "\\.");
-    format!(r#"s=$(screen -ls 2>/dev/null | grep -Eo "[0-9]+\.{re}([[:space:]]|$)" | head -n 1 | tr -d "[:space:]")"#)
-}
-
 /// Riga di comando ssh.exe con la sessione persistente (`-t` per avere il terminale anche con
 /// un comando remoto).
 pub fn ssh_command_line_persist(c: &Connection, via: Option<(&str, &str)>, tool: Persist, name: &str, cmd: PersistCmd) -> String {
@@ -384,15 +298,6 @@ pub fn ssh_command_line_persist(c: &Connection, via: Option<(&str, &str)>, tool:
         quote_arg(&ssh_target(c)),
         quote_arg(&persist_remote_command(tool, name, cmd))
     )
-}
-
-/// "utente@host" (o solo "host").
-fn ssh_target(c: &Connection) -> String {
-    if c.username.trim().is_empty() {
-        c.host.trim().to_string()
-    } else {
-        format!("{}@{}", c.username.trim(), c.host.trim())
-    }
 }
 
 /// Segnaposto dei comandi personalizzati.

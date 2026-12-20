@@ -5,7 +5,7 @@ edition = "2021"
 description = "Omnix: gestore di connessioni remote per Windows (RDP + SSH) nativo e leggero"
 
 [workspace]
-members = [".", "crates/omnix-core"]
+members = [".", "crates/omnix-core", "crates/omnix-ffi"]
 resolver = "2"
 
 [dependencies]

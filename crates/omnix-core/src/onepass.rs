@@ -96,6 +96,17 @@ impl OpLink {
     pub fn reference(&self) -> String {
         format!("op://{}/{}", self.vault, self.item)
     }
+    /// Credenziale con cui si legge l'elemento: utente e password dall'elemento, con l'app 1Password.
+    pub fn credential(&self) -> crate::creds::Credential {
+        crate::creds::Credential {
+            name: format!("1Password · {}", self.title),
+            source: crate::creds::CredSource::OnePassword,
+            op_ref: self.reference(),
+            op_label: self.label(),
+            op_access: Some(OpMode::Desktop),
+            ..Default::default()
+        }
+    }
     pub fn label(&self) -> String {
         if self.vault_name.is_empty() {
             self.title.clone()

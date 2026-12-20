@@ -766,6 +766,21 @@ impl Store {
         crate::rules::credential(&self.rules, c)
     }
 
+    /// Credenziale effettiva della connessione e da dove viene. Ordine: scelta a mano, elemento
+    /// 1Password collegato, regole, utente e password della connessione (None).
+    pub fn credential_for(&self, c: &Connection) -> (Option<crate::creds::Credential>, String) {
+        if c.credential_manual {
+            return (self.credential(c.credential).cloned(), String::new());
+        }
+        if let Some(l) = &c.op_link {
+            return (Some(l.credential()), t!("elemento 1Password collegato", "linked 1Password item").into());
+        }
+        match self.effective_credential(c) {
+            (id, Some(r)) => (self.credential(id).cloned(), tf!("regola «{}»", "rule \"{}\"", r.title())),
+            (id, None) => (self.credential(id).cloned(), String::new()),
+        }
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let p = Self::path();
         if let Some(dir) = p.parent() {
