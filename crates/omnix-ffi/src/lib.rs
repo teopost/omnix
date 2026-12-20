@@ -455,6 +455,73 @@ fn session(id: u64, tab: u32) -> Result<Value, String> {
     })
 }
 
+/// Comando per trasferire file su una connessione SSH (scp per l'upload, ssh per il download)
+/// con le stesse credenziali e lo stesso gateway della sessione. `program` + `args` + `env`
+/// (SSH_ASKPASS, il percorso dell'app, lo aggiunge Swift). Per il download senza cartella
+/// nota (né percorso assoluto né titolo "utente@host: /cartella") restituisce `need_dir`.
+pub(crate) fn transfer(v: &Value) -> Result<Value, String> {
+    use omnix_core::transfer::*;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let store = load()?;
+    let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let mut c = find_conn(&store, id).ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", id))?;
+    if c.protocol != Protocol::Ssh || c.host.trim().is_empty() {
+        return Err(t!("Il trasferimento di file funziona solo con le connessioni SSH.", "File transfer only works with SSH connections.").into());
+    }
+    let gateway = gateway_for(&store, &c)?;
+    let (cred, _) = store.credential_for(&c);
+    if let Some(cr) = &cred {
+        let user = match cr.quick_username() {
+            Some(u) if !u.is_empty() => Some(u),
+            _ => cr.resolve(false).map(|r| Some(r.username).filter(|u| !u.is_empty()))?,
+        };
+        if let Some(u) = user {
+            c.username = u;
+        }
+    }
+    let mut env = serde_json::Map::new();
+    let mut args: Vec<String> = Vec::new();
+    if let Some(a) = askpass_for(&c, cred.as_ref()) {
+        env.insert("OMNIX_ASKPASS".into(), a.into());
+        env.insert("OMNIX_ASKPASS_NONCE".into(), format!("xfer-{}-{}", std::process::id(), NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).into());
+        env.insert("SSH_ASKPASS_REQUIRE".into(), "force".into());
+    }
+    if let Some(g) = &gateway {
+        args.extend(["-F".to_string(), g.write_conf()?, "-J".to_string(), g.alias.clone()]);
+        hops_env(&mut env, g);
+    }
+    let host = c.host.trim().to_string();
+    match s("op").as_str() {
+        "ssh.upload" => {
+            let files: Vec<std::path::PathBuf> = v.get("files").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect()).unwrap_or_default();
+            if files.is_empty() {
+                return Err("nessun file".into());
+            }
+            let size: u64 = files.iter().map(|f| total_size(f)).sum();
+            args.extend(scp_args(&c, &files, &s("dir")));
+            Ok(json!({ "program": "/usr/bin/scp", "args": args, "env": env, "host": host, "size": size, "size_label": human_size(size) }))
+        }
+        _ => {
+            let name = s("name");
+            let dir = if name.starts_with('/') || name.starts_with("~/") {
+                RemoteDir::None
+            } else if !s("dir").trim().is_empty() {
+                RemoteDir::Dir(s("dir").trim().to_string())
+            } else if let Some(d) = title_dir(&s("title")) {
+                RemoteDir::Dir(d)
+            } else {
+                return Ok(json!({ "need_dir": true, "host": host }));
+            };
+            let tried = match &dir {
+                RemoteDir::Dir(d) => d.clone(),
+                _ => String::new(),
+            };
+            args.extend(ssh_exec_args(&c, &download_script(&name, &dir)));
+            Ok(json!({ "program": "/usr/bin/ssh", "args": args, "env": env, "host": host, "local_name": local_name(&name), "dir": tried }))
+        }
+    }
+}
+
 /// Aspetto effettivo del terminale (impostazioni globali + quelle della connessione), con i
 /// colori dello schema.
 fn term_style(store: &Store, c: &Connection) -> Value {

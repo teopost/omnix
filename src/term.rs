@@ -7,6 +7,8 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use omnix_core::transfer::title_dir;
+
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
@@ -558,29 +560,7 @@ pub fn command_of(line: &str) -> String {
     l.trim().to_string()
 }
 
-/// Cartella corrente dal titolo del terminale come lo imposta bash ("utente@host: /var/log",
-/// "utente@host:~/progetti"). None se il titolo non ha questa forma.
-pub fn title_dir(title: &str) -> Option<String> {
-    let at = title.find('@')?;
-    let colon = at + title[at..].find(':')?;
-    let host = &title[at + 1..colon];
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return None;
-    }
-    let d = title[colon + 1..].trim();
-    if d.starts_with('/') {
-        return Some(d.to_string());
-    }
-    // "~" è la home dell'utente del titolo, che può non essere quello della connessione
-    // (es. dopo `su - altro`): diventa "~utente/...".
-    let rest = d.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/'))?;
-    let user = title[..at].rsplit(|c: char| c.is_whitespace() || c == '[').next().unwrap_or("");
-    if !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-        Some(format!("~{user}{rest}"))
-    } else {
-        Some(d.to_string())
-    }
-}
+
 
 /// "3 min 12 s", "45 s", "1 h 05 min".
 pub fn human_duration(secs: u64) -> String {

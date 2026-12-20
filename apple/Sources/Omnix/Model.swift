@@ -16,14 +16,17 @@ struct Node: Identifiable, Hashable {
 /// in primo piano.
 @MainActor
 final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
-    let view: LocalProcessTerminalView
+    let view: OmnixTermView
     let spec: SessionSpec
+    /// Titolo del terminale ("utente@host: /cartella"): cartella dei download.
+    var termTitle = ""
 
     init(connID: UInt64, spec: SessionSpec) {
         self.spec = spec
-        view = LocalProcessTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+        view = OmnixTermView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         super.init(connID: connID, title: spec.title ?? "Omnix")
         view.processDelegate = self
+        view.tab = self
         view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
         if let s = spec.style { view.apply(s) }
         start()
@@ -58,7 +61,9 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
     }
 
     nonisolated func sizeChanged(source: LocalProcessTerminalView, newCols: Int, newRows: Int) {}
-    nonisolated func setTerminalTitle(source: LocalProcessTerminalView, title: String) {}
+    nonisolated func setTerminalTitle(source: LocalProcessTerminalView, title: String) {
+        Task { @MainActor in self.termTitle = title }
+    }
     nonisolated func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
     nonisolated func processTerminated(source: TerminalView, exitCode: Int32?) {
         Task { @MainActor in

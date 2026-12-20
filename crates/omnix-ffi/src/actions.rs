@@ -249,6 +249,9 @@ fn act(v: &Value) -> Result<Value, String> {
         return vc_sync(u(v, "id"));
     }
     // 1Password: vault ed elementi (solo metadati) dalla cache, o riletti con `refresh`.
+    if op == "ssh.upload" || op == "ssh.download" {
+        return crate::transfer(v);
+    }
     if op == "conn.copy" {
         return conn_copy(u(v, "id"), s(v, "what") == "password");
     }
