@@ -816,6 +816,7 @@ struct Dashboard: View {
                         .padding(6)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     } label: { Label(L("Proprietà", "Properties"), systemImage: "info.circle") }
+                    if c.vm != nil { VmCard(conn: c) }
                     if !c.notes.isEmpty {
                         GroupBox {
                             Text(c.notes).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled).padding(6)

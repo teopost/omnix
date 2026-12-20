@@ -395,11 +395,60 @@ extension AppModel {
             lines.append("\(c.protocol.label) · \(user)\(c.address)")
             if !c.credential.isEmpty { lines.append(L("Credenziale: ", "Credential: ") + c.credential) }
             if !c.group.isEmpty { lines.append(L("Cartella: ", "Folder: ") + c.group.replacingOccurrences(of: "/", with: " › ")) }
-            if let vm = c.vm { lines.append("vCenter: \(vm.vcenter) · \(vm.on ? L("VM accesa", "VM powered on") : L("VM spenta", "VM powered off"))") }
+            if c.vm != nil {
+                for r in vmRows(c.id) where !r.value.isEmpty { lines.append("\(r.label): \(r.value)") }
+            }
         }
         if let v = t.via { lines.append(L("Gateway SSH: ", "SSH gateway: ") + v) }
         if let tt = t as? TermTab, let p = tt.persistStatus { lines.append(p) }
         if t.detachedWindow != nil { lines.append(L("In una finestra separata", "In a separate window")) }
         return lines.joined(separator: "\n")
+    }
+}
+
+// MARK: - attributi della VM (riquadro VCENTER)
+
+struct VmRow: Hashable {
+    var key: String
+    var label: String
+    var value: String
+}
+
+extension AppModel {
+    /// Righe del riquadro «VCENTER» (come su Windows): VM, stato, sistema, rete, datacenter e
+    /// attributi personalizzati del vCenter.
+    func vmRows(_ id: UInt64) -> [VmRow] {
+        if let r = vmRowsCache[id] { return r }
+        var rows: [VmRow] = []
+        if case .success(let v) = Core.action("conn.get", ["id": id]), let list = v["vm_rows"] as? [[String: Any]] {
+            rows = list.map { VmRow(key: $0["key"] as? String ?? "", label: $0["label"] as? String ?? "", value: $0["value"] as? String ?? "") }
+        }
+        vmRowsCache[id] = rows
+        return rows
+    }
+}
+
+/// Riquadro «VCENTER» della pagina della connessione.
+struct VmCard: View {
+    @EnvironmentObject var model: AppModel
+    let conn: Conn
+
+    var body: some View {
+        let rows = model.vmRows(conn.id).filter { !$0.value.isEmpty }
+        if !rows.isEmpty {
+            GroupBox {
+                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 9) {
+                    ForEach(rows, id: \.key) { r in
+                        GridRow {
+                            Text(r.label).foregroundStyle(.secondary)
+                            Text(r.value).textSelection(.enabled)
+                                .foregroundStyle(r.key == "state" && conn.isOff ? AnyShapeStyle(.orange) : AnyShapeStyle(.primary))
+                        }
+                    }
+                }
+                .padding(6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } label: { Label("vCenter", systemImage: "server.rack") }
+        }
     }
 }

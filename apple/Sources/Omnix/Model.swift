@@ -134,6 +134,8 @@ final class AppModel: ObservableObject {
     @Published var toast: String?
     /// Ricerca rapida (⌘K).
     @Published var paletteOpen = false
+    /// Righe «VCENTER» delle connessioni (attributi della VM), lette quando servono.
+    var vmRowsCache: [UInt64: [VmRow]] = [:]
     /// Panoramica delle sessioni (⌘⇧O).
     @Published var overviewOpen = false
     /// Solo la sessione a schermo intero (senza pannello e schede), come Ctrl+Shift+Invio su Windows.
@@ -189,6 +191,7 @@ final class AppModel: ObservableObject {
     }
 
     func reload() {
+        vmRowsCache.removeAll()
         library = Core.load()
         if let e = library.error { errorText = e; return }
         gateways = (try? Core.action("gw.list", key: "gateways", as: [Gateway].self).get()) ?? []

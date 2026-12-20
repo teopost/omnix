@@ -437,7 +437,8 @@ fn act(v: &Value) -> Result<Value, String> {
         // ---------------------------------------------------------------- connessioni
         "conn.get" => {
             let c = store.get(u(v, "id")).ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", u(v, "id")))?;
-            json!({ "connection": c, "has_password": c.has_password() })
+            let vm_rows = c.vm.as_ref().map(|vm| vm.detail_rows().into_iter().map(|(k, l, v)| json!({ "key": k, "label": l, "value": v })).collect::<Vec<_>>());
+            json!({ "connection": c, "has_password": c.has_password(), "vm_rows": vm_rows })
         }
         "conn.move" => {
             let (moved, synced) = store.move_connections(&ids(v), s(v, "target"));
