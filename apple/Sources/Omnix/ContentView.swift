@@ -723,6 +723,7 @@ struct TabButton: View {
         }
         .contentShape(Rectangle())
         .onHover { hover = $0 }
+        .help(model.tabInfo(tab))
         .onTapGesture { model.show(tabID: tab.id) }
         .contextMenu {
             Button(L("Riconnetti", "Reconnect"), systemImage: "arrow.clockwise") { tab.reconnect() }.disabled(tab.running)

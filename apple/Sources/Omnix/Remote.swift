@@ -16,6 +16,8 @@ class SessionTab: NSObject, Identifiable, ObservableObject {
     @Published var via: String?
     /// Notifica arrivata mentre non la guardavi: pallino sulla scheda.
     @Published var attention = false
+    /// Apertura della scheda (per il tooltip).
+    let openedAt = Date()
     /// Colore scelto per la scheda ("#RRGGBB"); nil = colore della connessione.
     @Published var color: String?
     /// Finestra in cui è stata staccata la scheda.

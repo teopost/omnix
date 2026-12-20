@@ -366,3 +366,40 @@ struct TermTabView: View {
         }
     }
 }
+
+// MARK: - tooltip della scheda
+
+extension AppModel {
+    /// Dati della sessione mostrati passando sulla scheda: gli stessi della barra di stato di
+    /// Windows (stato, descrizione, protocollo, utente@indirizzo, persistenza) più gateway,
+    /// credenziale, cartella e da quanto è aperta.
+    func tabInfo(_ t: SessionTab) -> String {
+        var lines: [String] = []
+        let c = conn(t.connID)
+        lines.append(t.title)
+        if let c, !c.description.trimmingCharacters(in: .whitespaces).isEmpty { lines.append(c.description) }
+        var state: String
+        if t.running {
+            state = L("Connessa", "Connected")
+            if let r = t as? RemoteTab, case .connecting = r.phase { state = L("Connessione in corso", "Connecting") }
+        } else {
+            state = L("Disconnessa", "Disconnected")
+        }
+        let f = DateComponentsFormatter()
+        f.allowedUnits = [.hour, .minute]
+        f.unitsStyle = .abbreviated
+        if let d = f.string(from: Date().timeIntervalSince(t.openedAt)), t.running { state += L(" · aperta da \(d)", " · open for \(d)") }
+        lines.append(L("Stato: ", "State: ") + state)
+        if let c {
+            let user = c.username.isEmpty ? "" : "\(c.username)@"
+            lines.append("\(c.protocol.label) · \(user)\(c.address)")
+            if !c.credential.isEmpty { lines.append(L("Credenziale: ", "Credential: ") + c.credential) }
+            if !c.group.isEmpty { lines.append(L("Cartella: ", "Folder: ") + c.group.replacingOccurrences(of: "/", with: " › ")) }
+            if let vm = c.vm { lines.append("vCenter: \(vm.vcenter) · \(vm.on ? L("VM accesa", "VM powered on") : L("VM spenta", "VM powered off"))") }
+        }
+        if let v = t.via { lines.append(L("Gateway SSH: ", "SSH gateway: ") + v) }
+        if let tt = t as? TermTab, let p = tt.persistStatus { lines.append(p) }
+        if t.detachedWindow != nil { lines.append(L("In una finestra separata", "In a separate window")) }
+        return lines.joined(separator: "\n")
+    }
+}
