@@ -224,7 +224,7 @@ struct MoveMenu: View {
     let action: (String) -> Void
 
     var body: some View {
-        Menu(L("Sposta in", "Move to")) {
+        Menu(L("Sposta in", "Move to"), systemImage: "folder") {
             Button(L("(radice)", "(root)")) { action("") }
             Divider()
             ForEach(model.folderPaths.filter { p in exclude.map { p != $0 && !p.hasPrefix($0 + "/") } ?? true }, id: \.self) { p in
@@ -239,7 +239,7 @@ struct ColorMenu: View {
     let action: (String) -> Void
 
     var body: some View {
-        Menu(L("Colore", "Color")) {
+        Menu(L("Colore", "Color"), systemImage: "paintpalette") {
             Button(L("Nessuno", "None")) { action("") }
             Divider()
             ForEach(meta.colors, id: \.key) { c in
@@ -256,7 +256,7 @@ struct IconMenu: View {
     let action: (String) -> Void
 
     var body: some View {
-        Menu(L("Icona", "Icon")) {
+        Menu(L("Icona", "Icon"), systemImage: "photo") {
             Button(L("Predefinita", "Default")) { action("") }
             Divider()
             ForEach(meta.icons, id: \.key) { i in

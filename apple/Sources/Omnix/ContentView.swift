@@ -261,38 +261,38 @@ struct Sidebar: View {
         let conns = ids.compactMap(AppModel.connID).compactMap { model.conn($0) }
         if ids.isEmpty {
             newMenu(in: "")
-            Button(L("Nuova cartella…", "New folder…")) { model.newFolder(in: "") }
+            Button(L("Nuova cartella…", "New folder…"), systemImage: "folder.badge.plus") { model.newFolder(in: "") }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("f:") {
             folderMenu(String(id.dropFirst(2)))
         } else if ids.count == 1, let id = ids.first, let w = model.workspace(AppModel.wsID(id)) {
-            Button(L("Apri", "Open")) { model.openWorkspace(w) }
-            Button(L("Apri chiudendo le altre sessioni", "Open closing the other sessions")) { model.openWorkspace(w, closeOthers: true) }
+            Button(L("Apri", "Open"), systemImage: "play") { model.openWorkspace(w) }
+            Button(L("Apri chiudendo le altre sessioni", "Open closing the other sessions"), systemImage: "square.grid.2x2") { model.openWorkspace(w, closeOthers: true) }
             if !w.isLast {
-            Button(L("Aggiorna con le schede aperte", "Update with the open tabs")) { model.updateWorkspace(w) }.disabled(model.openConnIDs.isEmpty)
+            Button(L("Aggiorna con le schede aperte", "Update with the open tabs"), systemImage: "arrow.triangle.2.circlepath") { model.updateWorkspace(w) }.disabled(model.openConnIDs.isEmpty)
             Divider()
-            Button(L("Rinomina…", "Rename…")) { model.renameWorkspace(w) }
-            Button(w.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
+            Button(L("Rinomina…", "Rename…"), systemImage: "pencil") { model.renameWorkspace(w) }
+            Button(w.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites"), systemImage: w.favorite ? "star.slash" : "star") {
                 model.setWorkspaceFavorite(w, !w.favorite)
             }
             Divider()
-            Button(L("Elimina…", "Delete…"), role: .destructive) { model.deleteWorkspace(w) }
+            Button(L("Elimina…", "Delete…"), systemImage: "trash", role: .destructive) { model.deleteWorkspace(w) }
             }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("g:"), let g = model.gateway(UInt64(id.dropFirst(2))) {
-            Button(L("Proprietà…", "Properties…")) { model.editingGateway = g }
+            Button(L("Proprietà…", "Properties…"), systemImage: "pencil") { model.editingGateway = g }
             Divider()
-            Button(L("Elimina gateway…", "Delete gateway…"), role: .destructive) { model.deleteGateway(g) }
+            Button(L("Elimina gateway…", "Delete gateway…"), systemImage: "trash", role: .destructive) { model.deleteGateway(g) }
         } else if ids.count == 1, let id = ids.first, id.hasPrefix("k:"), let c = model.credentials.first(where: { "k:\($0.id)" == id }) {
-            Button(L("Proprietà…", "Properties…")) { model.editingCredential = c }
-            Button(L("Duplica", "Duplicate")) { model.duplicateCredential(c) }
-            Menu(L("Copia negli appunti", "Copy to clipboard")) {
-                Button(L("Nome", "Name")) { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
+            Button(L("Proprietà…", "Properties…"), systemImage: "pencil") { model.editingCredential = c }
+            Button(L("Duplica", "Duplicate"), systemImage: "doc.on.doc") { model.duplicateCredential(c) }
+            Menu(L("Copia negli appunti", "Copy to clipboard"), systemImage: "doc.on.doc") {
+                Button(L("Nome", "Name"), systemImage: "textformat") { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
                 if !c.username.isEmpty {
                     let u = c.domain.isEmpty ? c.username : "\(c.domain)\\\(c.username)"
-                    Button(L("Nome utente", "Username")) { model.copyText(u, L("Nome utente copiato: \(u)", "Username copied: \(u)")) }
+                    Button(L("Nome utente", "Username"), systemImage: "person") { model.copyText(u, L("Nome utente copiato: \(u)", "Username copied: \(u)")) }
                 }
             }
             Divider()
-            Button(L("Elimina profilo…", "Delete profile…"), role: .destructive) { model.deleteCredential(c) }
+            Button(L("Elimina profilo…", "Delete profile…"), systemImage: "trash", role: .destructive) { model.deleteCredential(c) }
         } else if !conns.isEmpty {
             connMenu(conns)
         }
@@ -300,49 +300,49 @@ struct Sidebar: View {
 
     @ViewBuilder private func folderMenu(_ path: String) -> some View {
         let inside = model.connections.filter { normGroup($0.group) == path || normGroup($0.group).hasPrefix(path + "/") }
-        Button(L("Connetti tutte (\(inside.count))", "Connect all (\(inside.count))")) { model.openAll(inside) }.disabled(inside.isEmpty)
+        Button(L("Connetti tutte (\(inside.count))", "Connect all (\(inside.count))"), systemImage: "play") { model.openAll(inside) }.disabled(inside.isEmpty)
         Divider()
         newMenu(in: path)
-        Button(L("Nuova sottocartella…", "New subfolder…")) { model.newFolder(in: path) }
+        Button(L("Nuova sottocartella…", "New subfolder…"), systemImage: "folder.badge.plus") { model.newFolder(in: path) }
         Divider()
-        Button(L("Rinomina…", "Rename…")) { model.renameFolder(path) }
+        Button(L("Rinomina…", "Rename…"), systemImage: "pencil") { model.renameFolder(path) }
         ColorMenu(meta: meta) { model.setFolderStyle(path, color: $0) }
         IconMenu(meta: meta) { model.setFolderStyle(path, icon: $0) }
         MoveMenu(exclude: path) { model.moveFolder(path, to: $0) }
         Divider()
-        Button(L("Elimina cartella…", "Delete folder…"), role: .destructive) { model.deleteFolder(path) }
+        Button(L("Elimina cartella…", "Delete folder…"), systemImage: "trash", role: .destructive) { model.deleteFolder(path) }
     }
 
     @ViewBuilder private func connMenu(_ conns: [Conn]) -> some View {
-        Button(conns.count == 1 ? L("Connetti", "Connect") : L("Connetti tutte (\(conns.count))", "Connect all (\(conns.count))")) { model.openAll(conns) }
+        Button(conns.count == 1 ? L("Connetti", "Connect") : L("Connetti tutte (\(conns.count))", "Connect all (\(conns.count))"), systemImage: "play") { model.openAll(conns) }
         if conns.count == 1, let c = conns.first {
             if c.protocol == .rdp {
-                Button(L("Apri in Windows App", "Open in Windows App")) { model.openExternal(c) }
+                Button(L("Apri in Windows App", "Open in Windows App"), systemImage: "arrow.up.forward.app") { model.openExternal(c) }
             } else if c.protocol == .vnc {
-                Button(L("Apri in Condivisione schermo", "Open in Screen Sharing")) { model.openExternal(c) }
+                Button(L("Apri in Condivisione schermo", "Open in Screen Sharing"), systemImage: "arrow.up.forward.app") { model.openExternal(c) }
             }
             CommandsMenu(conn: c)
             Divider()
-            Button(L("Proprietà…", "Properties…")) { model.editing = c }
-            Button(L("Duplica", "Duplicate")) { model.duplicate(c) }
-            Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites")) {
+            Button(L("Proprietà…", "Properties…"), systemImage: "pencil") { model.editing = c }
+            Button(L("Duplica", "Duplicate"), systemImage: "doc.on.doc") { model.duplicate(c) }
+            Button(c.favorite ? L("Togli dai Preferiti", "Remove from Favorites") : L("Aggiungi ai Preferiti", "Add to Favorites"), systemImage: c.favorite ? "star.slash" : "star") {
                 model.toggleFavorite(c)
             }
-            Menu(L("Copia negli appunti", "Copy to clipboard")) {
-                Button(L("Nome utente", "Username")) { model.copyLogin(c, password: false) }
-                Button("Password") { model.copyLogin(c, password: true) }
+            Menu(L("Copia negli appunti", "Copy to clipboard"), systemImage: "doc.on.doc") {
+                Button(L("Nome utente", "Username"), systemImage: "person") { model.copyLogin(c, password: false) }
+                Button("Password", systemImage: "key") { model.copyLogin(c, password: true) }
                 Divider()
-                Button(L("Indirizzo (\(c.address))", "Address (\(c.address))")) { model.copyText(c.address, L("Indirizzo copiato: \(c.address)", "Address copied: \(c.address)")) }
-                if c.host != c.address { Button("Host (\(c.host))") { model.copyText(c.host, L("Host copiato: \(c.host)", "Host copied: \(c.host)")) } }
-                Button(L("Nome", "Name")) { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
+                Button(L("Indirizzo (\(c.address))", "Address (\(c.address))"), systemImage: "point.3.filled.connected.trianglepath.dotted") { model.copyText(c.address, L("Indirizzo copiato: \(c.address)", "Address copied: \(c.address)")) }
+                if c.host != c.address { Button("Host (\(c.host))", systemImage: "globe") { model.copyText(c.host, L("Host copiato: \(c.host)", "Host copied: \(c.host)")) } }
+                Button(L("Nome", "Name"), systemImage: "textformat") { model.copyText(c.name, L("Nome copiato: \(c.name)", "Name copied: \(c.name)")) }
             }
         } else {
-            Button(L("Accendi (Wake-on-LAN)", "Wake up (Wake-on-LAN)")) { model.wake(conns) }
+            Button(L("Accendi (Wake-on-LAN)", "Wake up (Wake-on-LAN)"), systemImage: "power") { model.wake(conns) }
         }
         WorkspaceMenu(conns: conns)
         if conns.contains(where: { $0.protocol != .local }) {
-            Menu(L("Credenziale", "Credential")) {
-                Button(L("Automatica (regole)", "Automatic (rules)")) { model.assignCredential(0, to: conns) }
+            Menu(L("Credenziale", "Credential"), systemImage: "key") {
+                Button(L("Automatica (regole)", "Automatic (rules)"), systemImage: "bolt") { model.assignCredential(0, to: conns) }
                 if !model.credentials.isEmpty { Divider() }
                 ForEach(model.credentials) { cr in
                     Button {
@@ -353,16 +353,16 @@ struct Sidebar: View {
                     }
                 }
                 Divider()
-                Button(L("Elemento 1Password…", "1Password item…")) { model.opLinkTarget = OpLinkTarget(conns: conns.map(\.id)) }
+                Button(L("Elemento 1Password…", "1Password item…"), systemImage: "lock") { model.opLinkTarget = OpLinkTarget(conns: conns.map(\.id)) }
             }
-            Menu(L("Gateway SSH", "SSH gateway")) {
+            Menu(L("Gateway SSH", "SSH gateway"), systemImage: "point.3.filled.connected.trianglepath.dotted") {
                 Button(L("Nessuno (collegamento diretto)", "None (direct connection)") + (conns.allSatisfy { ($0.ssh_gateway ?? 0) == 0 } ? "  ✓" : "")) { model.assignGateway(0, to: conns) }
                 if !model.gateways.isEmpty { Divider() }
                 ForEach(model.gateways) { g in
                     Button(g.name + (conns.allSatisfy { $0.ssh_gateway == g.id } ? "  ✓" : "")) { model.assignGateway(g.id, to: conns) }
                 }
                 Divider()
-                Button(L("Nuovo gateway SSH…", "New SSH gateway…")) { model.newGateway() }
+                Button(L("Nuovo gateway SSH…", "New SSH gateway…"), systemImage: "point.3.filled.connected.trianglepath.dotted") { model.newGateway() }
             }
         }
         Divider()
@@ -370,13 +370,13 @@ struct Sidebar: View {
         IconMenu(meta: meta) { model.setStyle(conns, icon: $0) }
         MoveMenu(exclude: nil) { model.moveConnections(conns.map(\.id), to: $0) }
         Divider()
-        Button(conns.count == 1 ? L("Elimina", "Delete") : L("Elimina (\(conns.count))", "Delete (\(conns.count))"), role: .destructive) {
+        Button(conns.count == 1 ? L("Elimina", "Delete") : L("Elimina (\(conns.count))", "Delete (\(conns.count))"), systemImage: "trash", role: .destructive) {
             model.delete(conns)
         }
     }
 
     @ViewBuilder private func newMenu(in folder: String) -> some View {
-        Menu(L("Nuova connessione", "New connection")) {
+        Menu(L("Nuova connessione", "New connection"), systemImage: "plus") {
             ForEach(Proto.allCases) { p in
                 Button { model.newConnection(p, in: folder) } label: { Label(p.label, systemImage: p.symbol) }
             }
@@ -663,20 +663,20 @@ struct TabButton: View {
             tab.focus()
         }
         .contextMenu {
-            Button(L("Riconnetti", "Reconnect")) { tab.reconnect() }.disabled(tab.running)
+            Button(L("Riconnetti", "Reconnect"), systemImage: "arrow.clockwise") { tab.reconnect() }.disabled(tab.running)
             if let c = conn {
                 if c.id >= (1 << 60) {
-                    Button(L("Salva come connessione…", "Save as connection…")) { model.keepAdhoc(c) }
+                    Button(L("Salva come connessione…", "Save as connection…"), systemImage: "plus") { model.keepAdhoc(c) }
                 } else {
-                    Button(L("Mostra nell'albero", "Show in tree")) { model.activeTab = nil; model.selection = ["c:\(c.id)"] }
+                    Button(L("Mostra nell'albero", "Show in tree"), systemImage: "sidebar.left") { model.activeTab = nil; model.selection = ["c:\(c.id)"] }
                     CommandsMenu(conn: c)
                 }
             }
             Divider()
-            Button(L("Salva le schede come spazio di lavoro…", "Save the tabs as a workspace…")) { model.newWorkspace() }
+            Button(L("Salva le schede come spazio di lavoro…", "Save the tabs as a workspace…"), systemImage: "plus") { model.newWorkspace() }
             Divider()
-            Button(L("Chiudi", "Close")) { model.close(tab) }
-            Button(L("Chiudi le altre", "Close the others")) { model.tabs.filter { $0.id != tab.id }.forEach(model.close) }
+            Button(L("Chiudi", "Close"), systemImage: "xmark") { model.close(tab) }
+            Button(L("Chiudi le altre", "Close the others"), systemImage: "xmark.square") { model.tabs.filter { $0.id != tab.id }.forEach(model.close) }
         }
     }
 }

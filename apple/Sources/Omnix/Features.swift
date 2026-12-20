@@ -405,7 +405,7 @@ struct CommandsMenu: View {
 
     var body: some View {
         let (list, wol) = model.commands(for: conn)
-        Menu(L("Comandi", "Commands")) {
+        Menu(L("Comandi", "Commands"), systemImage: "terminal") {
             if wol {
                 Button { model.wake([conn]) } label: { Label(L("Accendi (Wake-on-LAN)", "Wake up (Wake-on-LAN)"), systemImage: "power") }
                 if !list.isEmpty { Divider() }
@@ -437,7 +437,7 @@ struct WorkspaceMenu: View {
     let conns: [Conn]
 
     var body: some View {
-        Menu(L("Spazi di lavoro", "Workspaces")) {
+        Menu(L("Spazi di lavoro", "Workspaces"), systemImage: "square.grid.2x2") {
             ForEach(model.workspaces) { w in
                 let all = conns.allSatisfy { w.items.contains($0.id) }
                 Button { model.toggle(conns, in: w) } label: {
@@ -445,7 +445,7 @@ struct WorkspaceMenu: View {
                 }
             }
             if !model.workspaces.isEmpty { Divider() }
-            Button(L("Nuovo spazio di lavoro con queste…", "New workspace with these…")) { model.newWorkspace(with: conns.map(\.id)) }
+            Button(L("Nuovo spazio di lavoro con queste…", "New workspace with these…"), systemImage: "plus") { model.newWorkspace(with: conns.map(\.id)) }
         }
     }
 }
@@ -780,12 +780,12 @@ struct ConnTable: View {
             .contextMenu(forSelectionType: UInt64.self) { ids in
                 let list = ids.compactMap { model.conn($0) }
                 if !list.isEmpty {
-                    Button(L("Connetti", "Connect")) { model.openAll(list) }
+                    Button(L("Connetti", "Connect"), systemImage: "play") { model.openAll(list) }
                     if list.count == 1, let c = list.first {
-                        Button(L("Modifica…", "Edit…")) { model.editing = c }
+                        Button(L("Modifica…", "Edit…"), systemImage: "pencil") { model.editing = c }
                         CommandsMenu(conn: c)
                     }
-                    Button(L("Mostra nell'albero", "Show in tree")) { model.selection = Set(list.map { "c:\($0.id)" }) }
+                    Button(L("Mostra nell'albero", "Show in tree"), systemImage: "sidebar.left") { model.selection = Set(list.map { "c:\($0.id)" }) }
                 }
             } primaryAction: { ids in
                 model.openAll(ids.compactMap { model.conn($0) })
@@ -959,8 +959,8 @@ struct HomeDashboard: View {
             .buttonStyle(.plain)
             .onHover { hover = $0 }
             .contextMenu {
-                Button(L("Mostra nell'albero", "Show in tree")) { model.selection = ["c:\(conn.id)"] }
-                Button(L("Modifica…", "Edit…")) { model.editing = conn }
+                Button(L("Mostra nell'albero", "Show in tree"), systemImage: "sidebar.left") { model.selection = ["c:\(conn.id)"] }
+                Button(L("Modifica…", "Edit…"), systemImage: "pencil") { model.editing = conn }
             }
         }
     }
