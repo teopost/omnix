@@ -140,6 +140,16 @@ struct Sidebar: View {
                 SectionHeader(title: L("Preferiti", "Favorites"), symbol: "star.fill")
             }
         }
+        Section(isExpanded: model.sectionExpanded(SectionKey.workspaces)) {
+            ForEach(model.workspaces) { w in WorkspaceRow(workspace: w).tag("w:\(w.id)") }
+            if model.workspaces.isEmpty {
+                Hint(text: L("Salva le schede aperte come spazio di lavoro", "Save the open tabs as a workspace"))
+            }
+        } header: {
+            SectionHeader(title: L("Spazi di lavoro", "Workspaces"), symbol: "square.stack.3d.up.fill") {
+                Button(L("Nuovo con le schede aperte…", "New with the open tabs…")) { model.newWorkspace() }
+            }
+        }
         Section(isExpanded: model.sectionExpanded(SectionKey.connections)) {
             ForEach(model.tree) { node in
                 NodeView(node: node, dropTarget: dropTarget)
@@ -152,14 +162,14 @@ struct Sidebar: View {
             }
             .dropDestination(for: String.self) { items, _ in model.drop(items, into: "") }
         }
-        Section(isExpanded: model.sectionExpanded(SectionKey.workspaces)) {
-            ForEach(model.workspaces) { w in WorkspaceRow(workspace: w).tag("w:\(w.id)") }
-            if model.workspaces.isEmpty {
-                Hint(text: L("Salva le schede aperte come spazio di lavoro", "Save the open tabs as a workspace"))
+        Section(isExpanded: model.sectionExpanded(SectionKey.credentials)) {
+            ForEach(model.credentials) { c in CredentialRow(cred: c).tag("k:\(c.id)") }
+            if model.credentials.isEmpty {
+                Hint(text: L("Utente e password usati da più connessioni", "Username and password shared by connections"))
             }
         } header: {
-            SectionHeader(title: L("Spazi di lavoro", "Workspaces"), symbol: "square.stack.3d.up.fill") {
-                Button(L("Nuovo con le schede aperte…", "New with the open tabs…")) { model.newWorkspace() }
+            SectionHeader(title: L("Credenziali", "Credentials"), symbol: "person.badge.key.fill") {
+                Button(L("Nuovo profilo…", "New profile…")) { model.newCredential() }
             }
         }
         Section(isExpanded: model.sectionExpanded(SectionKey.gateways)) {
@@ -170,16 +180,6 @@ struct Sidebar: View {
         } header: {
             SectionHeader(title: L("Gateway SSH", "SSH gateways"), symbol: "point.3.connected.trianglepath.dotted") {
                 Button(L("Nuovo gateway SSH…", "New SSH gateway…")) { model.newGateway() }
-            }
-        }
-        Section(isExpanded: model.sectionExpanded(SectionKey.credentials)) {
-            ForEach(model.credentials) { c in CredentialRow(cred: c).tag("k:\(c.id)") }
-            if model.credentials.isEmpty {
-                Hint(text: L("Utente e password usati da più connessioni", "Username and password shared by connections"))
-            }
-        } header: {
-            SectionHeader(title: L("Credenziali", "Credentials"), symbol: "person.badge.key.fill") {
-                Button(L("Nuovo profilo…", "New profile…")) { model.newCredential() }
             }
         }
     }
