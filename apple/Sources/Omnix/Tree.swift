@@ -260,7 +260,7 @@ struct IconMenu: View {
             Button(L("Predefinita", "Default")) { action("") }
             Divider()
             ForEach(meta.icons, id: \.key) { i in
-                Button { action(i.key) } label: { Label(i.name, systemImage: sfSymbol(forIcon: i.key) ?? "questionmark") }
+                Button { action(i.key) } label: { IconLabel(name: i.name, key: i.key) }
             }
         }
     }

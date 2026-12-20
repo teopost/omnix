@@ -196,3 +196,64 @@ extension Conn {
     /// Colore: quello della connessione (o delle regole), altrimenti del protocollo.
     var glyphColor: Color { WinPalette.hex(color) ?? self.protocol.tint }
 }
+
+// MARK: - immagini per menu ed elenchi (anche i glifi disegnati a mano)
+
+extension Glyph {
+    /// Immagine del glifo per menu e Picker: simbolo SF, oppure VMware / 1Password disegnati
+    /// come nell'albero (immagine "template": prende il colore del menu).
+    var image: Image {
+        if let sf { return Image(systemName: sf) }
+        let side: CGFloat = 16
+        #if os(macOS)
+        let img = NSImage(size: NSSize(width: side, height: side), flipped: true) { _ in
+            if let ctx = NSGraphicsContext.current?.cgContext { self.draw(in: ctx, side: side) }
+            return true
+        }
+        img.isTemplate = true
+        return Image(nsImage: img)
+        #else
+        let img = UIGraphicsImageRenderer(size: CGSize(width: side, height: side)).image { r in self.draw(in: r.cgContext, side: side) }
+        return Image(uiImage: img.withRenderingMode(.alwaysTemplate))
+        #endif
+    }
+
+    /// Stesso disegno di `GlyphView` (e di src/gfx.rs su Windows), in nero.
+    fileprivate func draw(in ctx: CGContext, side s: CGFloat) {
+        ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+        ctx.setFillColor(CGColor(gray: 0, alpha: 1))
+        switch self {
+        case .vmware:
+            let inner = s * 0.86, pad = (s - inner) / 2
+            let side = inner * 0.62, step = (inner - side) / 2, w = max(inner * 0.1, 1.2)
+            ctx.setLineWidth(w)
+            for i in 0..<3 {
+                let o = pad + step * CGFloat(i)
+                ctx.addPath(CGPath(roundedRect: CGRect(x: o + w / 2, y: o + w / 2, width: side - w, height: side - w),
+                                   cornerWidth: inner * 0.08, cornerHeight: inner * 0.08, transform: nil))
+                ctx.strokePath()
+            }
+        case .onePassword:
+            let inner = s * 0.86, pad = (s - inner) / 2
+            let w = max(inner * 0.11, 1.2)
+            ctx.setLineWidth(w)
+            ctx.strokeEllipse(in: CGRect(x: pad + w / 2, y: pad + w / 2, width: inner - w, height: inner - w))
+            let bw = max(inner * 0.17, 2)
+            ctx.addPath(CGPath(roundedRect: CGRect(x: pad + (inner - bw) / 2, y: pad + inner * 0.25, width: bw, height: inner * 0.5),
+                               cornerWidth: bw / 2, cornerHeight: bw / 2, transform: nil))
+            ctx.fillPath()
+        default:
+            break
+        }
+    }
+}
+
+/// Voce con l'icona di Omnix (chiave di look::ICONS) come nell'albero.
+struct IconLabel: View {
+    let name: String
+    let key: String
+
+    var body: some View {
+        Label { Text(name) } icon: { Glyph.icon(key)?.image ?? Image(systemName: "questionmark") }
+    }
+}

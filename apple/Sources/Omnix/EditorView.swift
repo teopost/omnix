@@ -213,7 +213,7 @@ struct EditorView: View {
             }
             Picker(L("Icona", "Icon"), selection: $e.icon) {
                 Label(L("Del protocollo", "Protocol's"), systemImage: e.protocol.symbol).tag("")
-                ForEach(meta.icons, id: \.key) { i in Label(i.name, systemImage: sfSymbol(forIcon: i.key) ?? "questionmark").tag(i.key) }
+                ForEach(meta.icons, id: \.key) { i in IconLabel(name: i.name, key: i.key).tag(i.key) }
             }
             Toggle(L("Nei Preferiti", "In Favorites"), isOn: $e.favorite)
         }

@@ -140,7 +140,7 @@ struct PadEditor: View {
                     }
                     Picker(L("Icona", "Icon"), selection: $icon) {
                         Text(L("(automatica)", "(automatic)")).tag("")
-                        ForEach(meta.icons, id: \.key) { c in Label(c.name, systemImage: sfSymbol(forIcon: c.key) ?? "questionmark").tag(c.key) }
+                        ForEach(meta.icons, id: \.key) { c in IconLabel(name: c.name, key: c.key).tag(c.key) }
                     }
                 }
                 Section(L("Descrizione e note", "Description and notes")) {

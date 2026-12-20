@@ -296,7 +296,7 @@ struct RulesSettings: View {
                 }
                 Picker(L("Icona", "Icon"), selection: bind(i, \.icon)) {
                     Text(L("(invariata)", "(unchanged)")).tag("")
-                    ForEach(meta.icons, id: \.key) { c in Label(c.name, systemImage: sfSymbol(forIcon: c.key) ?? "questionmark").tag(c.key) }
+                    ForEach(meta.icons, id: \.key) { c in IconLabel(name: c.name, key: c.key).tag(c.key) }
                 }
             }
             Section {
