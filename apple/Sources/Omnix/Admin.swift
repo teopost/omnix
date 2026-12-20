@@ -19,7 +19,7 @@ extension SwiftUI.Color {
 extension LocalProcessTerminalView {
     /// Applica schema di colori, font, cursore e cronologia.
     func apply(_ s: TermLook) {
-        let size = CGFloat(s.size > 0 ? s.size : 13)
+        let size = CGFloat(s.size > 0 ? s.size : 14)
         font = NSFont(name: s.font, size: size) ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
         nativeForegroundColor = NSColor(rgb: s.fg)
         nativeBackgroundColor = NSColor(rgb: s.bg)
@@ -93,7 +93,7 @@ struct TerminalSettings: View {
     @State private var schemes: [SchemeDef] = []
     @State private var scheme = ""
     @State private var font = ""
-    @State private var size = 13.0
+    @State private var size = 14.0
     @State private var cursor = "block"
     @State private var bold = true
     @State private var scrollback = 20000

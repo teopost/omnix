@@ -20,9 +20,13 @@ pub struct TermStyle {
     pub scrollback: u32,
 }
 
+/// Dimensione predefinita del carattere: 11 punti su Windows (a 96 dpi), 14 su Mac e iPad
+/// (circa la stessa altezza sullo schermo).
+pub const DEFAULT_SIZE: f32 = if cfg!(windows) { 11.0 } else { 14.0 };
+
 impl Default for TermStyle {
     fn default() -> Self {
-        TermStyle { scheme: SCHEMES[0].name.into(), font: String::new(), size: 11.0, cursor: CursorKind::Block, bold_bright: true, scrollback: 20000 }
+        TermStyle { scheme: SCHEMES[0].name.into(), font: String::new(), size: DEFAULT_SIZE, cursor: CursorKind::Block, bold_bright: true, scrollback: 20000 }
     }
 }
 

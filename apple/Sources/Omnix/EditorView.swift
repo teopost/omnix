@@ -333,7 +333,7 @@ struct EditorView: View {
                 ForEach([9.0, 10, 11, 12, 13, 14, 15, 16, 18, 20, 24, 28], id: \.self) { Text("\(Int($0)) pt").tag($0) }
             }
             if !e.term.scheme.isEmpty {
-                SchemePreview(scheme: schemes.first { $0.name == e.term.scheme }, font: e.term.font, size: e.term.size > 0 ? e.term.size : 13)
+                SchemePreview(scheme: schemes.first { $0.name == e.term.scheme }, font: e.term.font, size: e.term.size > 0 ? e.term.size : 14)
             }
         }
     }

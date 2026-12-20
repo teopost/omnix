@@ -44,7 +44,7 @@ final class TermTab: SessionTab, LocalProcessTerminalViewDelegate {
         super.init(connID: connID, title: spec.title ?? "Omnix")
         view.processDelegate = self
         view.tab = self
-        view.font = NSFont.monospacedSystemFont(ofSize: 13, weight: .regular)
+        view.font = NSFont.monospacedSystemFont(ofSize: 14, weight: .regular)
         let out = lastOutput
         view.setProcessOutputHandler { out.touch() }
         if let s = spec.style { view.apply(s) }

@@ -178,7 +178,7 @@ extension UIColor {
 extension TerminalView {
     /// Schema di colori, font, cursore e cronologia (impostazioni di Omnix).
     func applyLook(_ s: TermLook) {
-        let size = CGFloat(s.size > 0 ? s.size : 13)
+        let size = CGFloat(s.size > 0 ? s.size : 14)
         font = UIFont(name: s.font, size: size) ?? UIFont.monospacedSystemFont(ofSize: size, weight: .regular)
         nativeForegroundColor = UIColor(rgb: s.fg)
         nativeBackgroundColor = UIColor(rgb: s.bg)
