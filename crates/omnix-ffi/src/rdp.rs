@@ -215,6 +215,21 @@ pub fn start(sh: Arc<Shared>, spec: OpenSpec) -> Rdp {
     }
 }
 
+/// Utente e dominio per CredSSP. Un dominio in forma DNS ("horsa.it") non è il nome NetBIOS
+/// che NTLM si aspetta: Windows (mstsc) lo risolve da sé, qui si manda il nome nella forma UPN
+/// "utente@horsa.it" senza dominio, come FreeRDP. "DOMINIO\\utente" e "utente@dominio" scritti
+/// nel nome utente restano come sono.
+pub(crate) fn login_identity(user: &str, domain: &str) -> (String, Option<String>) {
+    let (u, d) = (user.trim(), domain.trim());
+    if d.is_empty() || u.contains('\\') || u.contains('@') {
+        (u.to_string(), None)
+    } else if d.contains('.') {
+        (format!("{u}@{d}"), None)
+    } else {
+        (u.to_string(), Some(d.to_string()))
+    }
+}
+
 fn run(
     sh: &Arc<Shared>,
     sender: &Mutex<Option<RdpInputSender>>,
@@ -257,9 +272,10 @@ fn run(
         return Err(format!("file .rdp: {}", errs.iter().map(|e| format!("{e:?}")).collect::<Vec<_>>().join("; ")));
     }
     let mut b = ConfigBuilder::from_property_set(&ps).map_err(|e| format!("{e:#}"))?;
-    b = b.with_username(c.username.trim()).with_password(password.clone());
-    if !c.domain.trim().is_empty() {
-        b = b.with_domain(c.domain.trim());
+    let (user, domain) = login_identity(&c.username, &c.domain);
+    b = b.with_username(&user).with_password(password.clone());
+    if let Some(d) = &domain {
+        b = b.with_domain(d);
     }
     if !c.gateway.trim().is_empty() {
         // Come «usa le stesse credenziali per il gateway» di Windows.
@@ -399,4 +415,18 @@ fn run(
         sh.emit(EV_CLOSED, t!("Connessione chiusa.", "Connection closed."));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::login_identity;
+
+    #[test]
+    fn identity() {
+        assert_eq!(login_identity("admin.tdr", "horsa.it"), ("admin.tdr@horsa.it".into(), None));
+        assert_eq!(login_identity("admin", "HORSA"), ("admin".into(), Some("HORSA".into())));
+        assert_eq!(login_identity("admin", ""), ("admin".into(), None));
+        assert_eq!(login_identity("HORSA\\admin", "x.it"), ("HORSA\\admin".into(), None));
+        assert_eq!(login_identity("a@b.it", "x.it"), ("a@b.it".into(), None));
+    }
 }
