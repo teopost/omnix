@@ -252,7 +252,7 @@ pub fn icon<'a>(rules: &'a [Rule], c: &Connection) -> Option<&'a str> {
 
 /// Nomi dei custom attribute presenti sulle connessioni (per le tendine dell'editor).
 pub fn known_attributes(conns: &[Connection]) -> Vec<String> {
-    let mut v: Vec<String> = conns.iter().filter_map(|c| c.vm.as_ref()).flat_map(|vm| vm.fields.keys().cloned()).filter(|k| k != "note").collect();
+    let mut v: Vec<String> = conns.iter().filter_map(|c| c.vm.as_ref()).flat_map(|vm| vm.fields.keys().cloned()).collect();
     v.sort();
     v.dedup();
     v

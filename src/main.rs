@@ -5,7 +5,7 @@
 extern crate omnix_core;
 
 // Moduli condivisi (crate omnix-core): restano raggiungibili come `crate::store` ecc.
-use omnix_core::{creds, http, i18n, import, look, onepass, rfb, rules, store, termstyle, tree, vcenter};
+use omnix_core::{creds, eos, http, i18n, import, look, onepass, rfb, rules, store, termstyle, tree, vcenter};
 
 mod aboutdlg;
 mod commands;
@@ -32,6 +32,7 @@ mod transfer;
 mod update;
 mod vnc;
 mod traypeek;
+mod tabtip;
 mod util;
 mod gateway;
 
@@ -176,6 +177,7 @@ fn main() {
     menu::register_class();
     spotlight::register_class();
     traypeek::register_class();
+    tabtip::register_class();
     rdp::register_class();
     vnc::register_class();
     term::register_class();

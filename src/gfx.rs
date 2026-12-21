@@ -452,7 +452,11 @@ impl Painter {
     /// Glifo dell'icon font (Segoe Fluent Icons / MDL2) centrato nel rettangolo.
     pub fn icon(&self, glyph: char, r: R, font: Font, c: u32) {
         if glyph == glyph::VMWARE {
-            self.vmware(r, font, c);
+            self.vmware(r, font, c, 3);
+            return;
+        }
+        if glyph == glyph::ESXI {
+            self.vmware(r, font, c, 2);
             return;
         }
         if glyph == glyph::ONEPASSWORD {
@@ -462,9 +466,9 @@ impl Painter {
         self.text(&glyph.to_string(), r, font, c, Align::Center);
     }
 
-    /// Simbolo VMware (non c'è nei font di icone): tre quadrati intrecciati in diagonale,
-    /// grande come un glifo del font `font` e centrato in `r`.
-    fn vmware(&self, r: R, font: Font, c: u32) {
+    /// Simbolo VMware (non c'è nei font di icone): `n` quadrati intrecciati in diagonale (tre
+    /// per vCenter, due per un host ESXi), grande come un glifo del font `font` e centrato in `r`.
+    fn vmware(&self, r: R, font: Font, c: u32, n: usize) {
         let s: f32 = match font {
             Font::IconSmall => 12.0,
             Font::IconLarge => 28.0,
@@ -472,10 +476,10 @@ impl Painter {
         };
         let s = s.min(r.w).min(r.h);
         let (x0, y0) = (r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0);
-        let side = s * 0.62;
-        let step = (s - side) / 2.0;
+        let side = if n == 2 { s * 0.68 } else { s * 0.62 };
+        let step = (s - side) / (n.max(2) - 1) as f32;
         let width = (s * 0.1).max(1.2);
-        for i in 0..3 {
+        for i in 0..n {
             let off = step * i as f32;
             let q = R::new(x0 + off, y0 + off, side, side);
             self.round_stroke(q, s * 0.08, c, width);
@@ -527,6 +531,8 @@ pub mod glyph {
     pub const VMWARE: char = '\u{F0E01}';
     /// Simbolo 1Password, disegnato a mano da `Painter::icon`.
     pub const ONEPASSWORD: char = '\u{F0E02}';
+    /// Simbolo VMware ESXi (due quadrati invece di tre), disegnato a mano da `Painter::icon`.
+    pub const ESXI: char = '\u{F0E03}';
     pub const MONITOR: char = '\u{E7F4}';
     /// VNC (schermo remoto condiviso).
     pub const VNC: char = '\u{E8AF}';
@@ -564,6 +570,7 @@ pub mod glyph {
     pub const GLOBE: char = '\u{E774}';
     pub const IMPORT: char = '\u{E8B5}';
     pub const DOWNLOAD: char = '\u{E896}';
+    pub const CALENDAR: char = '\u{E787}';
     pub const CHECK: char = '\u{E73E}';
     pub const WARNING: char = '\u{E7BA}';
     pub const INFO: char = '\u{E946}';

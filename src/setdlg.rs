@@ -13,7 +13,7 @@ use crate::dialogs::PasswordChange;
 use crate::form::*;
 use crate::store::Store;
 use crate::util::*;
-use crate::vcenter::{parse_attr_list, GroupBy, MissingAttr, VcenterSource};
+use crate::vcenter::{parse_attr_list, AttrView, GroupBy, MissingAttr, VcenterSource};
 
 const ID_LIST: i32 = 200;
 const ID_NEW: i32 = 201;
@@ -45,6 +45,17 @@ const ID_ONSTART: i32 = 238;
 const ID_ATTRS: i32 = 241;
 const ID_ATTRBTN: i32 = 242;
 const ID_MISSING: i32 = 243;
+/// Pulsante "Attributi mostrati…" e finestre degli attributi.
+const ID_ATTRVIEW: i32 = 260;
+const ID_AV_LIST: i32 = 261;
+const ID_AV_EDIT: i32 = 262;
+const ID_AV_UP: i32 = 263;
+const ID_AV_DOWN: i32 = 264;
+const ID_AV_RESET: i32 = 265;
+const ID_AV_LABEL: i32 = 266;
+const ID_AV_ICON: i32 = 267;
+const ID_AV_SHOW: i32 = 268;
+const ID_AV_SENS: i32 = 269;
 const ID_GHOST: i32 = 250;
 const ID_GPORT: i32 = 251;
 const ID_GCRED: i32 = 252;
@@ -674,13 +685,24 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     let missing: Vec<String> = MissingAttr::ALL.iter().map(|m| m.label().to_string()).collect();
     f.row_combo_s(t!("Se l'attributo manca", "If the attribute is missing"), ID_MISSING, &missing, MissingAttr::ALL.iter().position(|m| *m == src.missing_attr).unwrap_or(0));
     let root = f.row_edit(t!("Cartella radice", "Root folder"), ID_ROOT, &src.root, 0);
-    set_cue(root, t!("vuoto = direttamente nella radice", "empty = directly in the root"));
+    set_cue(root, t!("vuoto = nome della sorgente", "empty = source name"));
     f.row_check(t!("Includi le VM spente", "Include powered-off VMs"), ID_INCLOFF, src.include_powered_off);
     f.row_check(t!("Nascondi le VM spente nel pannello", "Hide powered-off VMs in the panel"), ID_HIDEOFF, src.hide_powered_off);
     f.row_check(t!("Nascondile anche dalla ricerca e da Ctrl+K", "Hide them from search and Ctrl+K too"), ID_HIDEOFFS, src.hide_powered_off_search);
     f.row_check(t!("Connetti per indirizzo IP invece che per nome DNS", "Connect by IP address instead of DNS name"), ID_USEIP, src.use_ip);
     f.row_check(t!("Importa le annotazioni come note (rischio password)", "Import annotations as notes (password risk)"), ID_NOTES, src.import_notes);
     f.row_check(t!("Sincronizza all'avvio di Omnix", "Sync when Omnix starts"), ID_ONSTART, src.sync_on_start);
+
+    f.section(t!("Custom attribute", "Custom attributes"));
+    f.row_button_note(
+        ID_ATTRVIEW,
+        t!("Attributi mostrati…", "Shown attributes…"),
+        170.0,
+        t!(
+            "Icona, etichetta e ordine degli attributi nel tooltip delle schede e nella Dashboard. Quelli sensibili non vengono salvati.",
+            "Icon, label and order of the attributes in the tab tooltip and in the Dashboard. Sensitive ones are not saved."
+        ),
+    );
 
     f.section(t!("Credenziali delle VM", "VM credentials"));
     f.note_line(t!(
@@ -695,7 +717,17 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     let all_creds = store.credentials.clone();
     let cids2 = cids.clone();
     let base = src.clone();
+    // Attributi: quelli configurati più quelli presenti nelle VM già importate.
+    let prefix = format!("vc:{}:", src.id);
+    let found = crate::vcenter::attr_names(store.connections.iter().filter(|c| c.source.starts_with(&prefix)).filter_map(|c| c.vm.as_ref()).map(|v| &v.fields));
+    let mut start = src.clone();
+    start.merge_attrs(&found);
+    let attrs = Rc::new(RefCell::new(start.attrs));
+    let attrs2 = attrs.clone();
+    // Copie per il controllo della cartella radice (il gestore dei comandi è 'static).
+    let (others, probe_src) = (store.vcenters.clone(), src.clone());
     f.set_command(Box::new(move |f: &Form, id, code| match id {
+        ID_ATTRVIEW => edit_attr_views(f.hwnd, &attrs2, &found),
         ID_GROUPBY if code == 1 => apply_groupby(f),
         ID_INCLOFF | ID_HIDEOFF => apply_hideoff(f),
         ID_ATTRBTN => pick_attribute(f, &base, &all_creds, &cids2),
@@ -710,6 +742,23 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
                     t!(
                         "Indica almeno un custom attribute per il raggruppamento (pulsante … per sceglierli dal vCenter).",
                         "Enter at least one custom attribute for grouping (… button to choose them from vCenter)."
+                    ),
+                    "Omnix",
+                    MB_ICONWARNING,
+                );
+                return;
+            }
+            let mut probe = probe_src.clone();
+            probe.name = f.text(ID_NAME).trim().to_string();
+            probe.root = f.text(ID_ROOT).trim().to_string();
+            let root = probe.root_folder();
+            if let Some(other) = crate::vcenter::root_taken(&others, probe.id, &root) {
+                message_box(
+                    f.hwnd,
+                    &tf!(
+                        "La cartella radice \"{root}\" è già usata da \"{}\". Ogni vCenter o host ESXi deve avere la sua: cambia il nome o la cartella radice.",
+                        "The root folder \"{root}\" is already used by \"{}\". Each vCenter or ESXi host needs its own: change the name or the root folder.",
+                        other.name
                     ),
                     "Omnix",
                     MB_ICONWARNING,
@@ -754,7 +803,137 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     v.use_ip = f.checked(ID_USEIP);
     v.import_notes = f.checked(ID_NOTES);
     v.sync_on_start = f.checked(ID_ONSTART);
+    v.attrs = attrs.borrow().clone();
     Some(v)
+}
+
+/// Riga dell'elenco degli attributi.
+fn attr_line(a: &AttrView) -> String {
+    let icon = crate::look::ATTR_ICONS.iter().find(|i| i.key == a.icon).map(|i| i.label()).unwrap_or("");
+    let state = if a.sensitive {
+        t!("sensibile, non salvato", "sensitive, not saved")
+    } else if a.show {
+        t!("mostrato", "shown")
+    } else {
+        t!("nascosto", "hidden")
+    };
+    format!("{}   ·   {}   ·   {icon}   ·   {state}", a.display_label(), a.name)
+}
+
+/// Elenco degli attributi della sorgente: ordine, icona, etichetta, visibilità.
+fn edit_attr_views(owner: HWND, attrs: &Rc<RefCell<Vec<AttrView>>>, found: &std::collections::BTreeMap<String, usize>) {
+    const W: i32 = 680;
+    let list = Rc::new(RefCell::new(attrs.borrow().clone()));
+    let lines = |l: &[AttrView]| -> Vec<String> { l.iter().map(attr_line).collect() };
+    let mut f = Form::new(owner, t!("Attributi mostrati", "Shown attributes"), W, 520);
+    f.paragraph(
+        t!(
+            "Come compaiono i custom attribute del vCenter nel tooltip delle schede e nella Dashboard, in questo ordine. L'elenco si completa da solo a ogni sincronizzazione: gli attributi nuovi ricevono un'icona in base al nome, e quelli con nomi come note o password partono come sensibili (il valore non viene salvato in Omnix).",
+            "How the vCenter custom attributes appear in the tab tooltip and in the Dashboard, in this order. The list fills in by itself at every sync: new attributes get an icon based on their name, and those named like note or password start as sensitive (the value is not saved in Omnix)."
+        ),
+        Some((crate::gfx::glyph::LIST, crate::theme::pal().accent)),
+    );
+    f.row_list(ID_AV_LIST, 300);
+    let first = lines(&list.borrow());
+    f.list_set(ID_AV_LIST, &first, if first.is_empty() { None } else { Some(0) });
+    f.button_bar(&[
+        (ID_AV_EDIT, t!("Modifica…", "Edit…"), 110),
+        (ID_AV_UP, t!("Su", "Up"), 64),
+        (ID_AV_DOWN, t!("Giù", "Down"), 64),
+        (ID_AV_RESET, t!("Ripristina i valori iniziali", "Restore the defaults"), 210),
+    ]);
+    f.buttons("OK", W);
+    f.fit_height(W);
+    let l2 = list.clone();
+    let found = found.clone();
+    f.set_command(Box::new(move |f: &Form, id, code| {
+        let sel = f.list_sel(ID_AV_LIST);
+        let refresh = |f: &Form, l: &[AttrView], sel: Option<usize>| f.list_set(ID_AV_LIST, &lines(l), sel);
+        match id {
+            _ if id == ID_AV_EDIT || (id == ID_AV_LIST && code == LBN_DBLCLK) => {
+                let Some(i) = sel else { return };
+                let cur = l2.borrow()[i].clone();
+                if let Some(a) = edit_attr_view(f.hwnd, &cur) {
+                    l2.borrow_mut()[i] = a;
+                    refresh(f, &l2.borrow(), Some(i));
+                }
+            }
+            ID_AV_UP | ID_AV_DOWN => {
+                let Some(i) = sel else { return };
+                let n = l2.borrow().len();
+                let j = if id == ID_AV_UP { i.checked_sub(1) } else { (i + 1 < n).then_some(i + 1) };
+                if let Some(j) = j {
+                    l2.borrow_mut().swap(i, j);
+                    refresh(f, &l2.borrow(), Some(j));
+                }
+            }
+            ID_AV_RESET => {
+                let q = t!(
+                    "Rimettere icone, etichette, ordine e visibilità come li sceglie Omnix in base ai nomi degli attributi?",
+                    "Reset icons, labels, order and visibility to what Omnix picks from the attribute names?"
+                );
+                if message_box(f.hwnd, q, "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES {
+                    return;
+                }
+                let mut names = found.clone();
+                for a in l2.borrow().iter() {
+                    names.entry(a.name.clone()).or_insert(0);
+                }
+                let mut fresh = VcenterSource::default();
+                fresh.merge_attrs(&names);
+                *l2.borrow_mut() = fresh.attrs;
+                let n = l2.borrow().len();
+                refresh(f, &l2.borrow(), if n == 0 { None } else { Some(0) });
+            }
+            IDOK_ => f.close(IDOK_),
+            IDCANCEL_ => f.close(IDCANCEL_),
+            _ => {}
+        }
+    }));
+    let lb = f.item(ID_AV_LIST);
+    if f.run_modal(owner, lb) == IDOK_ {
+        *attrs.borrow_mut() = list.borrow().clone();
+    }
+}
+
+/// Un attributo: etichetta, icona, mostrato, sensibile.
+fn edit_attr_view(owner: HWND, a: &AttrView) -> Option<AttrView> {
+    const W: i32 = 560;
+    let mut f = Form::new(owner, &tf!("Attributo «{}»", "Attribute \"{}\"", a.name), W, 400);
+    let auto = AttrView { label: String::new(), ..a.clone() }.display_label();
+    let label = f.row_edit(t!("Etichetta", "Label"), ID_AV_LABEL, &a.label, 0);
+    set_cue(label, &tf!("vuota = {auto}", "empty = {auto}"));
+    let icons = crate::look::ATTR_ICONS;
+    let names: Vec<String> = icons.iter().map(|i| i.label().to_string()).collect();
+    f.row_combo_s(t!("Icona", "Icon"), ID_AV_ICON, &names, icons.iter().position(|i| i.key == a.icon).unwrap_or(0));
+    f.set_combo_icons(ID_AV_ICON, icons.iter().map(|i| Some(i.glyph)).collect());
+    f.row_check(t!("Mostra nel tooltip delle schede e nella Dashboard", "Show in the tab tooltip and in the Dashboard"), ID_AV_SHOW, a.show && !a.sensitive);
+    f.row_check(t!("Sensibile: non salvare il valore in Omnix", "Sensitive: do not save the value in Omnix"), ID_AV_SENS, a.sensitive);
+    f.note_line(t!(
+        "Per gli attributi che possono contenere password. Vale dalla prossima sincronizzazione; non si può usare nelle regole.",
+        "For attributes that may contain passwords. Applies from the next sync; it cannot be used in rules."
+    ));
+    f.buttons("OK", W);
+    f.fit_height(W);
+    let apply = |f: &Form| f.enable(ID_AV_SHOW, !f.checked(ID_AV_SENS));
+    apply(&f);
+    f.set_command(Box::new(move |f: &Form, id, _| match id {
+        ID_AV_SENS => apply(f),
+        IDOK_ => f.close(IDOK_),
+        IDCANCEL_ => f.close(IDCANCEL_),
+        _ => {}
+    }));
+    if f.run_modal(owner, label) != IDOK_ {
+        return None;
+    }
+    let sensitive = f.checked(ID_AV_SENS);
+    Some(AttrView {
+        name: a.name.clone(),
+        label: f.text(ID_AV_LABEL).trim().to_string(),
+        icon: icons.get(f.combo_sel(ID_AV_ICON)).map(|i| i.key.to_string()).unwrap_or_else(|| "note".into()),
+        show: !sensitive && f.checked(ID_AV_SHOW),
+        sensitive,
+    })
 }
 
 /// "Nascondi" ha senso solo se le VM spente si importano; "anche dalla ricerca" solo se si nascondono.

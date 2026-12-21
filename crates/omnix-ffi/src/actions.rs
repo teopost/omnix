@@ -135,10 +135,14 @@ fn vc_sync(id: u64) -> Result<Value, String> {
     // Si rilegge: nel frattempo i dati possono essere cambiati.
     let mut store = load()?;
     let out = match result {
-        Ok(vms) => {
+        Ok(inv) => {
+            let mut src = src.clone();
+            src.esxi = inv.esxi;
+            let vms = inv.vms;
             let st = omnix_core::vcenter::apply(&mut store, &src, &vms);
             let summary = st.summary();
             if let Some(v) = store.vcenters.iter_mut().find(|v| v.id == id) {
+                v.esxi = inv.esxi;
                 v.last_sync = omnix_core::platform::now_label();
                 v.last_result = summary.clone();
             }

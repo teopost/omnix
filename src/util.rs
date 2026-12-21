@@ -162,6 +162,24 @@ impl CopyTable {
         out
     }
 
+    /// CSV per Excel: UTF-8 con BOM, separatore di elenco di Windows (";" in italiano).
+    pub fn to_csv(&self, sep: char) -> String {
+        let cell = |c: &str| {
+            let c = c.replace(['\r', '\n'], " ");
+            if c.contains(sep) || c.contains('"') || c.starts_with(' ') || c.ends_with(' ') {
+                format!("\"{}\"", c.replace('"', "\"\""))
+            } else {
+                c
+            }
+        };
+        let mut out = String::from("\u{FEFF}");
+        for row in std::iter::once(&self.header).filter(|h| !h.is_empty()).chain(self.rows.iter()) {
+            out.push_str(&row.iter().map(|c| cell(c)).collect::<Vec<_>>().join(&sep.to_string()));
+            out.push_str("\r\n");
+        }
+        out
+    }
+
     pub fn to_html(&self) -> String {
         const FONT: &str = "font-family:'Segoe UI',Arial,sans-serif;font-size:10pt";
         const CELL: &str = "border:1px solid #c8c8c8;padding:4px 8px;text-align:left;vertical-align:top";
@@ -348,4 +366,13 @@ pub fn autostart_set(on: bool) -> bool {
         let _ = RegCloseKey(key);
         ok
     }
+}
+
+/// Separatore di elenco delle impostazioni internazionali di Windows (quello che Excel usa
+/// per aprire i CSV): ";" in italiano, "," in inglese.
+pub fn list_separator() -> char {
+    use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_SLIST};
+    let mut buf = [0u16; 8];
+    let n = unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), LOCALE_SLIST, Some(&mut buf)) };
+    String::from_utf16_lossy(&buf[..(n.max(1) as usize - 1).min(buf.len())]).chars().next().unwrap_or(';')
 }

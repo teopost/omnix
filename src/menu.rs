@@ -30,13 +30,20 @@ pub struct Item {
     pub glyph: Option<char>,
     /// Sottomenu: si apre al passaggio del mouse (o con → / Invio).
     pub sub: Vec<Item>,
+    /// Voce a scelta multipla: il clic inverte la spunta e manda subito il comando alla
+    /// finestra proprietaria (WM_COMMAND), lasciando il menu aperto per sceglierne altre.
+    pub keep_open: bool,
 }
 
 impl Item {
     /// "Testo\tScorciatoia" -> testo + suggerimento a destra.
     pub fn new(id: u16, text: &str, enabled: bool, checked: bool) -> Item {
         let (t, h) = text.split_once('\t').unwrap_or((text, ""));
-        Item { id, text: t.to_string(), hint: h.to_string(), enabled, checked, separator: false, swatch: None, glyph: None, sub: Vec::new() }
+        Item { id, text: t.to_string(), hint: h.to_string(), enabled, checked, separator: false, swatch: None, glyph: None, sub: Vec::new(), keep_open: false }
+    }
+    /// Voce a scelta multipla (vedi `keep_open`).
+    pub fn toggle(id: u16, text: &str, checked: bool) -> Item {
+        Item { keep_open: true, ..Item::new(id, text, true, checked) }
     }
     pub fn with_swatch(mut self, c: u32) -> Item {
         self.swatch = Some(c);
@@ -72,6 +79,9 @@ enum Outcome {
 
 struct State {
     items: Vec<Item>,
+    /// Spunte attuali (le voci a scelta multipla cambiano mentre il menu è aperto).
+    checks: Vec<Cell<bool>>,
+    owner: HWND,
     canvas: RefCell<Canvas>,
     hover: Cell<Option<usize>>,
     scroll: Cell<f32>,
@@ -94,6 +104,21 @@ struct State {
 }
 
 impl State {
+    /// Sceglie la voce `i`. Restituisce false se il menu resta aperto (scelta multipla).
+    fn pick(&self, hwnd: HWND, i: usize) -> bool {
+        let it = &self.items[i];
+        if !it.keep_open {
+            self.result.set(Some(it.id));
+            return true;
+        }
+        self.checks[i].set(!self.checks[i].get());
+        unsafe {
+            let _ = PostMessageW(Some(self.owner), WM_COMMAND, WPARAM(it.id as usize), LPARAM(0));
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        false
+    }
+
     fn rows(&self) -> Vec<(usize, R)> {
         let mut y = PAD - self.scroll.get();
         let mut out = Vec::new();
@@ -147,7 +172,7 @@ impl State {
             let _ = GetClientRect(hwnd, &mut rc);
         }
         let c = pal();
-        let check_col = self.items.iter().any(|i| i.checked);
+        let check_col = self.items.iter().any(|i| i.checked || i.keep_open);
         let deco_col = self.items.iter().any(|i| i.swatch.is_some() || i.glyph.is_some());
         self.canvas.borrow_mut().draw(rc.right as u32, rc.bottom as u32, self.dpi, |p| {
             p.clear(c.card);
@@ -167,7 +192,7 @@ impl State {
                     let fg = if it.enabled { c.text } else { c.text_faint };
                     let mut x = r.x + 12.0;
                     if check_col {
-                        if it.checked {
+                        if self.checks[i].get() {
                             p.round(R::new(r.x + 3.0, r.y + 9.0, 3.0, r.h - 18.0), 1.5, c.accent);
                             p.icon(glyph::CHECK, R::new(x, r.y, 16.0, r.h), Font::IconSmall, c.accent);
                         }
@@ -233,7 +258,7 @@ fn popup_inner(owner: HWND, items: Vec<Item>, x: i32, y: i32, min_width: f32, pa
         return Outcome::Dismiss;
     }
     let dpi = dpi_of(owner);
-    let check_col = items.iter().any(|i| i.checked);
+    let check_col = items.iter().any(|i| i.checked || i.keep_open);
     let width = items
         .iter()
         .filter(|i| !i.separator)
@@ -246,8 +271,11 @@ fn popup_inner(owner: HWND, items: Vec<Item>, x: i32, y: i32, min_width: f32, pa
         + if items.iter().any(|i| !i.sub.is_empty()) { 24.0 } else { 0.0 };
     // Testi lunghi (es. nomi dei vault 1Password): fino a 760 DIP prima di troncare.
     let width = width.max(min_width).max(180.0).min(760.0);
+    let checks = items.iter().map(|i| Cell::new(i.checked)).collect();
     let st = Box::new(State {
         items,
+        checks,
+        owner,
         canvas: RefCell::new(Canvas::new(HWND::default())),
         hover: Cell::new(None),
         scroll: Cell::new(0.0),
@@ -306,7 +334,7 @@ fn popup_inner(owner: HWND, items: Vec<Item>, x: i32, y: i32, min_width: f32, pa
     }
 
     // Se è il menu di una combo, evidenzia la voce selezionata.
-    if let Some(i) = st.items.iter().position(|i| i.checked) {
+    if let Some(i) = st.items.iter().position(|i| i.checked && !i.keep_open) {
         st.hover.set(Some(i));
         st.ensure_visible(i);
     }
@@ -493,8 +521,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(i) = st.hit(x, y) {
                     if st.items[i].enabled {
                         if st.items[i].sub.is_empty() {
-                            st.result.set(Some(st.items[i].id));
-                            st.done.set(true);
+                            if st.pick(hwnd, i) {
+                                st.done.set(true);
+                            }
                         } else {
                             st.open_sub.set(Some(i));
                         }
@@ -528,12 +557,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if let Some(i) = hover_sub {
                             st.open_sub.set(Some(i));
                         } else {
-                            if let Some(i) = st.hover.get() {
-                                if st.items[i].enabled {
-                                    st.result.set(Some(st.items[i].id));
-                                }
+                            let keep = st.hover.get().filter(|&i| st.items[i].enabled).is_some_and(|i| !st.pick(hwnd, i));
+                            if !keep {
+                                st.done.set(true);
                             }
-                            st.done.set(true);
                         }
                     }
                     _ => {}

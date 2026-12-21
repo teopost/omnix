@@ -2,7 +2,7 @@
 //!
 //! Si usa l'API SOAP (vim25, endpoint /sdk) perché, a differenza della REST, restituisce in
 //! un'unica chiamata (PropertyCollector + ContainerView) tutte le VM con dati guest, cartelle
-//! e custom attribute (company, bu, referente…).
+//! e custom attribute.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -116,6 +116,184 @@ pub struct VcenterSource {
     pub linux_default: u64,
     pub last_sync: String,
     pub last_result: String,
+    /// La sorgente è un host ESXi standalone e non un vCenter (lo dice l'ultima sincronizzazione):
+    /// decide l'icona automatica della cartella radice.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub esxi: bool,
+    /// Come mostrare i custom attribute (tooltip delle schede, Dashboard), nell'ordine in cui
+    /// compaiono. Si riempie da solo con i nomi trovati sincronizzando; l'utente li cambia in
+    /// vCenter › Attributi mostrati.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attrs: Vec<AttrView>,
+}
+
+/// Presentazione di un custom attribute del vCenter.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct AttrView {
+    /// Nome dell'attributo in minuscolo (come in `VmInfo::fields`).
+    pub name: String,
+    /// Etichetta mostrata (vuota = il nome con l'iniziale maiuscola).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Chiave di `look::ATTR_ICONS`.
+    pub icon: String,
+    /// Mostrato nel tooltip delle schede e nella Dashboard.
+    pub show: bool,
+    /// Il valore non viene salvato nelle connessioni (può contenere password).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sensitive: bool,
+}
+
+/// Parole che fanno riconoscere il significato di un attributo dal suo nome, in italiano e in
+/// inglese: (icona, parole). L'ordine delle categorie è quello in cui gli attributi compaiono
+/// la prima volta; l'utente può cambiare tutto.
+const ATTR_HINTS: &[(&str, &[&str])] = &[
+    ("work", &["company", "azienda", "customer", "cliente", "organization", "organisation", "organizzazione", "tenant", "societ", "business unit", "department", "reparto", "division", "divisione"]),
+    ("person", &["owner", "referente", "responsabile", "contact", "contatto", "manager", "proprietario", "admin"]),
+    ("gear", &["service", "servizi", "servizio", "role", "ruolo", "function", "funzione"]),
+    ("apps", &["application", "applicazion", "software", "product", "prodotto"]),
+    ("key", &["access", "accesso", "domain", "dominio", "login", "account"]),
+    ("location", &["site", "sede", "location", "region", "regione", "building", "edificio", "rack"]),
+    ("globe", &["environment", "ambiente", "network", "rete", "vlan", "url", "web"]),
+    ("shield", &["antivirus", "security", "sicurezza", "edr", "firewall"]),
+    ("backup", &["backup", "veeam", "replica", "snapshot"]),
+    ("calendar", &["date", "scadenz", "expir", "eol", "eos", "created"]),
+    ("mail", &["mail"]),
+    ("phone", &["phone", "telefono"]),
+    ("tag", &["tag", "label", "categor"]),
+];
+
+/// Nomi che fanno pensare a un contenuto riservato: l'attributo parte come sensibile.
+const SENSITIVE_HINTS: &[&str] = &["password", "passwd", "pwd", "pass", "secret", "segret", "credential", "credenzial", "note"];
+
+/// Sigle brevi riconosciute solo come parola intera (contenute in altri nomi darebbero falsi positivi).
+const SHORT_HINTS: &[(&str, &str)] = &[("bu", "work"), ("ou", "work"), ("app", "apps"), ("env", "globe"), ("pw", "key")];
+
+/// Valori più lunghi di così: l'attributo parte nascosto (testi tecnici o di log).
+const LONG_VALUE: usize = 100;
+
+impl AttrView {
+    /// Presentazione iniziale di un attributo, dedotta dal nome e dalla lunghezza dei valori.
+    pub fn default_for(name: &str, longest_value: usize) -> AttrView {
+        let name = name.trim().to_lowercase();
+        let sensitive = SENSITIVE_HINTS.iter().any(|h| name.contains(h));
+        let (icon, _) = attr_rank(&name);
+        AttrView { icon: icon.to_string(), show: !sensitive && longest_value <= LONG_VALUE, sensitive, label: String::new(), name }
+    }
+
+    /// Etichetta mostrata: quella scelta, altrimenti il nome con l'iniziale maiuscola (le
+    /// sigle fino a 3 lettere tutte maiuscole).
+    pub fn display_label(&self) -> String {
+        if !self.label.trim().is_empty() {
+            return self.label.trim().to_string();
+        }
+        if self.name.chars().count() <= 3 {
+            return self.name.to_uppercase();
+        }
+        let mut c = self.name.chars();
+        match c.next() {
+            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+            None => String::new(),
+        }
+    }
+}
+
+/// Icona suggerita e posizione (categoria, parola) per l'ordine iniziale.
+fn attr_rank(name: &str) -> (&'static str, (usize, usize)) {
+    for (ci, (icon, words)) in ATTR_HINTS.iter().enumerate() {
+        if let Some(wi) = words.iter().position(|w| name.contains(w)) {
+            return (icon, (ci, wi));
+        }
+    }
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).collect();
+    if let Some((_, icon)) = SHORT_HINTS.iter().find(|(w, _)| words.contains(w)) {
+        let ci = ATTR_HINTS.iter().position(|(i, _)| i == icon).unwrap_or(ATTR_HINTS.len());
+        return (icon, (ci, usize::MAX));
+    }
+    ("note", (ATTR_HINTS.len(), 0))
+}
+
+impl VcenterSource {
+    /// Presentazione dell'attributo `name`: quella salvata o, se non c'è ancora, quella iniziale.
+    pub fn attr_view(&self, name: &str, longest_value: usize) -> AttrView {
+        let n = name.trim().to_lowercase();
+        self.attrs.iter().find(|a| a.name == n).cloned().unwrap_or_else(|| AttrView::default_for(&n, longest_value))
+    }
+
+    pub fn attr_sensitive(&self, name: &str) -> bool {
+        self.attr_view(name, 0).sensitive
+    }
+
+    /// Aggiunge gli attributi non ancora configurati (nome, valore più lungo), con la
+    /// presentazione iniziale: in fondo, ordinati per significato. Restituisce true se ne ha aggiunti.
+    pub fn merge_attrs(&mut self, found: &BTreeMap<String, usize>) -> bool {
+        let mut new: Vec<AttrView> = found
+            .iter()
+            .filter(|(n, _)| !self.attrs.iter().any(|a| &a.name == *n))
+            .map(|(n, len)| AttrView::default_for(n, *len))
+            .collect();
+        if new.is_empty() {
+            return false;
+        }
+        new.sort_by(|a, b| attr_rank(&a.name).1.cmp(&attr_rank(&b.name).1).then_with(|| a.name.cmp(&b.name)));
+        self.attrs.extend(new);
+        true
+    }
+}
+
+/// Attributi (nome, valore più lungo) presenti nelle VM.
+pub fn attr_names<'a>(fields: impl Iterator<Item = &'a BTreeMap<String, String>>) -> BTreeMap<String, usize> {
+    let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    for f in fields {
+        for (k, v) in f {
+            let e = out.entry(k.clone()).or_default();
+            *e = (*e).max(v.chars().count());
+        }
+    }
+    out
+}
+
+/// Sorgente vCenter da cui arriva la connessione.
+pub fn source_of<'a>(sources: &'a [VcenterSource], c: &Connection) -> Option<&'a VcenterSource> {
+    let rest = c.source.strip_prefix("vc:")?;
+    let id: u64 = rest.split(':').next()?.parse().ok()?;
+    sources.iter().find(|s| s.id == id)
+}
+
+impl VcenterSource {
+    /// Cartella radice in cui vanno le VM di questa sorgente: quella impostata, altrimenti il
+    /// nome della sorgente. Ogni vCenter o host ESXi ha la sua (vedi `root_taken`).
+    /// Icona automatica della cartella radice: ESXi standalone o vCenter.
+    pub fn root_icon(&self) -> &'static str {
+        if self.esxi {
+            "esxi"
+        } else {
+            "vmware"
+        }
+    }
+
+    /// Mette l'icona automatica sulla cartella radice, se non ne ha una scelta a mano. L'altra
+    /// icona automatica (vmware <-> esxi) si considera automatica e si aggiorna.
+    pub fn apply_root_icon(&self, folders: &mut BTreeMap<String, crate::look::FolderStyle>) -> bool {
+        let want = self.root_icon();
+        let style = folders.entry(self.root_folder()).or_default();
+        if style.icon.is_empty() || (style.icon != want && (style.icon == "vmware" || style.icon == "esxi")) {
+            style.icon = want.into();
+            return true;
+        }
+        false
+    }
+
+    pub fn root_folder(&self) -> String {
+        let r = if self.root.trim().is_empty() { self.name.trim() } else { self.root.trim() };
+        clean_folder(if r.is_empty() { "vCenter" } else { r })
+    }
+}
+
+/// Altra sorgente (diversa da `id`) che usa già la cartella radice `root`.
+pub fn root_taken<'a>(sources: &'a [VcenterSource], id: u64, root: &str) -> Option<&'a VcenterSource> {
+    sources.iter().find(|s| s.id != id && s.root_folder().eq_ignore_ascii_case(root))
 }
 
 impl Default for VcenterSource {
@@ -129,7 +307,7 @@ impl Default for VcenterSource {
             group_by: GroupBy::Folder,
             group_attrs: Vec::new(),
             missing_attr: MissingAttr::Bucket,
-            root: "vCenter".into(),
+            root: String::new(),
             include_powered_off: true,
             hide_powered_off: false,
             hide_powered_off_search: false,
@@ -141,6 +319,8 @@ impl Default for VcenterSource {
             linux_default: 0,
             last_sync: String::new(),
             last_result: String::new(),
+            esxi: false,
+            attrs: Vec::new(),
         }
     }
 }
@@ -164,7 +344,7 @@ pub struct VmInfo {
     /// Tutti gli IPv4 della VM (più schede di rete), per scegliere l'host nella connessione.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ips: Vec<String>,
-    /// Custom attribute (company, bu, referente, servizi, …).
+    /// Custom attribute (nome in minuscolo -> valore), esclusi quelli sensibili.
     pub fields: BTreeMap<String, String>,
 }
 
@@ -253,7 +433,10 @@ pub fn parse_attr_list(s: &str) -> Vec<String> {
 /// Cartelle (sotto la radice) in cui va una VM.
 pub fn group_parts(src: &VcenterSource, vm: &Vm) -> Vec<String> {
     let folders = |parts: &mut Vec<String>| {
-        parts.push(clean_folder(&vm.datacenter));
+        // Un ESXi standalone ha un unico datacenter fisso, "ha-datacenter": livello inutile.
+        if vm.datacenter != "ha-datacenter" {
+            parts.push(clean_folder(&vm.datacenter));
+        }
         parts.extend(vm.folder.split('/').filter(|f| !f.is_empty()).map(clean_folder));
     };
     let mut parts = Vec::new();
@@ -401,6 +584,11 @@ fn parse_objects(xml: &str, out: &mut Vec<ObjProps>) -> Result<Option<String>, S
                     .flat_map(|nic| nic.children().filter(|c| c.tag_name().name() == "ipAddress").filter_map(|c| c.text()))
                     .collect();
                 p.props.insert(name, ips.join(","));
+            } else if name == "config.extraConfig" {
+                // ArrayOfOptionValue: serve solo la descrizione dettagliata del guest.
+                if let Some(ov) = val.children().filter(|c| c.is_element()).find(|ov| child_text(*ov, "key") == DETAILED_KEY) {
+                    p.props.insert("detailed".into(), child_text(ov, "value"));
+                }
             } else if name == "field" {
                 for f in val.children().filter(|c| c.is_element()) {
                     p.custom.push((child_text(f, "key"), child_text(f, "name")));
@@ -415,6 +603,71 @@ fn parse_objects(xml: &str, out: &mut Vec<ObjProps>) -> Result<Option<String>, S
         out.push(p);
     }
     Ok(child(ret, "token").and_then(|t| t.text()).map(|t| t.to_string()))
+}
+
+/// Chiave delle impostazioni avanzate della VM in cui i VMware Tools (11.2+, vSphere 7.0 U1+)
+/// scrivono il sistema operativo esatto: "prettyName='Ubuntu 22.04.3 LTS' distroVersion='22.04' …".
+const DETAILED_KEY: &str = "guestInfo.detailed.data";
+
+/// Un campo di guestInfo.detailed.data (formato chiave='valore' separati da spazi).
+pub fn detailed_field(data: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}='");
+    let mut from = 0;
+    while let Some(i) = data[from..].find(&pat) {
+        let start = from + i;
+        // La chiave deve iniziare una parola (non "xprettyName=").
+        if start == 0 || data[..start].ends_with(' ') {
+            let rest = &data[start + pat.len()..];
+            let v = &rest[..rest.find('\'').unwrap_or(rest.len())];
+            let v = v.trim();
+            return if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+        from = start + pat.len();
+    }
+    None
+}
+
+/// Sistema operativo esatto dai dati dettagliati del guest; per Windows si aggiunge la build
+/// se manca nel nome ("Windows 10 Enterprise" -> "Windows 10 Enterprise (Build 19045)").
+pub fn detailed_os(data: &str) -> Option<String> {
+    let pretty = detailed_field(data, "prettyName")?;
+    if pretty.to_lowercase().contains("windows") && !pretty.to_lowercase().contains("build") {
+        if let Some(b) = detailed_field(data, "buildNumber") {
+            return Some(format!("{pretty} (Build {b})"));
+        }
+    }
+    Some(pretty)
+}
+
+/// Legge guestInfo.detailed.data per le VM indicate (morefs), a blocchi.
+fn retrieve_detailed(soap: &Soap, pc: &str, morefs: &[String]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for chunk in morefs.chunks(100) {
+        let objs: String = chunk.iter().map(|m| format!("<urn:objectSet><urn:obj type=\"VirtualMachine\">{}</urn:obj></urn:objectSet>", esc(m))).collect();
+        let body = format!(
+            "<urn:RetrievePropertiesEx><urn:_this type=\"PropertyCollector\">{pc}</urn:_this><urn:specSet><urn:propSet><urn:type>VirtualMachine</urn:type><urn:pathSet>config.extraConfig</urn:pathSet></urn:propSet>{objs}</urn:specSet><urn:options><urn:maxObjects>100</urn:maxObjects></urn:options></urn:RetrievePropertiesEx>"
+        );
+        // Facoltativo: se fallisce (permessi, versione) restano i nomi generici di VMware.
+        let Ok(xml) = soap.call(&body) else { continue };
+        let mut list = Vec::new();
+        let mut token = parse_objects(&xml, &mut list).ok().flatten();
+        while let Some(t) = token {
+            let body = format!(
+                "<urn:ContinueRetrievePropertiesEx><urn:_this type=\"PropertyCollector\">{pc}</urn:_this><urn:token>{}</urn:token></urn:ContinueRetrievePropertiesEx>",
+                esc(&t)
+            );
+            token = match soap.call(&body) {
+                Ok(xml) => parse_objects(&xml, &mut list).ok().flatten(),
+                Err(_) => None,
+            };
+        }
+        for o in list {
+            if let Some(d) = o.props.get("detailed") {
+                out.insert(o.moref, d.clone());
+            }
+        }
+    }
+    out
 }
 
 fn retrieve(soap: &Soap, pc: &str, view: &str, types: &[(&str, &[&str])]) -> Result<Vec<ObjProps>, String> {
@@ -482,7 +735,7 @@ fn login_of(cred: &Credential) -> Result<(String, String), String> {
 }
 
 /// Scarica l'elenco delle VM (bloccante: da chiamare in un thread).
-pub fn fetch(src: &VcenterSource, cred: &Credential) -> Result<Vec<Vm>, String> {
+pub fn fetch(src: &VcenterSource, cred: &Credential) -> Result<Inventory, String> {
     let (user, pw) = login_of(cred)?;
     fetch_with_login(src, &user, &pw)
 }
@@ -508,6 +761,8 @@ struct VcSession {
     view_mgr: String,
     session_mgr: String,
     cfm: String,
+    /// apiType "HostAgent": host ESXi standalone (un vCenter risponde "VirtualCenter").
+    esxi: bool,
 }
 
 impl VcSession {
@@ -525,6 +780,7 @@ impl VcSession {
             view_mgr: child_text(rv, "viewManager"),
             session_mgr: child_text(rv, "sessionManager"),
             cfm: child_text(rv, "customFieldsManager"),
+            esxi: rv.descendants().any(|n| n.tag_name().name() == "apiType" && n.text() == Some("HostAgent")),
             soap,
         };
         drop(doc);
@@ -565,8 +821,9 @@ impl VcSession {
 }
 
 /// Come `fetch`, con utente e password già risolti.
-pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Result<Vec<Vm>, String> {
+pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Result<Inventory, String> {
     let session = VcSession::login(src, user, password)?;
+    let esxi = session.esxi;
     let (soap, root, pc, view_mgr) = (&session.soap, &session.root, &session.pc, &session.view_mgr);
 
     let result = (|| {
@@ -606,6 +863,15 @@ pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Resu
                 ],
             )],
         )?;
+        // Sistema operativo esatto (guestInfo.detailed.data) solo per le VM di cui il nome
+        // generico di VMware non basta a sapere la fine supporto (es. "Ubuntu Linux (64-bit)").
+        let generic = |o: &ObjProps| {
+            let p = |k: &str| o.props.get(k).map(|s| s.as_str()).unwrap_or("");
+            let os = if p("guest.guestFullName").is_empty() { p("config.guestFullName") } else { p("guest.guestFullName") };
+            crate::eos::classify(os).is_none()
+        };
+        let want: Vec<String> = objs.iter().filter(|o| generic(o)).map(|o| o.moref.clone()).collect();
+        let detailed = if want.is_empty() { HashMap::new() } else { retrieve_detailed(soap, pc, &want) };
         let mut vms = Vec::with_capacity(objs.len());
         for o in objs {
             let g = |k: &str| o.props.get(k).cloned().unwrap_or_default();
@@ -639,7 +905,10 @@ pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Resu
                     }
                 }
             }
-            let guest_os = if g("guest.guestFullName").is_empty() { g("config.guestFullName") } else { g("guest.guestFullName") };
+            let mut guest_os = if g("guest.guestFullName").is_empty() { g("config.guestFullName") } else { g("guest.guestFullName") };
+            if let Some(os) = detailed.get(&o.moref).and_then(|d| detailed_os(d)) {
+                guest_os = os;
+            }
             vms.push(Vm {
                 uuid: g("config.instanceUuid"),
                 name: g("name"),
@@ -665,7 +934,14 @@ pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Resu
     })();
 
     session.logout();
-    result
+    result.map(|vms| Inventory { vms, esxi })
+}
+
+/// Risultato di una lettura: le VM e il tipo di sorgente.
+pub struct Inventory {
+    pub vms: Vec<Vm>,
+    /// Host ESXi standalone invece di un vCenter.
+    pub esxi: bool,
 }
 
 // ------------------------------------------------------------------ sincronizzazione
@@ -731,10 +1007,7 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
         } else {
             vm.name.clone()
         };
-        let mut parts: Vec<String> = Vec::new();
-        if !src.root.trim().is_empty() {
-            parts.push(clean_folder(&src.root));
-        }
+        let mut parts = vec![src.root_folder()];
         parts.extend(group_parts(src, vm));
         let info = VmInfo {
             vcenter: src.name.clone(),
@@ -748,9 +1021,8 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
             ip: ip.clone(),
             ips: vm_addrs(vm),
             host: host.clone(),
-            // Il campo "note" può contenere password come le annotazioni: lo si salva solo se
-            // l'importazione delle note è abilitata.
-            fields: vm.fields.iter().filter(|(k, _)| src.import_notes || k.as_str() != "note").map(|(k, v)| (k.clone(), v.clone())).collect(),
+            // Gli attributi sensibili (es. note con password) non si salvano.
+            fields: vm.fields.iter().filter(|(k, _)| !src.attr_sensitive(k)).map(|(k, v)| (k.clone(), v.clone())).collect(),
         };
 
         if let Some(c) = store.connections.iter_mut().find(|c| c.source == key) {
@@ -802,12 +1074,11 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
         st.removed += 1;
     }
     // Cartella radice dell'import con l'icona VMware (se non ne ha già una scelta a mano).
-    let root = clean_folder(&src.root);
-    if !src.root.trim().is_empty() && !seen.is_empty() {
-        let style = store.folders.entry(root).or_default();
-        if style.icon.is_empty() {
-            style.icon = "vmware".into();
-        }
+    src.apply_root_icon(&mut store.folders);
+    // Attributi nuovi (anche quelli sensibili, che non si salvano nelle connessioni): entrano
+    // nella configurazione con la presentazione iniziale.
+    if let Some(s) = store.vcenters.iter_mut().find(|s| s.id == src.id) {
+        s.merge_attrs(&attr_names(vms.iter().map(|v| &v.fields)));
     }
     st
 }
@@ -1020,6 +1291,35 @@ mod tests {
     }
 
     #[test]
+    fn attr_defaults() {
+        let a = AttrView::default_for("Referente", 10);
+        assert_eq!((a.icon.as_str(), a.show, a.sensitive), ("person", true, false));
+        assert_eq!(AttrView::default_for("Owner", 5).icon, "person");
+        assert_eq!(AttrView::default_for("Customer", 5).icon, "work");
+        assert_eq!(AttrView::default_for("bu", 3).icon, "work");
+        assert_eq!(AttrView::default_for("bu", 3).display_label(), "BU");
+        assert_eq!(AttrView::default_for("servizi", 3).display_label(), "Servizi");
+        assert_eq!(AttrView::default_for("robusto", 3).icon, "note", "le sigle valgono solo come parola intera");
+        let n = AttrView::default_for("note", 5);
+        assert!(n.sensitive && !n.show, "note parte sensibile");
+        assert!(AttrView::default_for("Admin password", 5).sensitive);
+        assert!(!AttrView::default_for("veeam", 150).show, "valori lunghi: nascosto");
+
+        let mut s = VcenterSource::default();
+        let found: BTreeMap<String, usize> = [("servizi", 10), ("company", 10), ("referente", 5), ("dominio", 8), ("antivirus", 5)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert!(s.merge_attrs(&found));
+        let names: Vec<&str> = s.attrs.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["company", "referente", "servizi", "dominio", "antivirus"]);
+        // Configurazione dell'utente: non si tocca, i nuovi vanno in fondo.
+        s.attrs[0].icon = "tag".into();
+        let more: BTreeMap<String, usize> = [("company", 10), ("owner", 5)].iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        assert!(s.merge_attrs(&more));
+        assert_eq!(s.attrs[0].icon, "tag");
+        assert_eq!(s.attrs.last().unwrap().name, "owner");
+        assert!(!s.merge_attrs(&more));
+    }
+
+    #[test]
     fn sync_add_update_remove() {
         let s = source();
         let mut store = Store::default();
@@ -1090,7 +1390,7 @@ mod tests {
             ..Default::default()
         };
         let t = std::time::Instant::now();
-        let vms = fetch_with_login(&src, &env["VCENTER_USER"], &env["VCENTER_PASSWORD"]).unwrap();
+        let vms = fetch_with_login(&src, &env["VCENTER_USER"], &env["VCENTER_PASSWORD"]).unwrap().vms;
         println!("VM lette: {} in {:?}", vms.len(), t.elapsed());
         let s = VcSession::login(&src, &env["VCENTER_USER"], &env["VCENTER_PASSWORD"]).unwrap();
         let mut names: Vec<String> = s.field_names().unwrap().into_values().collect();
@@ -1131,6 +1431,59 @@ mod tests {
         println!("seconda sync (deve essere tutto invariato): {}", st2.summary());
         assert_eq!((st2.added, st2.updated, st2.removed), (0, 0, 0));
         assert!(vms.len() > 0);
+    }
+
+    #[test]
+    fn each_source_has_its_own_root() {
+        let mut store = Store::default();
+        store.data_version = 4;
+        store.vcenters = vec![
+            VcenterSource { id: 1, name: "HO vCenter".into(), root: "vCenter".into(), ..Default::default() },
+            VcenterSource { id: 2, name: "ESXi Settimo".into(), root: "vCenter".into(), ..Default::default() },
+            VcenterSource { id: 3, name: "Lab".into(), root: String::new(), ..Default::default() },
+        ];
+        let mut c = Connection::new(Protocol::Rdp);
+        c.source = "vc:2:abc".into();
+        c.group = "vCenter/ha-datacenter".into();
+        store.connections.push(c);
+        let mut d = Connection::new(Protocol::Ssh);
+        d.source = "vc:3:def".into();
+        d.group = "Linux".into();
+        store.connections.push(d);
+        store.upgrade();
+        assert_eq!(store.vcenters[0].root, "vCenter");
+        assert_eq!(store.vcenters[1].root, "ESXi Settimo");
+        assert_eq!(store.vcenters[2].root, "Lab");
+        assert_eq!(store.connections[0].group, "ESXi Settimo/ha-datacenter");
+        assert_eq!(store.connections[1].group, "Lab/Linux");
+        assert_eq!(root_taken(&store.vcenters, 9, "vcenter").map(|s| s.id), Some(1));
+        assert!(root_taken(&store.vcenters, 1, "vCenter").is_none());
+        // Icona automatica: ESXi standalone o vCenter; quella scelta a mano resta.
+        let mut esx = store.vcenters[1].clone();
+        assert!(store.vcenter_root_icons() || store.folders["ESXi Settimo"].icon == "vmware");
+        esx.esxi = true;
+        assert!(esx.apply_root_icon(&mut store.folders));
+        assert_eq!(store.folders["ESXi Settimo"].icon, "esxi");
+        store.folders.get_mut("ESXi Settimo").unwrap().icon = "cloud".into();
+        assert!(!esx.apply_root_icon(&mut store.folders));
+        assert_eq!(store.folders["ESXi Settimo"].icon, "cloud");
+        // Radice vuota: si usa il nome della sorgente.
+        assert_eq!(VcenterSource { name: "Nodo 2".into(), ..Default::default() }.root_folder(), "Nodo 2");
+    }
+
+    #[test]
+    fn detailed_guest_data() {
+        let d = "architecture='X86' bitness='64' distroName='Ubuntu' distroVersion='22.04' familyName='Linux' kernelVersion='5.15.0-91-generic' prettyName='Ubuntu 22.04.3 LTS'";
+        assert_eq!(detailed_field(d, "distroVersion").as_deref(), Some("22.04"));
+        assert_eq!(detailed_os(d).as_deref(), Some("Ubuntu 22.04.3 LTS"));
+        let w = "architecture='X86' bitness='64' buildNumber='19045' distroName='Windows' familyName='Windows' prettyName='Windows 10 Enterprise, 64-bit'";
+        assert_eq!(detailed_os(w).as_deref(), Some("Windows 10 Enterprise, 64-bit (Build 19045)"));
+        assert_eq!(detailed_os("familyName='Linux'"), None);
+        // Dentro <value> la stringa arriva con le entità XML già risolte da roxmltree.
+        let xml = r#"<?xml version="1.0"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><soapenv:Body><RetrievePropertiesExResponse xmlns="urn:vim25"><returnval><objects><obj type="VirtualMachine">vm-7</obj><propSet><name>config.extraConfig</name><val xsi:type="ArrayOfOptionValue"><OptionValue xsi:type="OptionValue"><key>svga.present</key><value xsi:type="xsd:string">TRUE</value></OptionValue><OptionValue xsi:type="OptionValue"><key>guestInfo.detailed.data</key><value xsi:type="xsd:string">prettyName=&apos;Ubuntu 20.04.6 LTS&apos;</value></OptionValue></val></propSet></objects></returnval></RetrievePropertiesExResponse></soapenv:Body></soapenv:Envelope>"#;
+        let mut out = Vec::new();
+        parse_objects(xml, &mut out).unwrap();
+        assert_eq!(out[0].props.get("detailed").map(|s| s.as_str()), Some("prettyName='Ubuntu 20.04.6 LTS'"));
     }
 }
 

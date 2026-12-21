@@ -198,7 +198,7 @@ pub fn close() {
 }
 
 /// Accorcia `s` con "…" finché sta in `w`.
-fn fit(s: &str, font: Font, w: f32) -> String {
+pub fn fit(s: &str, font: Font, w: f32) -> String {
     if crate::gfx::measure(s, font) <= w {
         return s.to_string();
     }

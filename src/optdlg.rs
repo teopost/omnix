@@ -21,6 +21,7 @@ const ID_AUTOSTART: i32 = 603;
 const ID_AUTOHIDE: i32 = 604;
 const ID_NOTIFY: i32 = 605;
 const ID_UPDATE: i32 = 606;
+const ID_MINTRAY: i32 = 607;
 const ID_RETRY: i32 = 610;
 const ID_REOPEN: i32 = 611;
 const ID_DROP: i32 = 612;
@@ -47,6 +48,7 @@ pub struct Options {
     pub autostart: bool,
     pub nav_autohide: bool,
     pub notify: bool,
+    pub min_to_tray: bool,
     pub update_auto: bool,
     pub auto_reconnect: bool,
     pub reopen_last: bool,
@@ -86,6 +88,7 @@ fn read(f: &Form, base: &Options) -> Options {
         autostart: f.checked(ID_AUTOSTART),
         nav_autohide: f.checked(ID_AUTOHIDE),
         notify: f.checked(ID_NOTIFY),
+        min_to_tray: f.checked(ID_MINTRAY),
         update_auto: f.checked(ID_UPDATE),
         auto_reconnect: f.checked(ID_RETRY),
         reopen_last: f.checked(ID_REOPEN),
@@ -122,6 +125,7 @@ pub fn show(owner: HWND, cur: &Options, term: &TermStyle) -> Outcome {
     f.row_check(t!("Nascondi automaticamente il pannello delle connessioni", "Auto-hide the connections panel"), ID_AUTOHIDE, cur.nav_autohide);
     f.section(t!("Avvio e notifiche", "Startup and notifications"));
     f.row_check(t!("Avvia con Windows (nell'area di notifica)", "Start with Windows (in the notification area)"), ID_AUTOSTART, cur.autostart);
+    f.row_check(t!("Riduci a icona solo nell'area di notifica (non sulla barra delle applicazioni)", "Minimize to the notification area only (not the taskbar)"), ID_MINTRAY, cur.min_to_tray);
     f.row_check(t!("Notifica la fine dei comandi lunghi", "Notify when long commands finish"), ID_NOTIFY, cur.notify);
     f.row_check(t!("Controlla gli aggiornamenti da solo (all'avvio e ogni 12 ore)", "Check for updates automatically (at startup and every 12 hours)"), ID_UPDATE, cur.update_auto);
     f.end_group();

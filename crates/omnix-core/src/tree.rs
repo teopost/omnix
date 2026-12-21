@@ -126,8 +126,21 @@ impl Store {
             return Ok(path);
         }
         let parent = parent_folder(&path).to_string();
-        let new_path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
-        if self.has_synced_in(&path) {
+        let mut new_path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+        // Cartella radice di una sorgente vCenter/ESXi: rinominarla cambia la radice della
+        // sorgente, così la sincronizzazione successiva la rispetta.
+        let source_root = if parent.is_empty() { self.vcenters.iter().position(|v| v.root_folder() == path) } else { None };
+        if let Some(i) = source_root {
+            let new_root = crate::vcenter::VcenterSource { root: name.clone(), ..Default::default() }.root_folder();
+            if let Some(other) = crate::vcenter::root_taken(&self.vcenters, self.vcenters[i].id, &new_root) {
+                return Err(tf!("«{new_root}» è già la cartella radice di «{}».", "\"{new_root}\" is already the root folder of \"{}\".", other.name));
+            }
+            if !new_root.eq_ignore_ascii_case(&old) && self.folder_exists(&new_root) {
+                return Err(tf!("Esiste già una cartella «{new_root}».", "A folder named \"{new_root}\" already exists."));
+            }
+            self.vcenters[i].root = new_root.clone();
+            new_path = new_root;
+        } else if self.has_synced_in(&path) {
             return Err(t!(
                 "La cartella contiene VM di vCenter: il suo nome lo decide la sincronizzazione (Sorgenti vCenter › Raggruppa per).",
                 "The folder contains vCenter VMs: its name is set by the sync (vCenter sources › Group by)."
@@ -139,6 +152,7 @@ impl Store {
         }
         self.repath(&path, &new_path);
         // Posizione nella cartella madre.
+        let name = folder_name(&new_path).to_string();
         if let Some(o) = self.order.get_mut(&parent) {
             for k in o.iter_mut().filter(|k| **k == format!("f:{old}")) {
                 *k = format!("f:{name}");

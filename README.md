@@ -309,6 +309,13 @@ Impostazioni › **Sorgenti vCenter…** (o "Aggiungi vCenter" nella Dashboard):
   se manca un livello successivo ci si ferma al precedente; oppure **Sistema operativo**:
   famiglia › versione (es. `Windows › Windows Server 2019`, `Linux › Ubuntu Linux`), con le VM
   senza SO riportato in «SO non rilevato»;
+- **Attributi mostrati…**: come compaiono i custom attribute nel tooltip delle schede e nella
+  Dashboard. Per ogni attributo si sceglie icona, etichetta, ordine e se mostrarlo. L'elenco si
+  completa da solo a ogni sincronizzazione: gli attributi nuovi ricevono un'icona in base al nome
+  (es. owner/referente → persona, company/azienda → lavoro, services/servizi → servizio,
+  domain/dominio → chiave) e quelli con valori molto lunghi partono nascosti. Gli attributi
+  **sensibili** non vengono salvati in Omnix: partono così quelli con nomi come note, password,
+  secret; si cambia anche a mano;
 - Windows → RDP, Linux/altro → SSH; host = IP del guest (predefinito) o nome DNS;
 - VM con più schede di rete: nella connessione il campo **Host** propone tutti gli IP della VM
   e il suo nome DNS, oppure si scrive a mano un altro indirizzo. L'host scelto o scritto a mano
@@ -405,6 +412,30 @@ regole equivalenti al primo avvio.
   Ctrl+clic e Maiusc+clic selezionano più righe, «Seleziona tutte» prende tutte quelle filtrate;
   il tasto destro sulla selezione apre il menu delle connessioni (connetti, spazio di lavoro,
   credenziale, gateway, preferiti, colore…) per tutte.
+  Tasto destro sui titoli per scegliere le colonne; nelle cartelle con VM ci sono anche
+  **Sistema operativo** e **Fine supporto**. Trascinando il bordo di un titolo si allarga la
+  colonna, il doppio clic sul bordo la adatta al testo più lungo (tasto destro › Larghezza
+  automatica per tornare come prima).
+  **Filtri**: nel campo Filtra, oltre alle parole, `campo:valore` (`os:ubuntu`, `tipo:rdp`,
+  `company:contoso`, `supporto:"in scadenza"`), `-` davanti per escludere (`-stato:spenta`) e
+  `campo:` senza valore per i campi vuoti (`referente:`). I campi sono nome, host, ip, os,
+  supporto, stato, tipo, utente, credenziale, cartella, vcenter, dns, nota e i custom attribute.
+  `dns` è il dominio, cioè la parte dopo il primo punto del nome host riportato da VMware Tools
+  (`srv01.contoso.local` → `contoso.local`): `os:windows dns:` trova i Windows fuori dominio.
+  Si può scrivere anche `dominio:`, a meno che un custom attribute di vCenter si chiami così.
+  Il pulsante **Filtri** propone quelli più usati (scelta multipla) e la guida. Il pulsante di copia mette la tabella negli appunti,
+  quello accanto la esporta in **CSV** per Excel: in entrambi i casi solo le righe filtrate e le
+  colonne visibili.
+- **Fine supporto dei sistemi operativi**: le date vengono da [endoflife.date](https://endoflife.date)
+  (Windows Server e client, RHEL, CentOS, Debian, Ubuntu, SLES, Oracle Linux, Rocky, AlmaLinux,
+  FreeBSD, ESXi), scaricate una volta al giorno e tenute in cache (`%APPDATA%\Omnix\eos-cache.json`);
+  al servizio vanno solo i nomi dei prodotti. Lo stato si calcola ogni giorno sulla data corrente:
+  *Supportato*, *In scadenza* (entro 180 giorni), *Fuori supporto* o *Sconosciuto* quando la
+  versione non si sa. Se il nome generico di VMware non basta (es. "Ubuntu Linux (64-bit)",
+  "Windows Server 2016 or later", Windows 10/11 senza build), la sincronizzazione legge il
+  sistema esatto da `guestInfo.detailed.data` (VMware Tools 11.2+, vSphere 7.0 U1+), es.
+  "Ubuntu 22.04.3 LTS". Si può
+  filtrare per stato (es. «fuori supporto»), e la data compare anche nella scheda della VM.
 - **Overview**: con sessioni aperte, il selettore Dettagli/Overview della Dashboard mostra le
   miniature di tutte le sessioni (zoom con il cursore o Ctrl+rotellina); clic per passarci.
   Le miniature dei terminali sono dal vivo, quelle RDP sono l'ultima immagine visibile.
@@ -518,6 +549,7 @@ omnix.exe host                    connessione rapida RDP
 | F2 / Canc | modifica / elimina |
 | Ctrl+Tab, Ctrl+Shift+Tab | scheda successiva / precedente |
 | Ctrl+F4 | chiudi scheda |
+| Ctrl+Shift+T | riapri l'ultima scheda chiusa (anche dal menu della scheda) |
 | Ctrl+Shift+F | cerca / connessione rapida |
 | Ctrl+Shift+D | Dashboard |
 | Ctrl+Shift+Invio | schermo intero (RDP) |
@@ -556,6 +588,9 @@ Impostazioni › Opzioni › **Avvia con Windows**: Omnix parte all'accesso, sol
 (`omnix.exe --tray`), pronto per Alt+Spazio. È una voce nel registro dell'utente
 (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`), senza diritti di amministratore; se
 l'eseguibile viene spostato, al primo avvio il percorso si aggiorna da solo.
+
+Ridotta a icona, Omnix va solo nell'area di notifica. Togliendo Impostazioni › Opzioni ›
+**Riduci a icona solo nell'area di notifica** resta anche sulla barra delle applicazioni.
 
 ## Dati
 

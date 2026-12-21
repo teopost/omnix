@@ -56,6 +56,8 @@ impl ColorDef {
 
 /// Glifo del logo VMware (nel font di Omnix).
 pub const VMWARE_GLYPH: char = '\u{F0E01}';
+/// Glifo di VMware ESXi (due quadrati invece di tre, nel font di Omnix).
+pub const ESXI_GLYPH: char = '\u{F0E03}';
 
 pub const ICONS: &[IconDef] = &[
     IconDef { key: "monitor", name: "Monitor", name_en: "Monitor", glyph: '\u{E7F4}' },
@@ -65,6 +67,7 @@ pub const ICONS: &[IconDef] = &[
     IconDef { key: "network", name: "Rete", name_en: "Network", glyph: '\u{E839}' },
     IconDef { key: "cloud", name: "Cloud", name_en: "Cloud", glyph: '\u{E753}' },
     IconDef { key: "vmware", name: "VMware", name_en: "VMware", glyph: VMWARE_GLYPH },
+    IconDef { key: "esxi", name: "VMware ESXi", name_en: "VMware ESXi", glyph: ESXI_GLYPH },
     IconDef { key: "globe", name: "Web", name_en: "Web", glyph: '\u{E774}' },
     IconDef { key: "home", name: "Casa", name_en: "Home", glyph: '\u{E80F}' },
     IconDef { key: "work", name: "Lavoro", name_en: "Work", glyph: '\u{E821}' },
@@ -83,6 +86,34 @@ impl IconDef {
     pub fn label(&self) -> &'static str {
         t!(self.name, self.name_en)
     }
+}
+
+/// Icone per i custom attribute del vCenter (tooltip delle schede, Dashboard).
+pub const ATTR_ICONS: &[IconDef] = &[
+    IconDef { key: "note", name: "Nota", name_en: "Note", glyph: '\u{E70B}' },
+    IconDef { key: "work", name: "Azienda / lavoro", name_en: "Company / work", glyph: '\u{E821}' },
+    IconDef { key: "person", name: "Persona", name_en: "Person", glyph: '\u{E77B}' },
+    IconDef { key: "people", name: "Gruppo di persone", name_en: "People", glyph: '\u{E716}' },
+    IconDef { key: "gear", name: "Servizio / ruolo", name_en: "Service / role", glyph: '\u{E713}' },
+    IconDef { key: "apps", name: "Applicazione", name_en: "Application", glyph: '\u{E71D}' },
+    IconDef { key: "key", name: "Accesso / dominio", name_en: "Access / domain", glyph: '\u{E8D7}' },
+    IconDef { key: "location", name: "Sede / luogo", name_en: "Site / location", glyph: '\u{E707}' },
+    IconDef { key: "globe", name: "Rete / ambiente", name_en: "Network / environment", glyph: '\u{E774}' },
+    IconDef { key: "server", name: "Server", name_en: "Server", glyph: '\u{E977}' },
+    IconDef { key: "database", name: "Database", name_en: "Database", glyph: '\u{EE94}' },
+    IconDef { key: "shield", name: "Sicurezza", name_en: "Security", glyph: '\u{EA18}' },
+    IconDef { key: "backup", name: "Backup / copia", name_en: "Backup / copy", glyph: '\u{E895}' },
+    IconDef { key: "calendar", name: "Data / scadenza", name_en: "Date / expiry", glyph: '\u{E787}' },
+    IconDef { key: "mail", name: "Email", name_en: "Email", glyph: '\u{E715}' },
+    IconDef { key: "phone", name: "Telefono", name_en: "Phone", glyph: '\u{E717}' },
+    IconDef { key: "tag", name: "Etichetta", name_en: "Tag", glyph: '\u{E8EC}' },
+    IconDef { key: "warning", name: "Attenzione", name_en: "Warning", glyph: '\u{E7BA}' },
+    IconDef { key: "info", name: "Informazione", name_en: "Information", glyph: '\u{E946}' },
+];
+
+/// Glifo di un'icona degli attributi (sconosciuta = nota).
+pub fn attr_icon(key: &str) -> char {
+    ATTR_ICONS.iter().find(|i| i.key == key).map(|i| i.glyph).unwrap_or('\u{E70B}')
 }
 
 pub fn color(key: &str) -> Option<u32> {

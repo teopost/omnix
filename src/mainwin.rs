@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::creds::{CredSource, Credential, Resolved};
 use crate::dialogs::{self, PasswordChange};
 use crate::setdlg::{self, VcAction};
-use crate::vcenter::{self, Vm};
+use crate::vcenter;
 use crate::gfx::{glyph, Align, Canvas, Font, Painter, R};
 use crate::rdp::RdpSession;
 use crate::session::*;
@@ -67,6 +67,14 @@ const M_FULLSCREEN: u16 = 1202;
 const M_CLOSE_TAB: u16 = 1203;
 /// Ctrl+Alt+Canc alla sessione VNC (la combinazione vera la tiene Windows).
 const M_VNC_CAD: u16 = 1250;
+/// Menu delle schede con più schede selezionate (Ctrl+clic): agiscono su tutte.
+const M_TABS_RECONNECT: u16 = 1251;
+const M_TABS_CAD: u16 = 1252;
+const M_TABS_CLOSE: u16 = 1253;
+/// Riapre l'ultima scheda chiusa (Ctrl+Maiusc+T, come nel browser).
+const M_REOPEN_CLOSED: u16 = 1254;
+/// Quante schede chiuse si ricordano (solo in memoria, fino alla chiusura di Omnix).
+const CLOSED_MAX: usize = 25;
 const M_NEXT_TAB: u16 = 1204;
 const M_PREV_TAB: u16 = 1205;
 const M_SEARCH: u16 = 1206;
@@ -157,6 +165,8 @@ const WM_CONNECT_ARG: u32 = WM_APP + 205;
 const WM_UPDATE_CHECKED: u32 = WM_APP + 207;
 /// Setup della nuova versione scaricato (lParam = Box<Result<percorso, errore>>).
 const WM_UPDATE_READY: u32 = WM_APP + 208;
+/// Date di fine supporto dei sistemi operativi scaricate (endoflife.date).
+const WM_EOS_DONE: u32 = WM_APP + 209;
 /// Svuota gli appunti dopo aver copiato una password.
 const TIMER_CLIP: usize = 3;
 /// Pannello nascosto automaticamente: controlla il mouse sul bordo sinistro.
@@ -169,6 +179,9 @@ const ANIM_MS: f32 = 160.0;
 const ANIM_STEP_MS: u32 = 15;
 /// Voci del sottomenu "Colore scheda": la prima = come la connessione, poi `look::COLORS`.
 const M_TAB_COLOR: u16 = 1700;
+/// Menu delle schede, "Aggiungi a spazio di lavoro": M_TAB_WS_ADD + indice dello spazio.
+const M_TAB_WS_ADD: u16 = 1400;
+const M_TAB_WS_NEW: u16 = 1499;
 const CLIP_SECRET_MS: u32 = 30_000;
 const TIMER_STATUS: usize = 1;
 const TIMER_THUMBS: usize = 2;
@@ -182,6 +195,12 @@ const TIMER_DISK: usize = 8;
 const TIMER_WS: usize = 9;
 /// Aggiornamento periodico della cache 1Password (Service Account e Connect).
 const TIMER_OPCACHE: usize = 10;
+/// Ritardo prima del tooltip di una scheda.
+const TIMER_TIP: usize = 12;
+/// Controllo orario: date di fine supporto da riscaricare (una volta al giorno).
+const TIMER_EOS: usize = 13;
+const EOS_EVERY_MS: u32 = 60 * 60 * 1000;
+const TIP_DELAY_MS: u32 = 600;
 const OPCACHE_EVERY_MS: u32 = 45 * 60 * 1000;
 const UPDATE_EVERY_MS: u32 = 12 * 60 * 60 * 1000;
 const ZOOM_MIN: f32 = 180.0;
@@ -194,6 +213,15 @@ const M_SPOTLIGHT: u16 = 1601;
 /// Menu delle connessioni › Comandi: M_CMD + indice in `store.commands`.
 const M_CMD: u16 = 2600;
 const M_CMD_MAX: u16 = 200;
+/// Tasto destro sui titoli della tabella cartella: mostra/nascondi la colonna M_TCOL + id.
+const M_TCOL: u16 = 2900;
+/// Titoli della tabella › Larghezza automatica per tutte le colonne.
+const M_TCOL_AUTO: u16 = 2915;
+/// Pulsante Filtri della tabella: menu dei filtri rapidi (M_QF + indice), rimuovi, guida.
+const M_QF_MENU: u16 = 2949;
+const M_QF: u16 = 2950;
+const M_QF_CLEAR: u16 = 2980;
+const M_QF_HELP: u16 = 2981;
 const M_CMD_WOL: u16 = 1971;
 const M_CMDS: u16 = 1972;
 const M_NEW_LOCAL: u16 = 1973;
@@ -215,7 +243,7 @@ struct CopyJob {
 
 struct SyncJob {
     source: u64,
-    result: Result<Vec<Vm>, String>,
+    result: Result<vcenter::Inventory, String>,
 }
 
 fn now_label() -> String {
@@ -407,6 +435,11 @@ enum Act {
     ClearFFilter,
     /// Copia negli appunti una tabella della Dashboard (indice in `copy_tables`).
     CopyTable(usize),
+    /// Bordo destro del titolo di una colonna della tabella: trascinare per allargarla,
+    /// doppio clic per adattarla al contenuto.
+    ColResize(u8),
+    /// Esporta in CSV la tabella `copy_tables[i]`.
+    ExportTable(usize),
 }
 
 pub struct App {
@@ -435,6 +468,12 @@ pub struct App {
     ov_zoom: f32,
     /// Ordinamento della tabella cartella: colonna, crescente.
     table_sort: (u8, bool),
+    /// Colonna della tabella che si sta allargando: (id, x iniziale del mouse, larghezza iniziale).
+    col_drag: Option<(u8, f32, f32)>,
+    /// Larghezze delle colonne nell'ultimo disegno della tabella (id, larghezza).
+    table_col_w: RefCell<Vec<(u8, f32)>>,
+    /// Cartella mostrata nell'ultimo disegno della tabella (per adattare le colonne).
+    table_path: RefCell<String>,
     table_sel: Option<u64>,
     /// Connessioni con password salvata (lettura dal Credential Manager, in cache).
     pw_cache: RefCell<HashMap<u64, bool>>,
@@ -456,6 +495,8 @@ pub struct App {
     dock_anim: bool,
     /// Colore scelto per una scheda (id sessione -> chiave di `look::COLORS`).
     tab_colors: HashMap<u64, String>,
+    /// Schede chiuse, la più recente in fondo: connessione e colore scelto per la scheda.
+    closed: Vec<(Connection, Option<String>)>,
     /// Sessioni con una notifica non ancora vista (pallino sulla scheda).
     attention: HashSet<u64>,
     /// Sessione dell'ultima notifica (clic sul fumetto = si va lì).
@@ -485,6 +526,8 @@ pub struct App {
     nav_scroll: f32,
     hover: Option<Act>,
     tracking: bool,
+    /// Sessione della scheda sotto il mouse, per il tooltip (mostrato o in attesa).
+    tip_for: Option<u64>,
     /// 0 = Dashboard, i+1 = sessione i.
     active: usize,
     last_focus: HWND,
@@ -517,6 +560,8 @@ pub struct App {
     ws_is_ws: bool,
     /// Selezione multipla di connessioni (Ctrl+clic, Maiusc+clic): vale con almeno 2 voci.
     multi: HashSet<u64>,
+    /// Schede selezionate con Ctrl+clic (id delle sessioni).
+    tab_sel: HashSet<u64>,
     /// Selezione multipla di credenziali (Ctrl+clic, Maiusc+clic): vale con almeno 2 voci.
     multi_cred: HashSet<u64>,
     /// Punto di partenza per Maiusc+clic / Maiusc+frecce.
@@ -663,6 +708,9 @@ pub fn create(tray: bool) -> HWND {
         overview: false,
         ov_zoom: 300.0,
         table_sort: (0, true),
+        col_drag: None,
+        table_col_w: RefCell::new(Vec::new()),
+        table_path: RefCell::new(String::new()),
         table_sel: None,
         pw_cache: RefCell::new(HashMap::new()),
         nav_hidden: ui.sidebar_hidden,
@@ -675,6 +723,7 @@ pub fn create(tray: bool) -> HWND {
         dock_t: 1.0,
         dock_anim: false,
         tab_colors: HashMap::new(),
+        closed: Vec::new(),
         attention: HashSet::new(),
         last_notice: None,
         ah_last: Cell::new(false),
@@ -685,6 +734,7 @@ pub fn create(tray: bool) -> HWND {
         nav_scroll: 0.0,
         hover: None,
         tracking: false,
+        tip_for: None,
         active: 0,
         last_focus: HWND::default(),
         status: None,
@@ -708,6 +758,7 @@ pub fn create(tray: bool) -> HWND {
         ws_name: String::new(),
         ws_is_ws: false,
         multi: HashSet::new(),
+        tab_sel: HashSet::new(),
         multi_cred: HashSet::new(),
         anchor: None,
         click_mods: (false, false),
@@ -796,6 +847,7 @@ pub fn handle_accelerator(main: HWND, msg: &MSG) -> bool {
         (true, true, VK_D) => M_DASHBOARD,
         (true, true, VK_B) => M_TOGGLE_NAV,
         (true, true, VK_O) => M_OVERVIEW,
+        (true, true, VK_T) => M_REOPEN_CLOSED,
         // Ctrl+, solo fuori dalle sessioni (finestra principale o caselle di ricerca): in RDP e
         // nei terminali il tasto va al programma remoto.
         (true, false, VK_OEM_COMMA) if msg.hwnd == main || is_edit(msg.hwnd) => M_OPTIONS,
@@ -829,14 +881,15 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_NEW_SSH => glyph::TERMINAL,
         M_NEW_VNC => glyph::VNC,
         M_NEW_LOCAL => glyph::LOCAL_TERM,
-        M_VNC_CAD => glyph::KEY,
+        M_VNC_CAD | M_TABS_CAD => glyph::KEY,
         M_ADD_VC => glyph::CLOUD,
         M_IMPORT | M_IMPORT_RDM => glyph::IMPORT,
-        M_RECONNECT => glyph::REFRESH,
+        M_RECONNECT | M_TABS_RECONNECT => glyph::REFRESH,
         M_TMUX_KILL => glyph::DELETE,
         M_FULLSCREEN => glyph::FULLSCREEN,
         M_DETACH => glyph::NEW_WINDOW,
-        M_CLOSE_TAB => glyph::CLOSE,
+        M_CLOSE_TAB | M_TABS_CLOSE => glyph::CLOSE,
+        M_REOPEN_CLOSED => glyph::HISTORY,
         M_SPOTLIGHT => glyph::SEARCH,
         M_TOGGLE_NAV => glyph::OPEN_PANE,
         M_CREDS => glyph::KEY,
@@ -871,6 +924,32 @@ fn menu_glyph(id: u16) -> Option<char> {
     })
 }
 
+/// Custom attribute della VM da mostrare (tooltip delle schede, Dashboard), come li ha
+/// configurati la sorgente vCenter: icona, etichetta, ordine; esclusi quelli nascosti o
+/// sensibili. Gli attributi non ancora configurati usano la presentazione iniziale.
+fn vm_attr_rows(sources: &[crate::vcenter::VcenterSource], conn: &Connection, vm: &crate::vcenter::VmInfo) -> Vec<(char, String, String)> {
+    let src = crate::vcenter::source_of(sources, conn);
+    let mut rows: Vec<(usize, String, char, String, String)> = vm
+        .fields
+        .iter()
+        .filter(|(_, v)| !v.trim().is_empty())
+        .filter_map(|(k, v)| {
+            let len = v.chars().count();
+            let view = match src {
+                Some(s) => s.attr_view(k, len),
+                None => crate::vcenter::AttrView::default_for(k, len),
+            };
+            if !view.show || view.sensitive {
+                return None;
+            }
+            let pos = src.and_then(|s| s.attrs.iter().position(|a| a.name == view.name)).unwrap_or(usize::MAX);
+            Some((pos, k.clone(), crate::look::attr_icon(&view.icon), view.display_label(), v.replace('\n', " ")))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    rows.into_iter().map(|(_, _, g, l, v)| (g, l, v)).collect()
+}
+
 fn proto_color(p: Protocol) -> u32 {
     match p {
         Protocol::Rdp => pal().rdp,
@@ -903,6 +982,77 @@ fn status_label(s: Status) -> &'static str {
         Status::Connecting => t!("Connessione in corso…", "Connecting…"),
         Status::Disconnected => t!("Disconnesso", "Disconnected"),
     }
+}
+
+/// Un termine del campo Filtra: parola libera o `campo:valore`, eventualmente negato con "-".
+#[derive(Clone, Debug, PartialEq)]
+struct FilterTerm {
+    field: Option<String>,
+    value: String,
+    neg: bool,
+}
+
+impl FilterTerm {
+    fn to_text(&self) -> String {
+        let q = |v: &str| if v.contains(' ') { format!("\"{v}\"") } else { v.to_string() };
+        let neg = if self.neg { "-" } else { "" };
+        match &self.field {
+            Some(f) => format!("{neg}{}:{}", q(f), q(&self.value)),
+            None => format!("{neg}{}", q(&self.value)),
+        }
+    }
+}
+
+/// Divide il testo del filtro in termini: spazi come separatori, virgolette per tenere
+/// insieme più parole (`supporto:"in scadenza"`, `"business unit":vendite`).
+fn parse_filter(s: &str) -> Vec<FilterTerm> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && !quoted => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    let unq = |v: &str| v.replace('"', "").trim().to_lowercase();
+    tokens
+        .into_iter()
+        .filter_map(|t| {
+            let (neg, t) = match t.strip_prefix('-') {
+                Some(rest) if !rest.is_empty() => (true, rest.to_string()),
+                _ => (false, t),
+            };
+            // "campo:valore": i due punti fuori dalle virgolette, con un campo non vuoto.
+            let mut q = false;
+            let colon = t.char_indices().find(|&(_, c)| {
+                if c == '"' {
+                    q = !q;
+                }
+                c == ':' && !q
+            });
+            match colon {
+                Some((i, _)) if i > 0 && !unq(&t[..i]).is_empty() && !t[i + 1..].starts_with("//") => {
+                    Some(FilterTerm { field: Some(unq(&t[..i]).replace('_', " ")), value: unq(&t[i + 1..]), neg })
+                }
+                _ => {
+                    let v = unq(&t);
+                    if v.is_empty() { None } else { Some(FilterTerm { field: None, value: v, neg }) }
+                }
+            }
+        })
+        .collect()
 }
 
 fn norm_group(g: &str) -> String {
@@ -2428,8 +2578,79 @@ impl App {
 
     /// La connessione corrisponde a tutte le parole del filtro (nome, host, IP, sistema
     /// operativo, stato della VM, campi vCenter, utente, credenziale, cartella, note).
-    fn table_match(&self, cn: &Connection, words: &[String], rel: &str) -> bool {
-        if words.is_empty() {
+    /// Valore di un campo per i filtri `campo:valore` (minuscolo). None = campo sconosciuto.
+    fn filter_field(&self, cn: &Connection, field: &str, rel: &str) -> Option<String> {
+        let vm = cn.vm.as_ref();
+        let eday = (now_secs() / 86_400) as i64;
+        // Un custom attribute di vCenter con lo stesso nome di un campo predefinito (es.
+        // "dominio") ha la precedenza: il campo predefinito resta raggiungibile con l'altro nome.
+        let is_attr = |f: &str| self.store.vcenters.iter().any(|s| s.attrs.iter().any(|a| a.name.eq_ignore_ascii_case(f)));
+        if matches!(field, "dominio" | "domain") && is_attr(field) {
+            return Some(vm.and_then(|v| crate::vcenter::field(&v.fields, field)).map(|v| v.trim().to_lowercase()).unwrap_or_default());
+        }
+        let v = match field {
+            "nome" | "name" => format!("{} {}", cn.display_name(), vm.map(|v| v.vm_name.as_str()).unwrap_or("")),
+            "host" => format!("{} {}", cn.host, vm.map(|v| v.dns_name.as_str()).unwrap_or("")),
+            "ip" => format!("{} {} {}", cn.host, vm.map(|v| v.ip.as_str()).unwrap_or(""), vm.map(|v| v.ips.join(" ")).unwrap_or_default()),
+            "os" | "so" | "sistema" | "system" => vm.map(|v| v.guest_os.clone()).unwrap_or_default(),
+            "supporto" | "support" | "eos" => Self::eos_of(cn, eday).map(|e| e.text(eday)).unwrap_or_default(),
+            "stato" | "state" | "status" => {
+                let mut st = String::new();
+                if let Some(v) = vm {
+                    st.push_str(if v.powered_on() { t!("accesa on", "on accesa") } else { t!("spenta off", "off spenta") });
+                }
+                if let Some(s) = self.conn_status(cn.id) {
+                    st.push(' ');
+                    st.push_str(status_label(s));
+                    st.push_str(t!(" aperta", " open"));
+                }
+                st
+            }
+            "tipo" | "type" | "protocollo" | "protocol" => cn.protocol.label().to_string(),
+            "utente" | "user" => self.user_of(cn),
+            "credenziale" | "credential" | "cred" => self.credential_of(cn),
+            "cartella" | "folder" => format!("{} {rel}", norm_group(&cn.group)),
+            "vcenter" | "sorgente" | "source" => vm.map(|v| v.vcenter.clone()).unwrap_or_default(),
+            // Dominio dal nome host che riporta VMware Tools (srv01.contoso.local -> contoso.local):
+            // vuoto = nome senza dominio, "sconosciuto" = VM senza nome host (Tools assenti).
+            "dns" | "dominio" | "domain" => match vm {
+                Some(v) if v.dns_name.trim().is_empty() => t!("sconosciuto", "unknown").to_string(),
+                Some(v) => v.dns_name.trim().split_once('.').map(|(_, d)| d.to_string()).unwrap_or_default(),
+                None => String::new(),
+            },
+            "nota" | "note" | "notes" | "descrizione" | "description" => format!("{} {}", cn.description, cn.notes),
+            _ => {
+                // Custom attribute di vCenter (es. company:, referente:, "business unit":).
+                let known = self.store.vcenters.iter().any(|s| s.attrs.iter().any(|a| a.name.eq_ignore_ascii_case(field)))
+                    || vm.is_some_and(|v| crate::vcenter::field(&v.fields, field).is_some());
+                if !known {
+                    return None;
+                }
+                vm.and_then(|v| crate::vcenter::field(&v.fields, field).cloned()).unwrap_or_default()
+            }
+        };
+        Some(v.trim().to_lowercase())
+    }
+
+    fn table_match(&self, cn: &Connection, terms: &[FilterTerm], rel: &str) -> bool {
+        if terms.is_empty() {
+            return true;
+        }
+        let free: Vec<&FilterTerm> = terms.iter().filter(|t| t.field.is_none()).collect();
+        for t in terms.iter().filter(|t| t.field.is_some()) {
+            let f = t.field.as_deref().unwrap_or("");
+            let hit = match self.filter_field(cn, f, rel) {
+                // "referente:" senza valore = campo vuoto.
+                Some(v) if t.value.is_empty() => v.is_empty(),
+                Some(v) => v.contains(&t.value),
+                // Campo che non esiste: si cerca "campo:valore" come testo.
+                None => false,
+            };
+            if hit == t.neg {
+                return false;
+            }
+        }
+        if free.is_empty() {
             return true;
         }
         let mut hay = format!(
@@ -2447,13 +2668,88 @@ impl App {
         if let Some(vm) = &cn.vm {
             let state = if vm.powered_on() { t!("accesa on", "on accesa") } else { t!("spenta off", "off spenta") };
             hay.push_str(&format!(" {} {} {} {} {} {state}", vm.ip, vm.dns_name, vm.vm_name, vm.guest_os, vm.vcenter));
+            let eos = crate::eos::lookup(&vm.guest_os, (now_secs() / 86_400) as i64);
+            hay.push(' ');
+            hay.push_str(eos.status.label());
             for v in vm.fields.values() {
                 hay.push(' ');
                 hay.push_str(v);
             }
         }
         let hay = hay.to_lowercase();
-        words.iter().all(|w| hay.contains(w.as_str()))
+        free.iter().all(|t| hay.contains(t.value.as_str()) != t.neg)
+    }
+
+    /// Filtri rapidi del pulsante Filtri: (voce del menu, testo da aggiungere al filtro).
+    fn quick_filters() -> Vec<(String, String)> {
+        use crate::eos::Status;
+        let q = |v: &str| if v.contains(' ') { format!("\"{}\"", v.to_lowercase()) } else { v.to_lowercase() };
+        let mut v: Vec<(String, String)> = [Status::Expired, Status::Expiring, Status::Unknown, Status::Supported]
+            .iter()
+            .map(|s| (tf!("Fine supporto: {}", "End of support: {}", s.label().to_lowercase()), format!("supporto:{}", q(s.label()))))
+            .collect();
+        v.push((t!("VM accese", "Powered-on VMs").into(), format!("stato:{}", t!("accesa", "on"))));
+        v.push((t!("VM spente", "Powered-off VMs").into(), format!("stato:{}", t!("spenta", "off"))));
+        v.push((t!("Sessioni aperte", "Open sessions").into(), format!("stato:{}", t!("aperta", "open"))));
+        v.push((t!("Solo RDP", "RDP only").into(), "tipo:rdp".into()));
+        v.push((t!("Solo SSH", "SSH only").into(), "tipo:ssh".into()));
+        v.push((t!("Sistemi Windows", "Windows systems").into(), "os:windows".into()));
+        v.push((t!("Sistemi non Windows", "Non-Windows systems").into(), "-os:windows".into()));
+        v.push((t!("Windows fuori dominio", "Windows not in a domain").into(), "os:windows dns:".into()));
+        v
+    }
+
+    fn quick_filter_menu(&self) {
+        let cur = get_text(self.ffilter).to_lowercase();
+        let mut items: Vec<crate::menu::Item> = Self::quick_filters()
+            .iter()
+            .enumerate()
+            .map(|(i, (label, tok))| {
+                let have = parse_filter(&cur);
+                crate::menu::Item::toggle(M_QF + i as u16, label, parse_filter(tok).iter().all(|t| have.contains(t)))
+            })
+            .collect();
+        items.insert(4, crate::menu::Item::separator());
+        items.push(crate::menu::Item::separator());
+        items.push(crate::menu::Item::new(M_QF_CLEAR, t!("Rimuovi i filtri", "Clear filters"), true, false));
+        items.push(crate::menu::Item::new(M_QF_HELP, t!("Come scrivere i filtri…", "How to write filters…"), true, false));
+        self.popup_items(items);
+    }
+
+    /// Aggiunge (o toglie, se c'è già) un filtro rapido al campo Filtra.
+    fn apply_quick_filter(&mut self, i: usize) {
+        let Some((_, tok)) = Self::quick_filters().into_iter().nth(i) else { return };
+        let cur = get_text(self.ffilter);
+        let want = parse_filter(&tok);
+        let terms = parse_filter(&cur);
+        let next = if want.iter().all(|t| terms.contains(t)) {
+            // Si tolgono i termini del filtro, ma non quelli che servono a un altro filtro
+            // rapido ancora attivo (es. os:windows di "Sistemi Windows").
+            let keep: Vec<FilterTerm> = Self::quick_filters()
+                .into_iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .map(|(_, (_, t))| parse_filter(&t))
+                .filter(|o| o.iter().all(|t| terms.contains(t)))
+                .flatten()
+                .collect();
+            terms.iter().filter(|t| !want.contains(t) || keep.contains(t)).map(|t| t.to_text()).collect::<Vec<_>>().join(" ")
+        } else {
+            let missing: Vec<String> = want.iter().filter(|t| !terms.contains(t)).map(|t| t.to_text()).collect();
+            let base = cur.trim();
+            if base.is_empty() { missing.join(" ") } else { format!("{base} {}", missing.join(" ")) }
+        };
+        set_text(self.ffilter, &next);
+    }
+
+    fn filter_help(&self) {
+        let attrs: Vec<String> = self.store.vcenters.iter().flat_map(|s| s.attrs.iter().map(|a| a.name.clone())).take(6).collect();
+        let attrs = if attrs.is_empty() { String::new() } else { tf!("\n\nCustom attribute di vCenter: {}", "\n\nvCenter custom attributes: {}", attrs.join(", ")) };
+        let text = tf!(
+            "Parole semplici: devono comparire tutte (nome, host, IP, sistema, attributi…).\n\ncampo:valore  filtra un campo, es.  os:ubuntu  tipo:rdp  company:contoso\n-parola  o  -campo:valore  esclude\n\"più parole\"  tra virgolette, es.  supporto:\"in scadenza\"\ncampo:  senza valore = campo vuoto, es.  referente:\n\nCampi: nome, host, ip, os, supporto, stato (accesa, spenta, aperta), tipo, utente, credenziale, cartella, vcenter, dns (dominio dal nome host della VM; dns: = senza dominio), nota.{attrs}",
+            "Plain words: all must appear (name, host, IP, system, attributes…).\n\nfield:value  filters a field, e.g.  os:ubuntu  type:rdp  company:contoso\n-word  or  -field:value  excludes\n\"several words\"  in quotes, e.g.  support:expiring\nfield:  with no value = empty field, e.g.  owner:\n\nFields: name, host, ip, os, support, state (on, off, open), type, user, credential, folder, vcenter, dns (domain from the VM host name; dns: = no domain), note.{attrs}"
+        );
+        message_box(self.hwnd, &text, t!("Filtri", "Filters"), MB_ICONINFORMATION);
     }
 
     fn hit(&self, r: R, a: Act) {
@@ -2730,9 +3026,10 @@ impl App {
         let n = self.sessions.len() as f32;
         // Ogni scheda occupa la sua larghezza più 4 DIP di spazio prima; 8 di margine a destra.
         let per_tab = |dash: f32| if n > 0.0 { ((w - x0 - dash - 8.0) / n - 4.0).max(0.0) } else { 0.0 };
-        // Con molte schede la Dashboard resta solo icona, poi le schede si stringono fino a
-        // mostrare solo icona e pulsante di chiusura.
-        let dash_w = if per_tab(132.0) >= 90.0 { 132.0 } else { 40.0 };
+        // Senza sessioni la Dashboard ha la scheda intera; con sessioni aperte resta solo
+        // l'icona e lo spazio va alle schede delle connessioni, che con molte sessioni si
+        // stringono fino a mostrare solo icona e pulsante di chiusura.
+        let dash_w = if self.sessions.is_empty() { 132.0 } else { 40.0 };
         let tw = per_tab(dash_w).clamp(TAB_MIN_W, 230.0);
         let mut out = vec![(0usize, R::new(x0, 6.0, dash_w, TABBAR_H - 6.0))];
         for i in 0..self.sessions.len() {
@@ -2771,9 +3068,20 @@ impl App {
             } else if self.is_hover(&Act::Tab(idx)) || self.is_hover(&Act::CloseTab(idx)) {
                 p.round(R::new(r.x, r.y + 2.0, r.w, r.h - 6.0), 7.0, c.hover);
             }
+            if idx > 0 && self.sessions.get(idx - 1).is_some_and(|s| self.tab_sel.contains(&s.id())) {
+                // Selezionata con Ctrl+clic.
+                let sr = R::new(r.x + 1.0, r.y + 2.0, r.w - 2.0, r.h - 6.0);
+                if !active {
+                    p.round_a(sr, 7.0, c.accent, 0.14);
+                }
+                p.round_stroke(sr, 7.0, c.accent, 1.5);
+            }
             let fg = if active { c.text } else { c.text_dim };
             let ty = R::new(r.x, r.y, r.w, r.h - 2.0);
             if idx == 0 {
+                if active {
+                    p.round(R::new(r.x + 5.0, r.y, r.w - 10.0, 3.0), 1.5, c.accent);
+                }
                 p.icon(glyph::HOME, R::new(r.x + 10.0, ty.y, 20.0, ty.h), Font::Icon, if active { c.accent } else { fg });
                 if r.w > 80.0 {
                     let label = if self.overview && !self.sessions.is_empty() { "Overview" } else { "Dashboard" };
@@ -2788,17 +3096,21 @@ impl App {
             let tcol = self.tab_color(s);
             if let Some(col) = tcol {
                 // Scheda colorata: tinta leggera sullo sfondo.
-                let tr = if active { r } else { R::new(r.x, r.y + 2.0, r.w, r.h - 6.0) };
-                p.round_a(tr, if active { 8.0 } else { 7.0 }, col, if active { 0.22 } else { 0.14 });
                 if active {
-                    p.fill_a(R::new(r.x, r.bottom() - 8.0, r.w, 8.0), col, 0.22);
+                    // Angoli arrotondati solo in alto: il rettangolo scende oltre il ritaglio,
+                    // così la tinta non si sovrappone a sé stessa sul fondo.
+                    p.clip(r, || p.round_a(R::new(r.x, r.y, r.w, r.h + 8.0), 8.0, col, 0.22));
+                } else {
+                    p.round_a(R::new(r.x, r.y + 2.0, r.w, r.h - 6.0), 7.0, col, 0.14);
                 }
             }
             let ir = R::new(r.x + 10.0, ty.y, 20.0, ty.h);
             p.icon(stored.map(|cn| self.conn_glyph(cn)).unwrap_or(proto_glyph(proto)), ir, Font::Icon, tcol.unwrap_or(proto_color(proto)));
-            if let Some(col) = tcol {
-                // Striscia colorata sotto la scheda, come nelle schede colorate di macOS.
-                p.round(R::new(r.x + 8.0, r.bottom() - 3.0, r.w - 16.0, 3.0), 1.5, col);
+            if active {
+                // Linea sul bordo superiore della scheda attiva, come in VS Code: nel colore della
+                // scheda o, se non ne ha uno, nel colore d'accento. Le altre schede non hanno
+                // linee, così quella attiva si riconosce anche quando sono tutte dello stesso colore.
+                p.round(R::new(r.x + 5.0, r.y, r.w - 10.0, 3.0), 1.5, tcol.unwrap_or(c.accent));
             }
             let st = s.status();
             p.circle(ir.right() - 2.0, ty.y + ty.h / 2.0 + 6.0, 4.5, if active { c.tab_active } else { c.tabbar });
@@ -3033,6 +3345,23 @@ impl App {
         self.hit(r, act);
     }
 
+    /// Pulsante "Esporta CSV" per l'ultima tabella registrata da `copy_button`, a sinistra di esso.
+    fn export_button(&self, p: &Painter, x: f32, y: f32, w: f32) {
+        let c = pal();
+        let n = self.copy_tables.borrow().len();
+        if n == 0 {
+            return;
+        }
+        let act = Act::ExportTable(n - 1);
+        let r = R::new(x + w - 40.0, y + 8.0, 28.0, 26.0);
+        let hov = self.is_hover(&act);
+        if hov {
+            p.round(r, 6.0, c.hover);
+        }
+        p.icon(glyph::DOWNLOAD, r, Font::IconSmall, if hov { c.text } else { c.text_faint });
+        self.hit(r, act);
+    }
+
     fn card(&self, p: &Painter, x: f32, y: f32, w: f32, title: &str, rows: &[(char, String, String)]) -> f32 {
         let c = pal();
         let card = R::new(x, y, w, 44.0 + rows.len() as f32 * 38.0);
@@ -3179,33 +3508,14 @@ impl App {
                     (glyph::MONITOR, "VM".into(), format!("{}  ({})", vm.vm_name, vm.vcenter)),
                     (glyph::PLAY, t!("Stato", "State").into(), if vm.powered_on() { t!("Accesa", "Powered on").into() } else if vm.power_state == "suspended" { t!("Sospesa", "Suspended").into() } else { t!("Spenta", "Powered off").into() }),
                     (glyph::TERMINAL, t!("Sistema", "System").into(), if vm.guest_os.is_empty() { "-".into() } else { vm.guest_os.clone() }),
+                    (glyph::CALENDAR, t!("Fine supporto", "End of support").into(), {
+                        let today = (now_secs() / 86_400) as i64;
+                        crate::eos::lookup(&vm.guest_os, today).text(today)
+                    }),
                     (glyph::GLOBE, t!("Rete", "Network").into(), [vm.dns_name.as_str(), vm.ip.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ")),
                     (glyph::FOLDER, "Datacenter".into(), if vm.folder.is_empty() { vm.datacenter.clone() } else { format!("{}  ›  {}", vm.datacenter, vm.folder.replace('/', " › ")) }),
                 ];
-                let label = |k: &str| match k {
-                    "company" => t!("Azienda", "Company").to_string(),
-                    "bu" | "business unit" => "BU".to_string(),
-                    "referente" => t!("Referente", "Contact").to_string(),
-                    "servizi" => t!("Servizi", "Services").to_string(),
-                    other => {
-                        let mut s = other.to_string();
-                        if let Some(f) = s.get_mut(0..1) {
-                            f.make_ascii_uppercase();
-                        }
-                        s
-                    }
-                };
-                const MAIN: [&str; 7] = ["company", "bu", "business unit", "referente", "servizi", "accesso remoto", "dominio"];
-                for k in MAIN {
-                    if let Some(v) = vm.fields.get(k) {
-                        r.push((if k == "accesso remoto" || k == "dominio" { glyph::KEY } else { glyph::PERSON }, label(k), v.replace('\n', " ")));
-                    }
-                }
-                for (k, v) in &vm.fields {
-                    if !MAIN.contains(&k.as_str()) && !["note", "xdconfig", "veeam"].contains(&k.as_str()) && v.len() < 160 {
-                        r.push((glyph::NOTE, label(k), v.replace('\n', " ")));
-                    }
-                }
+                r.extend(vm_attr_rows(&self.store.vcenters, conn, vm));
                 r
             })
             .unwrap_or_default();
@@ -3553,22 +3863,74 @@ impl App {
         card.bottom()
     }
 
-    /// Colonne visibili della tabella cartella: (id, titolo, x relativa, larghezza).
-    fn table_columns(w: f32) -> Vec<(u8, &'static str, f32, f32)> {
-        // (id, titolo, larghezza minima, peso per lo spazio in più)
-        let all: [(u8, &str, f32, f32); 8] = [
-            (0, t!("Nome", "Name"), 200.0, 3.0),
-            (1, "Host", 150.0, 2.0),
-            (2, t!("Tipo", "Type"), 64.0, 0.0),
-            (3, t!("Stato", "Status"), 120.0, 0.0),
-            (4, t!("Utente", "User"), 140.0, 1.5),
-            (5, t!("Credenziale", "Credential"), 120.0, 1.0),
-            (6, t!("Sottocartella", "Subfolder"), 140.0, 1.5),
-            (7, t!("Ultimo uso", "Last used"), 110.0, 0.0),
-        ];
+    /// Colonne della tabella cartella nell'ordine in cui compaiono: (id, chiave salvata).
+    /// Sistema operativo e fine supporto compaiono solo nelle cartelle con VM.
+    const TABLE_COLS: [(u8, &'static str); 10] = [
+        (0, "name"),
+        (1, "host"),
+        (8, "os"),
+        (9, "eos"),
+        (2, "type"),
+        (3, "status"),
+        (4, "user"),
+        (5, "credential"),
+        (6, "subfolder"),
+        (7, "last_used"),
+    ];
+
+    fn col_title(id: u8) -> &'static str {
+        match id {
+            0 => t!("Nome", "Name"),
+            1 => "Host",
+            2 => t!("Tipo", "Type"),
+            3 => t!("Stato", "Status"),
+            4 => t!("Utente", "User"),
+            5 => t!("Credenziale", "Credential"),
+            6 => t!("Sottocartella", "Subfolder"),
+            7 => t!("Ultimo uso", "Last used"),
+            8 => t!("Sistema operativo", "Operating system"),
+            9 => t!("Fine supporto", "End of support"),
+            _ => "",
+        }
+    }
+
+    fn col_hidden(&self, id: u8) -> bool {
+        Self::TABLE_COLS.iter().find(|c| c.0 == id).is_some_and(|(_, key)| self.store.ui.table_hidden.iter().any(|h| h == key))
+    }
+
+    /// Colonne scelte dall'utente, nell'ordine (il nome c'è sempre).
+    fn table_visible(&self, with_vm: bool) -> Vec<u8> {
+        Self::TABLE_COLS.iter().map(|c| c.0).filter(|&id| id == 0 || !self.col_hidden(id)).filter(|&id| with_vm || id < 8).collect()
+    }
+
+    fn col_key(id: u8) -> &'static str {
+        Self::TABLE_COLS.iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or("")
+    }
+
+    /// Colonne della tabella cartella che stanno nella larghezza: (id, titolo, x relativa, larghezza).
+    /// Una colonna allargata a mano ha la sua larghezza fissa; le altre si dividono lo spazio.
+    fn table_columns(w: f32, visible: &[u8], fixed: &std::collections::BTreeMap<String, f32>) -> Vec<(u8, &'static str, f32, f32)> {
+        // (larghezza minima, peso per lo spazio in più)
+        let size = |id: u8| match id {
+            0 => (200.0, 3.0),
+            1 => (150.0, 2.0),
+            2 => (64.0, 0.0),
+            3 => (120.0, 0.0),
+            4 => (140.0, 1.5),
+            5 => (120.0, 1.0),
+            6 => (140.0, 1.5),
+            7 => (110.0, 0.0),
+            8 => (190.0, 1.5),
+            9 => (200.0, 1.0),
+            _ => (100.0, 0.0),
+        };
+        let size = |id: u8| match fixed.get(Self::col_key(id)) {
+            Some(&w) => (w, 0.0),
+            None => size(id),
+        };
+        let mut cols: Vec<(u8, &str, f32, f32)> = visible.iter().map(|&id| (id, Self::col_title(id), size(id).0, size(id).1)).collect();
         // Con poco spazio si tolgono prima le colonne meno importanti.
-        let drop_order = [6u8, 7, 2, 5, 4, 3];
-        let mut cols: Vec<(u8, &str, f32, f32)> = all.to_vec();
+        let drop_order = [6u8, 7, 2, 5, 4, 8, 3, 9];
         let avail = w - 16.0;
         for d in drop_order {
             if cols.iter().map(|c| c.2).sum::<f32>() <= avail {
@@ -3577,7 +3939,13 @@ impl App {
             cols.retain(|c| c.0 != d);
         }
         let extra = (avail - cols.iter().map(|c| c.2).sum::<f32>()).max(0.0);
-        let weights: f32 = cols.iter().map(|c| c.3).sum::<f32>().max(1.0);
+        let weights: f32 = cols.iter().map(|c| c.3).sum::<f32>();
+        // Tutte fisse: lo spazio in più va all'ultima colonna.
+        let n = cols.len();
+        if weights == 0.0 && n > 0 {
+            cols[n - 1].3 = 1.0;
+        }
+        let weights = weights.max(1.0);
         let mut x = 8.0;
         cols.iter()
             .map(|&(id, t, min, wt)| {
@@ -3587,6 +3955,112 @@ impl App {
                 r
             })
             .collect()
+    }
+
+    /// Menu dei titoli della tabella: colonne da mostrare.
+    fn table_cols_menu(&self) {
+        let mut items: Vec<crate::menu::Item> = Self::TABLE_COLS
+            .iter()
+            .filter(|c| c.0 != 0)
+            .map(|&(id, _)| crate::menu::Item::new(M_TCOL + id as u16, Self::col_title(id), true, !self.col_hidden(id)))
+            .collect();
+        items.push(crate::menu::Item::separator());
+        items.push(crate::menu::Item::new(M_TCOL_AUTO, t!("Larghezza automatica per tutte le colonne", "Automatic width for all columns"), !self.store.ui.table_widths.is_empty(), false));
+        self.popup_items(items);
+    }
+
+    /// Testo di una cella della tabella cartella. `display`: come nella tabella (la fine
+    /// supporto mostra solo la data), altrimenti completo (per copia ed esportazione).
+    fn table_cell(&self, id: u8, cn: &Connection, rel: &str, eday: i64, display: bool) -> String {
+        let off = cn.vm.as_ref().map(|v| !v.powered_on()).unwrap_or(false);
+        match id {
+            0 => cn.display_name(),
+            1 => {
+                if display && !cn.protocol.is_remote() {
+                    cn.shell.label().to_string()
+                } else {
+                    cn.host.clone()
+                }
+            }
+            2 => cn.protocol.label().to_string(),
+            3 => match self.conn_status(cn.id) {
+                Some(st) => status_label(st).to_string(),
+                None if off => t!("VM spenta", "VM powered off").to_string(),
+                None => "-".to_string(),
+            },
+            4 => or_dash(self.user_of(cn)),
+            5 => or_dash(self.credential_of(cn)),
+            6 => or_dash(rel.to_string()),
+            7 => days_ago(cn.last_used, eday.max(0) as u64),
+            8 => or_dash(cn.vm.as_ref().map(|v| v.guest_os.clone()).unwrap_or_default()),
+            9 => match Self::eos_of(cn, eday) {
+                Some(e) if display => {
+                    let d = e.detail(eday);
+                    if e.status == crate::eos::Status::Unknown || d.is_empty() { e.status.label().to_string() } else { d }
+                }
+                Some(e) => e.text(eday),
+                None => "-".into(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// Doppio clic sul bordo di una colonna: larghezza adatta al testo più lungo.
+    fn autofit_col(&mut self, id: u8) {
+        let path = self.table_path.borrow().clone();
+        let eday = (now_secs() / 86_400) as i64;
+        let ids = self.table_ids.borrow().clone();
+        let extra = match id {
+            0 => 24.0,
+            3 | 9 => 16.0,
+            _ => 0.0,
+        };
+        let mut w = crate::gfx::measure(Self::col_title(id), Font::SmallBold) + 20.0;
+        for cid in ids {
+            if let Some(cn) = self.store.get(cid) {
+                let rel = norm_group(&cn.group).get(path.len()..).unwrap_or("").trim_start_matches('/').replace('/', " › ");
+                let mut t = self.table_cell(id, cn, &rel, eday, true);
+                if id == 0 && !cn.description.trim().is_empty() {
+                    t.push_str(&format!(" - {}", cn.description.trim()));
+                }
+                w = w.max(crate::gfx::measure(&t, Font::Body) + extra);
+            }
+        }
+        let w = (w + 26.0).clamp(60.0, 900.0);
+        self.store.ui.table_widths.insert(Self::col_key(id).to_string(), w.round());
+        self.save();
+        self.invalidate();
+    }
+
+    fn toggle_table_col(&mut self, id: u8) {
+        let Some(&(_, key)) = Self::TABLE_COLS.iter().find(|c| c.0 == id && c.0 != 0) else { return };
+        let hidden = &mut self.store.ui.table_hidden;
+        if let Some(i) = hidden.iter().position(|h| h == key) {
+            hidden.remove(i);
+        } else {
+            hidden.push(key.to_string());
+        }
+        self.save();
+        self.invalidate();
+    }
+
+    /// Fine supporto del sistema operativo di una VM (None per le connessioni non VM).
+    fn eos_of(cn: &Connection, today: i64) -> Option<crate::eos::Eos> {
+        cn.vm.as_ref().map(|v| crate::eos::lookup(&v.guest_os, today))
+    }
+
+    /// Scarica in background le date di fine supporto, se sono vecchie di un giorno.
+    fn eos_tick(&self) {
+        if !crate::eos::begin_refresh() {
+            return;
+        }
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let ok = crate::eos::refresh().is_ok();
+            unsafe {
+                let _ = PostMessageW(Some(HWND(hwnd as *mut c_void)), WM_EOS_DONE, WPARAM(ok as usize), LPARAM(0));
+            }
+        });
     }
 
     fn user_of(&self, c: &Connection) -> String {
@@ -3633,11 +4107,19 @@ impl App {
         let total = conns.len();
         // Filtro della pagina: tutte le parole devono comparire.
         let ff = get_text(self.ffilter).to_lowercase();
-        let words: Vec<String> = ff.split_whitespace().map(|s| s.to_string()).collect();
+        let words = parse_filter(&ff);
         conns.retain(|cn| self.table_match(cn, &words, &rel(cn)));
+        *self.table_path.borrow_mut() = path.to_string();
         let (col, asc) = self.table_sort;
+        let eday = (now_secs() / 86_400) as i64;
+        let os_of = |cn: &Connection| cn.vm.as_ref().map(|v| v.guest_os.clone()).unwrap_or_default();
         conns.sort_by(|a, b| {
             let o = match col {
+                8 => (os_of(a).is_empty(), os_of(a).to_lowercase()).cmp(&(os_of(b).is_empty(), os_of(b).to_lowercase())),
+                9 => {
+                    let k = |cn: &Connection| Self::eos_of(cn, eday).map(|e| e.sort_key());
+                    (k(a).is_none(), k(a)).cmp(&(k(b).is_none(), k(b)))
+                }
                 1 => a.host.to_lowercase().cmp(&b.host.to_lowercase()),
                 2 => a.protocol.label().cmp(b.protocol.label()),
                 3 => self.conn_status(b.id).is_some().cmp(&self.conn_status(a.id).is_some()),
@@ -3677,7 +4159,9 @@ impl App {
         y += 84.0;
 
         // Filtro e selezione.
-        let fr = R::new(x, y, (cw - 260.0).clamp(240.0, 520.0), 34.0);
+        let qf_label = t!("Filtri", "Filters");
+        let qf_w = crate::gfx::measure(qf_label, Font::BodyBold) + 54.0;
+        let fr = R::new(x, y, (cw - 270.0 - qf_w).clamp(240.0, 520.0), 34.0);
         let focused = unsafe { GetFocus() } == self.ffilter;
         p.round(fr, 7.0, c.input);
         p.round_stroke(fr, 7.0, if focused { c.accent } else { c.border }, if focused { 1.5 } else { 1.0 });
@@ -3691,40 +4175,20 @@ impl App {
             p.icon(glyph::CLOSE, cr, Font::IconSmall, c.text_dim);
             self.hit(cr, Act::ClearFFilter);
         }
+        let with_vm = conns.iter().any(|cn| cn.vm.is_some());
         let all_label = tf!("Seleziona tutte ({})", "Select all ({})", conns.len());
         let bw = crate::gfx::measure(&all_label, Font::BodyBold) + 54.0;
+        self.button(p, R::new(fr.right() + 10.0, y, qf_w, 34.0), glyph::FILTER, qf_label, false, Act::Cmd(M_QF_MENU));
         if conns.len() > 1 {
-            self.button(p, R::new(fr.right() + 10.0, y, bw, 34.0), glyph::CHECK, &all_label, false, Act::Cmd(M_TABLE_ALL));
+            self.button(p, R::new(fr.right() + 20.0 + qf_w, y, bw, 34.0), glyph::CHECK, &all_label, false, Act::Cmd(M_TABLE_ALL));
         }
         if !conns.is_empty() {
             *self.copy_ctx.borrow_mut() = title.to_string();
-            let with_vm = conns.iter().any(|cn| cn.vm.is_some());
-            let mut header: Vec<String> = [t!("Nome", "Name"), "Host", t!("Tipo", "Type"), t!("Stato", "Status"), t!("Utente", "User"), t!("Credenziale", "Credential"), t!("Sottocartella", "Subfolder"), t!("Ultimo uso", "Last used")]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-            if with_vm {
-                header.insert(2, t!("Sistema operativo", "Operating system").into());
-            }
-            let today = now_secs() / 86_400;
-            let rows = conns
-                .iter()
-                .map(|cn| {
-                    let off = cn.vm.as_ref().map(|v| !v.powered_on()).unwrap_or(false);
-                    let st = match self.conn_status(cn.id) {
-                        Some(st) => status_label(st).to_string(),
-                        None if off => t!("VM spenta", "VM powered off").to_string(),
-                        None => "-".to_string(),
-                    };
-                    let mut r = vec![cn.display_name(), cn.host.clone(), cn.protocol.label().to_string(), st, or_dash(self.user_of(cn)), or_dash(self.credential_of(cn)), or_dash(rel(cn)), days_ago(cn.last_used, today)];
-                    if with_vm {
-                        r.insert(2, or_dash(cn.vm.as_ref().map(|v| v.guest_os.clone()).unwrap_or_default()));
-                    }
-                    r
-                })
-                .collect();
-            // Allineata alla riga del filtro, sul bordo destro della tabella.
+            let visible = self.table_visible(with_vm);
+            let header: Vec<String> = visible.iter().map(|&id| Self::col_title(id).to_string()).collect();
+            let rows = conns.iter().map(|cn| visible.iter().map(|&id| self.table_cell(id, cn, &rel(cn), eday, false)).collect()).collect();
             self.copy_button(p, x, y - 5.0, cw + 12.0, "", header, rows);
+            self.export_button(p, x, y - 5.0, cw + 12.0 - 34.0);
         }
         y += 44.0;
         *self.table_ids.borrow_mut() = conns.iter().map(|c| c.id).collect();
@@ -3739,13 +4203,21 @@ impl App {
             return y + 24.0;
         }
 
-        let cols = Self::table_columns(cw);
+        let cols = Self::table_columns(cw, &self.table_visible(with_vm), &self.store.ui.table_widths);
+        *self.table_col_w.borrow_mut() = cols.iter().map(|c| (c.0, c.3)).collect();
         let head_h = 36.0;
         let table = R::new(x, y, cw, head_h + conns.len() as f32 * TABLE_ROW_H + 6.0);
         p.round(table, 10.0, c.card);
         p.round_stroke(table, 10.0, c.border, 1.0);
         for &(id, title, cx, w) in &cols {
             let hr = R::new(x + cx, y, w, head_h);
+            // Maniglia per allargare la colonna (registrata prima del titolo: vince lei).
+            let grip = R::new(hr.right() - 4.0, y + 4.0, 8.0, head_h - 8.0);
+            let grip_on = self.is_hover(&Act::ColResize(id)) || self.col_drag.is_some_and(|d| d.0 == id);
+            if grip_on || id != cols.last().map(|c| c.0).unwrap_or(0) {
+                p.vline(hr.right(), y + 10.0, y + head_h - 10.0, if grip_on { c.accent } else { c.border });
+            }
+            self.hit(grip, Act::ColResize(id));
             if self.is_hover(&Act::SortCol(id)) {
                 p.round(R::new(hr.x + 2.0, hr.y + 5.0, hr.w - 4.0, hr.h - 10.0), 5.0, c.hover);
             }
@@ -3805,6 +4277,22 @@ impl App {
                     5 => p.text(&or_dash(self.credential_of(cn)), cr, Font::Body, c.text_dim, Align::Left),
                     6 => p.text(&or_dash(rel(cn)), cr, Font::Body, c.text_dim, Align::Left),
                     7 => p.text(&days_ago(cn.last_used, today), cr, Font::Body, c.text_dim, Align::Left),
+                    8 => p.text(&or_dash(os_of(cn)), cr, Font::Body, c.text_dim, Align::Left),
+                    9 => match Self::eos_of(cn, eday) {
+                        Some(e) => {
+                            let dot = match e.status {
+                                crate::eos::Status::Expired => c.err,
+                                crate::eos::Status::Expiring => c.warn,
+                                crate::eos::Status::Supported => c.ok,
+                                crate::eos::Status::Unknown => c.border,
+                            };
+                            p.circle(cr.x + 4.0, ry + TABLE_ROW_H / 2.0, 4.0, dot);
+                            let d = e.detail(eday);
+                            let label = if e.status == crate::eos::Status::Unknown || d.is_empty() { e.status.label().to_string() } else { d };
+                            p.text(&label, R::new(cr.x + 16.0, ry, cr.w - 16.0, TABLE_ROW_H), Font::Body, c.text_dim, Align::Left);
+                        }
+                        None => p.text("-", cr, Font::Body, c.text_dim, Align::Left),
+                    },
                     _ => {}
                 }
             }
@@ -3813,8 +4301,8 @@ impl App {
         let _ = Act::Folder(String::new());
         p.text(
             t!(
-                "Doppio clic per connettere  ·  Ctrl+clic e Maiusc+clic per selezionarne più di una  ·  clic sui titoli per ordinare",
-                "Double-click to connect  ·  Ctrl+click and Shift+click to select several  ·  click a column header to sort"
+                "Doppio clic per connettere  ·  Ctrl+clic e Maiusc+clic per selezionarne più di una  ·  clic sui titoli per ordinare, tasto destro per le colonne, trascina il bordo per allargarle (doppio clic: adatta)",
+                "Double-click to connect  ·  Ctrl+click and Shift+click to select several  ·  click a header to sort, right-click for columns, drag its edge to resize (double-click: fit)"
             ),
             R::new(x, table.bottom() + 8.0, cw, 20.0), Font::Small, c.text_faint, Align::Left);
         table.bottom() + 28.0
@@ -3853,6 +4341,7 @@ impl App {
             (t!("Doppio clic / Invio", "Double-click / Enter"), t!("apre la connessione in una nuova scheda", "opens the connection in a new tab")),
             (t!("utente@host  oppure  host", "user@host  or  host"), t!("nel campo di ricerca + Invio: connessione rapida SSH / RDP", "in the search box + Enter: quick SSH / RDP connection")),
             ("Ctrl+Tab · Ctrl+F4", t!("cambia scheda · chiude la scheda", "switch tab · close tab")),
+            ("Ctrl+Shift+T", t!("riapre l'ultima scheda chiusa", "reopens the last closed tab")),
             ("Ctrl+Shift+F · Ctrl+Shift+D", t!("cerca · torna alla Dashboard", "search · back to the Dashboard")),
             ("Ctrl+Shift+O", t!("Overview delle sessioni aperte", "overview of the open sessions")),
             (t!("Alt+Spazio", "Alt+Space"), t!("ricerca rapida da qualunque applicazione", "quick search from any application")),
@@ -3903,6 +4392,12 @@ impl App {
             self.layout();
             return;
         }
+        if let Some((id, x0, w0)) = self.col_drag {
+            let w = (w0 + x - x0).clamp(60.0, 900.0).round();
+            self.store.ui.table_widths.insert(Self::col_key(id).to_string(), w);
+            self.invalidate();
+            return;
+        }
         if !self.tracking {
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
             unsafe {
@@ -3915,6 +4410,86 @@ impl App {
             self.hover = h;
             self.invalidate();
         }
+        self.update_tip();
+    }
+
+    /// Sessione della scheda sotto il mouse.
+    fn hovered_session(&self) -> Option<u64> {
+        match self.hover {
+            Some(Act::Tab(i)) | Some(Act::CloseTab(i)) if i > 0 => self.sessions.get(i - 1).map(|s| s.id()),
+            _ => None,
+        }
+    }
+
+    /// Il mouse è passato su un'altra scheda (o fuori): il tooltip si chiude e, sopra una
+    /// scheda di sessione, ricompare dopo una breve sosta.
+    fn update_tip(&mut self) {
+        let id = if self.tab_drag.is_some() { None } else { self.hovered_session() };
+        if id == self.tip_for {
+            return;
+        }
+        self.tip_for = id;
+        crate::tabtip::close();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+            if id.is_some() {
+                SetTimer(Some(self.hwnd), TIMER_TIP, TIP_DELAY_MS, None);
+            }
+        }
+    }
+
+    fn hide_tip(&mut self) {
+        self.tip_for = None;
+        crate::tabtip::close();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+        }
+    }
+
+    fn show_tip(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+        }
+        let Some(id) = self.tip_for.filter(|&id| self.tab_drag.is_none() && self.hovered_session() == Some(id)) else { return };
+        let Some(idx) = self.sessions.iter().position(|s| s.id() == id) else { return };
+        let Some((_, r)) = self.tab_layout().into_iter().find(|(i, _)| *i == idx + 1) else { return };
+        let s = &self.sessions[idx];
+        let live = s.conn();
+        let cn = self.store.get(live.id).unwrap_or(live);
+        let user = if cn.username.is_empty() { String::new() } else { format!("{}@", cn.username) };
+        let sub = format!("{}  ·  {user}{}", cn.protocol.label(), cn.address());
+        let mut rows: Vec<(char, String, String)> = Vec::new();
+        if !cn.description.trim().is_empty() {
+            rows.push((glyph::NOTE, t!("Descrizione", "Description").into(), cn.description.trim().replace('\n', " ")));
+        }
+        let folder = norm_group(&cn.group);
+        if !folder.is_empty() {
+            rows.push((glyph::FOLDER, t!("Cartella", "Folder").into(), folder.replace('/', " › ")));
+        }
+        if let Some(vm) = &cn.vm {
+            if !vm.guest_os.is_empty() {
+                rows.push((glyph::TERMINAL, t!("Sistema", "System").into(), vm.guest_os.clone()));
+            }
+            let today = (now_secs() / 86_400) as i64;
+            rows.push((glyph::CALENDAR, t!("Fine supporto", "End of support").into(), crate::eos::lookup(&vm.guest_os, today).text(today)));
+            rows.extend(vm_attr_rows(&self.store.vcenters, cn, vm));
+        }
+        let tip = crate::tabtip::Tip {
+            title: s.title(),
+            glyph: self.store.get(live.id).map(|c| self.conn_glyph(c)).unwrap_or(proto_glyph(live.protocol)),
+            color: self.tab_color(s).unwrap_or(proto_color(live.protocol)),
+            sub,
+            rows,
+        };
+        let mut a = RECT { left: self.px(r.x), top: self.px(r.y), right: self.px(r.right()), bottom: self.px(r.bottom()) };
+        unsafe {
+            let mut tl = POINT { x: a.left, y: a.top };
+            let mut br = POINT { x: a.right, y: a.bottom };
+            let _ = ClientToScreen(self.hwnd, &mut tl);
+            let _ = ClientToScreen(self.hwnd, &mut br);
+            a = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+        }
+        crate::tabtip::show(self.hwnd, a, tip);
     }
 
 
@@ -4400,6 +4975,17 @@ impl App {
             }
         }
         match act {
+            Act::ColResize(id) if double => {
+                self.col_drag = None;
+                self.autofit_col(id);
+            }
+            Act::ColResize(id) => {
+                let w = self.table_col_w.borrow().iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or(120.0);
+                self.col_drag = Some((id, x, w));
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
             Act::Splitter => {
                 self.dragging = true;
                 unsafe {
@@ -4594,7 +5180,12 @@ impl App {
                 Key::Gws => self.toggle_folder(GW_SECTION),
                 _ => {}
             },
+            Act::Tab(i) if i > 0 && self.click_mods.0 && !double => self.toggle_tab_sel(i - 1),
             Act::Tab(i) => {
+                if !self.tab_sel.is_empty() {
+                    self.tab_sel.clear();
+                    self.invalidate();
+                }
                 self.select_tab(i);
                 if i > 0 && !double {
                     self.tab_drag = Some(TabDrag { idx: i - 1, start: (x, y), pos: (x, y), active: false, detach: false });
@@ -4652,6 +5243,19 @@ impl App {
                     self.ensure_visible(i);
                 }
             }
+            Act::ExportTable(i) => {
+                let t = self.copy_tables.borrow().get(i).cloned();
+                if let Some(t) = t {
+                    let name: String = t.title.chars().map(|ch| if "\\/:*?\"<>|".contains(ch) { '-' } else { ch }).collect();
+                    let name = if name.trim().is_empty() { "Omnix".to_string() } else { name.trim().to_string() };
+                    if let Some(path) = self.save_file(&format!("{name}.csv"), t!("CSV (Excel)\0*.csv\0Tutti i file\0*.*\0\0", "CSV (Excel)\0*.csv\0All files\0*.*\0\0")) {
+                        match std::fs::write(&path, t.to_csv(crate::util::list_separator())) {
+                            Ok(()) => self.set_status(&tf!("Esportate {} righe in {path}", "Exported {} rows to {path}", t.rows.len()), pal().ok),
+                            Err(e) => self.set_status(&tf!("Esportazione non riuscita: {e}", "Export failed: {e}"), pal().err),
+                        }
+                    }
+                }
+            }
             Act::CopyTable(i) => {
                 let t = self.copy_tables.borrow().get(i).cloned();
                 if let Some(t) = t {
@@ -4689,6 +5293,7 @@ impl App {
                 self.invalidate();
                 self.nav_menu();
             }
+            Some(Act::SortCol(_)) => self.table_cols_menu(),
             Some(Act::TableRow(id)) => {
                 if self.is_multi() && self.multi.contains(&id) {
                     // Più righe selezionate: menu completo delle connessioni (vale per tutte).
@@ -4702,8 +5307,16 @@ impl App {
                 }
             }
             Some(Act::Tab(i)) | Some(Act::CloseTab(i)) if i > 0 => {
+                // Clic destro fuori dalla selezione: vale solo per quella scheda.
+                if self.sessions.get(i - 1).is_some_and(|s| !self.tab_sel.contains(&s.id())) {
+                    self.tab_sel.clear();
+                }
                 self.select_tab(i);
                 self.tab_menu();
+            }
+            Some(Act::Tab(0)) => {
+                let items = Self::menu_items(&[(M_REOPEN_CLOSED, t!("Riapri scheda chiusa\tCtrl+Maiusc+T", "Reopen closed tab\tCtrl+Shift+T"), !self.closed.is_empty(), false)]);
+                self.popup_items(items);
             }
             _ => {
                 if self.list_rect().contains(x, y) {
@@ -5438,10 +6051,14 @@ impl App {
             Some(Session::Ssh(t)) if t.persist_name().is_some() => Some(t.persist_tool()),
             _ => None,
         };
-        let sid = if self.active > 0 { self.sessions[self.active - 1].id() } else { 0 };
-        let cur = self.tab_colors.get(&sid).cloned().unwrap_or_default();
+        let sel = self.sel_tabs();
+        let multi = sel.len() > 1;
+        // Colore spuntato: quello comune a tutte le schede su cui agisce il menu.
+        let mut colors_of = sel.iter().map(|&i| self.tab_colors.get(&self.sessions[i].id()).cloned().unwrap_or_default());
+        let first = colors_of.next().unwrap_or_default();
+        let cur = if colors_of.all(|c| c == first) { first } else { "\u{0}".to_string() };
         // Colore della connessione (o della cartella), mostrato accanto a "Come la connessione".
-        let inherited = (self.active > 0).then(|| self.store.get(self.sessions[self.active - 1].conn().id)).flatten().and_then(|c| self.conn_color(c));
+        let inherited = (!multi && self.active > 0).then(|| self.store.get(self.sessions[self.active - 1].conn().id)).flatten().and_then(|c| self.conn_color(c));
         let mut colors = vec![{
             let it = Item::new(M_TAB_COLOR, t!("Come la connessione", "Same as connection"), true, cur.is_empty());
             match inherited {
@@ -5453,23 +6070,55 @@ impl App {
         for (i, c) in COLORS.iter().enumerate() {
             colors.push(Item::new(M_TAB_COLOR + 1 + i as u16, c.label(), true, cur == c.key).with_swatch(c.rgb));
         }
+        let n = sel.len();
+        let any_cad = sel.iter().any(|&i| matches!(self.sessions[i], Session::Rdp(_) | Session::Vnc(_)));
+        let (reconnect, close) = if multi {
+            (tf!("Riconnetti {n} schede", "Reconnect {n} tabs"), tf!("Chiudi {n} schede", "Close {n} tabs"))
+        } else {
+            (t!("Riconnetti", "Reconnect").to_string(), t!("Chiudi scheda\tCtrl+F4", "Close tab\tCtrl+F4").to_string())
+        };
+        // Con più schede selezionate restano attive solo le voci che valgono per tutte; quelle
+        // legate a una sola connessione (schermo intero, finestra separata, copia) sono grigie.
         let mut items = Self::menu_items(&[
-            (M_RECONNECT, t!("Riconnetti", "Reconnect"), true, false),
-            (M_FULLSCREEN, t!("Schermo intero\tCtrl+Shift+Invio", "Full screen\tCtrl+Shift+Enter"), is_rdp, false),
-            (M_DETACH, t!("Apri in una finestra separata", "Open in a separate window"), true, false),
-            (M_VNC_CAD, t!("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del"), is_vnc, false),
+            (if multi { M_TABS_RECONNECT } else { M_RECONNECT }, reconnect.as_str(), true, false),
+            (M_FULLSCREEN, t!("Schermo intero\tCtrl+Shift+Invio", "Full screen\tCtrl+Shift+Enter"), is_rdp && !multi, false),
+            (M_DETACH, t!("Apri in una finestra separata", "Open in a separate window"), !multi, false),
+            (if multi { M_TABS_CAD } else { M_VNC_CAD }, t!("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del"), if multi { any_cad } else { is_vnc || is_rdp }, false),
             (0, "", true, false),
         ]);
-        let remote_tab = self.active.checked_sub(1).and_then(|i| self.sessions.get(i)).is_some_and(|s| s.conn().protocol.is_remote());
+        let remote_tab = !multi && self.active.checked_sub(1).and_then(|i| self.sessions.get(i)).is_some_and(|s| s.conn().protocol.is_remote());
         items.push(Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), remote_tab, Self::copy_items(M_TAB_COPY)).with_glyph(glyph::COPY));
-        items.push(Item::submenu(t!("Colore scheda", "Tab color"), self.active > 0, colors).with_glyph(glyph::PALETTE));
+        let color_label = if multi { tf!("Colore di {n} schede", "Color of {n} tabs") } else { t!("Colore scheda", "Tab color").to_string() };
+        items.push(Item::submenu(&color_label, n > 0, colors).with_glyph(glyph::PALETTE));
+        {
+            let ids = self.tab_targets();
+            let mut ws: Vec<Item> = self
+                .store
+                .workspaces
+                .iter()
+                .enumerate()
+                .take((M_TAB_WS_NEW - M_TAB_WS_ADD) as usize)
+                .map(|(i, w)| Item::new(M_TAB_WS_ADD + i as u16, &w.name, true, !ids.is_empty() && ids.iter().all(|id| w.items.iter().any(|it| it.conn == *id))))
+                .collect();
+            if !ws.is_empty() {
+                ws.push(Item::separator());
+            }
+            ws.push(Item::new(M_TAB_WS_NEW, t!("Nuovo spazio di lavoro…", "New workspace…"), true, false).with_glyph(glyph::ADD));
+            let label = if ids.len() > 1 {
+                tf!("Aggiungi {} schede a spazio di lavoro", "Add {} tabs to workspace", ids.len())
+            } else {
+                t!("Aggiungi a spazio di lavoro", "Add to workspace").to_string()
+            };
+            items.push(Item::submenu(&label, !ids.is_empty(), ws).with_glyph(glyph::GRID));
+        }
         items.extend(Self::menu_items(&[
             (0, "", true, false),
             (M_WS_SAVE, t!("Salva le sessioni aperte come spazio di lavoro…", "Save open sessions as a workspace…"), true, false),
             (0, "", true, false),
-            (M_CLOSE_TAB, t!("Chiudi scheda\tCtrl+F4", "Close tab\tCtrl+F4"), true, false),
+            (if multi { M_TABS_CLOSE } else { M_CLOSE_TAB }, close.as_str(), true, false),
+            (M_REOPEN_CLOSED, t!("Riapri scheda chiusa\tCtrl+Maiusc+T", "Reopen closed tab\tCtrl+Shift+T"), !self.closed.is_empty(), false),
         ]));
-        if let Some(tool) = persist {
+        if let (Some(tool), false) = (persist, multi) {
             // Chiudere la scheda lascia la sessione sul server; questa la termina.
             let label = tf!("Termina la sessione {} e chiudi", "End the {} session and close", tool.tool());
             items.push(Item::new(M_TMUX_KILL, &label, true, false).with_glyph(glyph::DELETE));
@@ -6467,6 +7116,58 @@ impl App {
     /// Aggiunge (o toglie, se c'è già) la connessione selezionata allo spazio di lavoro `idx`.
     fn ws_toggle_conn(&mut self, idx: usize) {
         let ids = self.selected_ids();
+        self.ws_toggle_ids(idx, ids);
+    }
+
+    /// Ctrl+clic su una scheda: la aggiunge o la toglie dalla selezione. La prima volta entra
+    /// anche la scheda attiva, come nei browser.
+    fn toggle_tab_sel(&mut self, i: usize) {
+        let Some(sid) = self.sessions.get(i).map(|s| s.id()) else { return };
+        if self.tab_sel.is_empty() {
+            if let Some(a) = self.active.checked_sub(1).and_then(|a| self.sessions.get(a)) {
+                self.tab_sel.insert(a.id());
+            }
+        }
+        if !self.tab_sel.remove(&sid) {
+            self.tab_sel.insert(sid);
+        }
+        self.tab_sel.retain(|id| self.sessions.iter().any(|s| s.id() == *id));
+        let n = self.tab_sel.len();
+        if n > 1 {
+            self.set_status(
+                &tf!(
+                    "{n} schede selezionate: clic destro su una di esse › Aggiungi a spazio di lavoro.",
+                    "{n} tabs selected: right-click one of them › Add to workspace."
+                ),
+                pal().accent,
+            );
+        }
+        self.invalidate();
+    }
+
+    /// Connessioni delle schede su cui agisce il menu: quelle selezionate con Ctrl+clic,
+    /// altrimenti la scheda attiva. Le connessioni rapide (non salvate) non contano.
+    fn tab_targets(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for (i, s) in self.sessions.iter().enumerate() {
+            let picked = if self.tab_sel.is_empty() { self.active == i + 1 } else { self.tab_sel.contains(&s.id()) };
+            let id = s.conn().id;
+            if picked && id != 0 && self.store.get(id).is_some() && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// Indici (in `sessions`, in ordine) delle schede su cui agisce il menu: quelle
+    /// selezionate con Ctrl+clic, altrimenti la scheda attiva.
+    fn sel_tabs(&self) -> Vec<usize> {
+        (0..self.sessions.len())
+            .filter(|&i| if self.tab_sel.is_empty() { self.active == i + 1 } else { self.tab_sel.contains(&self.sessions[i].id()) })
+            .collect()
+    }
+
+    fn ws_toggle_ids(&mut self, idx: usize, ids: Vec<u64>) {
         if ids.is_empty() {
             return;
         }
@@ -6814,9 +7515,14 @@ impl App {
     fn on_sync_done(&mut self, job: SyncJob) {
         self.syncing.remove(&job.source);
         let interactive = self.sync_interactive.remove(&job.source);
-        let Some(src) = self.store.vcenters.iter().find(|v| v.id == job.source).cloned() else { return };
+        let Some(mut src) = self.store.vcenters.iter().find(|v| v.id == job.source).cloned() else { return };
         match job.result {
-            Ok(vms) => {
+            Ok(inv) => {
+                let vms = inv.vms;
+                src.esxi = inv.esxi;
+                if let Some(v) = self.store.vcenters.iter_mut().find(|v| v.id == job.source) {
+                    v.esxi = inv.esxi;
+                }
                 let st = vcenter::apply(&mut self.store, &src, &vms);
                 let summary = st.summary();
                 if let Some(v) = self.store.vcenters.iter_mut().find(|v| v.id == job.source) {
@@ -6868,6 +7574,7 @@ impl App {
                     v.id = self.store.alloc_id();
                     let id = v.id;
                     self.store.vcenters.push(v);
+                    self.store.vcenter_root_icons();
                     self.save();
                     VcAction::Sync(id)
                 }
@@ -6876,6 +7583,7 @@ impl App {
         } else {
             let (changed, action) = setdlg::manage_vcenters(self.hwnd, &mut self.store);
             if changed {
+                self.store.vcenter_root_icons();
                 self.save();
                 self.rebuild_rows();
             }
@@ -6972,6 +7680,7 @@ shell working directory:s:{}
             autostart: autostart_get().is_some(),
             nav_autohide: ui.nav_autohide,
             notify: !ui.notify_off,
+            min_to_tray: !ui.min_to_taskbar,
             update_auto: !ui.update_off,
             auto_reconnect: !ui.rdp_no_retry,
             reopen_last: ui.reopen_last,
@@ -7010,7 +7719,12 @@ shell working directory:s:{}
                 (o.rdp_drop_paste != cur.rdp_drop_paste, M_RDP_DROP),
                 (o.rdp_server_check != cur.rdp_server_check, M_RDP_CHECK),
             ];
-            let changed = toggles.iter().filter(|t| t.0).count();
+            let mut changed = toggles.iter().filter(|t| t.0).count();
+            if o.min_to_tray != cur.min_to_tray {
+                self.store.ui.min_to_taskbar = !o.min_to_tray;
+                self.save();
+                changed += 1; // nessun messaggio dedicato: resta "Opzioni salvate."
+            }
             for (on, cmd) in toggles {
                 if on {
                     self.on_command(cmd);
@@ -7273,6 +7987,31 @@ shell working directory:s:{}
     }
 
     /// Finestra "Apri file"; `filter` nel formato di OPENFILENAME ("Nome\0*.ext\0…\0\0").
+    /// Finestra "Salva con nome" (con conferma se il file esiste).
+    fn save_file(&self, initial: &str, filter: &str) -> Option<String> {
+        use windows::Win32::UI::Controls::Dialogs::*;
+        let mut buf = vec![0u16; 1024];
+        for (i, u) in initial.encode_utf16().take(buf.len() - 1).enumerate() {
+            buf[i] = u;
+        }
+        let filter: Vec<u16> = filter.encode_utf16().collect();
+        let ext: Vec<u16> = "csv\0".encode_utf16().collect();
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: self.hwnd,
+            lpstrFilter: PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(buf.as_mut_ptr()),
+            nMaxFile: buf.len() as u32,
+            lpstrDefExt: PCWSTR(ext.as_ptr()),
+            Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST,
+            ..Default::default()
+        };
+        if !unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+            return None;
+        }
+        Some(from_wide(&buf))
+    }
+
     fn open_file(&self, filter: &str) -> Option<String> {
         use windows::Win32::UI::Controls::Dialogs::*;
         let mut buf = vec![0u16; 1024];
@@ -7419,7 +8158,8 @@ shell working directory:s:{}
         }
         let mut s = self.sessions.remove(i);
         self.thumbs.remove(&s.id());
-        self.tab_colors.remove(&s.id());
+        let color = self.tab_colors.remove(&s.id());
+        self.remember_closed(s.conn().clone(), color);
         let t = std::time::Instant::now();
         s.close();
         drop(s);
@@ -7436,6 +8176,35 @@ shell working directory:s:{}
             self.active
         };
         self.select_tab(next);
+    }
+
+    /// Ricorda una scheda chiusa per "Riapri scheda chiusa".
+    fn remember_closed(&mut self, conn: Connection, color: Option<String>) {
+        self.closed.retain(|(c, _)| !(c.id != 0 && c.id == conn.id));
+        self.closed.push((conn, color));
+        if self.closed.len() > CLOSED_MAX {
+            self.closed.remove(0);
+        }
+    }
+
+    /// Riapre l'ultima scheda chiusa (una connessione salvata si riapre con i dati attuali,
+    /// una connessione rapida con quelli di allora). Il colore della scheda torna se la
+    /// sessione si apre subito (le credenziali da 1Password arrivano dopo).
+    fn reopen_closed(&mut self) {
+        let Some((conn, color)) = self.closed.pop() else {
+            self.set_status(t!("Nessuna scheda chiusa da riaprire.", "No closed tab to reopen."), pal().text_dim);
+            return;
+        };
+        // Connessione eliminata nel frattempo: si riapre con i dati che aveva la scheda.
+        let c = if conn.id != 0 { self.store.get(conn.id).cloned().unwrap_or(conn) } else { conn };
+        let before: HashSet<u64> = self.sessions.iter().map(|s| s.id()).collect();
+        self.open_session(c);
+        if let Some(col) = color {
+            if let Some(s) = self.sessions.iter().find(|s| !before.contains(&s.id())) {
+                self.tab_colors.insert(s.id(), col);
+            }
+        }
+        self.invalidate();
     }
 
     fn on_session_event(&mut self, sid: u64, ev: isize) {
@@ -7772,6 +8541,16 @@ shell working directory:s:{}
                 }
             }
             M_CMD_WOL => self.wake_selected(),
+            n if (M_TCOL..M_TCOL + 10).contains(&n) => self.toggle_table_col((n - M_TCOL) as u8),
+            M_TCOL_AUTO => {
+                self.store.ui.table_widths.clear();
+                self.save();
+                self.invalidate();
+            }
+            M_QF_MENU => self.quick_filter_menu(),
+            M_QF_CLEAR => set_text(self.ffilter, ""),
+            M_QF_HELP => self.filter_help(),
+            n if (M_QF..M_QF + 30).contains(&n) => self.apply_quick_filter((n - M_QF) as usize),
             n if (M_CMD..M_CMD + M_CMD_MAX).contains(&n) => {
                 if let Some(id) = self.selected_conn() {
                     self.run_command((n - M_CMD) as usize, id);
@@ -7781,8 +8560,20 @@ shell working directory:s:{}
             M_COLOR => self.pick_look(true),
             M_VNC_CAD => {
                 if self.active > 0 {
-                    if let Session::Vnc(v) = &mut self.sessions[self.active - 1] {
-                        v.send_ctrl_alt_del();
+                    match &mut self.sessions[self.active - 1] {
+                        Session::Vnc(v) => v.send_ctrl_alt_del(),
+                        Session::Rdp(r) => {
+                            if !r.send_ctrl_alt_del() {
+                                self.set_status(
+                                    t!(
+                                        "Ctrl+Alt+Canc non inviato: la sessione RDP non è connessa. Nella sessione puoi usare anche Ctrl+Alt+Fine.",
+                                        "Ctrl+Alt+Del not sent: the RDP session is not connected. In the session you can also press Ctrl+Alt+End."
+                                    ),
+                                    pal().warn,
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -7806,9 +8597,11 @@ shell working directory:s:{}
             M_EDIT => self.edit_selected(),
             M_DUPLICATE => self.duplicate_selected(),
             n if (M_TAB_COLOR..=M_TAB_COLOR + crate::look::COLORS.len() as u16).contains(&n) => {
-                if self.active > 0 {
-                    let sid = self.sessions[self.active - 1].id();
-                    match crate::look::COLORS.get((n - M_TAB_COLOR) as usize).filter(|_| n > M_TAB_COLOR) {
+                // Vale per tutte le schede selezionate con Ctrl+clic (o per quella attiva).
+                let color = crate::look::COLORS.get((n - M_TAB_COLOR) as usize).filter(|_| n > M_TAB_COLOR);
+                for i in self.sel_tabs() {
+                    let sid = self.sessions[i].id();
+                    match color {
                         Some(c) => {
                             self.tab_colors.insert(sid, c.key.to_string());
                         }
@@ -7816,7 +8609,49 @@ shell working directory:s:{}
                             self.tab_colors.remove(&sid);
                         }
                     }
-                    self.invalidate();
+                }
+                self.invalidate();
+            }
+            M_TABS_RECONNECT => {
+                for i in self.sel_tabs() {
+                    self.sessions[i].reconnect();
+                }
+                if self.active > 0 {
+                    self.sessions[self.active - 1].focus();
+                }
+            }
+            M_TABS_CAD => {
+                // SendKeys vuole il controllo RDP visibile e col focus: si passa per ogni scheda
+                // e alla fine si torna a quella di partenza.
+                let back = self.active;
+                let mut failed = 0;
+                for i in self.sel_tabs() {
+                    if matches!(self.sessions[i], Session::Rdp(_)) {
+                        self.select_tab(i + 1);
+                    }
+                    match &mut self.sessions[i] {
+                        Session::Vnc(v) => v.send_ctrl_alt_del(),
+                        Session::Rdp(r) => {
+                            if !r.send_ctrl_alt_del() {
+                                failed += 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.select_tab(back);
+                if failed > 0 {
+                    self.set_status(
+                        &tf!("Ctrl+Alt+Canc non inviato a {failed} sessioni RDP non connesse.", "Ctrl+Alt+Del not sent to {failed} RDP sessions that are not connected."),
+                        pal().warn,
+                    );
+                }
+            }
+            M_TABS_CLOSE => {
+                let idx = self.sel_tabs();
+                self.tab_sel.clear();
+                for i in idx.into_iter().rev() {
+                    self.close_tab(i);
                 }
             }
             M_FAVORITE if matches!(self.sel, Some(Key::Work(_) | Key::FavWork(_))) => {
@@ -7927,6 +8762,7 @@ shell working directory:s:{}
                     }
                 }
             }
+            M_REOPEN_CLOSED => self.reopen_closed(),
             M_CLOSE_TAB => {
                 if self.active > 0 {
                     self.close_tab(self.active - 1);
@@ -8080,6 +8916,21 @@ shell working directory:s:{}
             M_CRED_FOLDER_RENAME => self.sec_rename_folder(),
             M_CRED_FOLDER_DEL => self.sec_delete_folder(),
             n if (M_WS_ADD..M_WS_ADD + M_WS_ADD_MAX).contains(&n) => self.ws_toggle_conn((n - M_WS_ADD) as usize),
+            n if (M_TAB_WS_ADD..M_TAB_WS_NEW).contains(&n) => {
+                let ids = self.tab_targets();
+                self.ws_toggle_ids((n - M_TAB_WS_ADD) as usize, ids);
+                self.tab_sel.clear();
+                self.invalidate();
+            }
+            M_TAB_WS_NEW => {
+                let ids = self.tab_targets();
+                if let Some(&first) = ids.first() {
+                    let active = self.active.checked_sub(1).and_then(|i| self.sessions.get(i)).map(|s| s.conn().id).filter(|id| ids.contains(id)).unwrap_or(first);
+                    self.ws_save_new(ids.iter().map(|&conn| crate::store::WorkspaceItem { conn, window: None }).collect(), active);
+                }
+                self.tab_sel.clear();
+                self.invalidate();
+            }
             M_WS_REOPEN => {
                 self.store.ui.reopen_last = !self.store.ui.reopen_last;
                 self.save();
@@ -8391,6 +9242,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         let app = &mut *p;
         let dip_xy = |app: &App| (app.dip(get_x_lparam(lp)), app.dip(get_y_lparam(lp)));
+        // Clic, rotellina, tasti o finestra disattivata: il tooltip della scheda sparisce.
+        if app.tip_for.is_some()
+            && (matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_KEYDOWN | WM_SYSKEYDOWN | WM_DESTROY)
+                || (msg == WM_ACTIVATE && loword(wp.0) as u32 == WA_INACTIVE))
+        {
+            app.hide_tip();
+        }
         match msg {
             WM_CREATE => {
                 app.on_create(hwnd);
@@ -8429,6 +9287,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.reload_if_changed();
                 LRESULT(0)
             }
+            WM_TIMER if wp.0 == TIMER_EOS => {
+                app.eos_tick();
+                LRESULT(0)
+            }
+            WM_EOS_DONE => {
+                app.invalidate();
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == TIMER_UPDATE => {
                 app.start_update_check(false);
                 LRESULT(0)
@@ -8445,8 +9311,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_SIZE => {
                 if wp.0 as u32 == SIZE_MINIMIZED {
-                    // Minimizzata: va nell'area di notifica.
-                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    // Minimizzata: va nell'area di notifica, salvo preferenza contraria
+                    // (resta sulla barra delle applicazioni; l'icona di notifica c'è comunque).
+                    if !app.store.ui.min_to_taskbar {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
                     return LRESULT(0);
                 }
                 app.layout();
@@ -8623,6 +9492,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetTimer(Some(hwnd), TIMER_DISK, 4000, None);
                 App::op_cache_tick(10 * 60);
                 SetTimer(Some(hwnd), TIMER_OPCACHE, OPCACHE_EVERY_MS, None);
+                app.eos_tick();
+                SetTimer(Some(hwnd), TIMER_EOS, EOS_EVERY_MS, None);
                 if !app.store.ui.update_off {
                     app.start_update_check(false);
                     SetTimer(Some(hwnd), TIMER_UPDATE, UPDATE_EVERY_MS, None);
@@ -8652,6 +9523,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER if wp.0 == TIMER_THUMBS => {
                 app.refresh_thumbs();
+                LRESULT(0)
+            }
+            WM_TIMER if wp.0 == TIMER_TIP => {
+                app.show_tip();
                 LRESULT(0)
             }
             WM_TIMER if wp.0 == TIMER_ANIM => {
@@ -8686,8 +9561,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = ScreenToClient(hwnd, &mut pt);
                     let (x, y) = (app.dip(pt.x), app.dip(pt.y));
                     let cursor = match app.hit_test(x, y) {
-                        _ if app.dragging => IDC_SIZEWE,
-                        Some(Act::Splitter) => IDC_SIZEWE,
+                        _ if app.dragging || app.col_drag.is_some() => IDC_SIZEWE,
+                        Some(Act::Splitter) | Some(Act::ColResize(_)) => IDC_SIZEWE,
                         Some(Act::Search) => IDC_IBEAM,
                         Some(Act::Row(_)) | Some(Act::Chevron(_)) | Some(Act::Tab(_)) | None => IDC_ARROW,
                         Some(_) => IDC_HAND,
@@ -8713,6 +9588,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSELEAVE => {
                 app.tracking = false;
+                app.hide_tip();
                 if app.hover.is_some() {
                     app.hover = None;
                     app.invalidate();
@@ -8737,6 +9613,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if app.dragging {
                     app.dragging = false;
                     let _ = ReleaseCapture();
+                }
+                if app.col_drag.take().is_some() {
+                    let _ = ReleaseCapture();
+                    app.save();
+                    app.invalidate();
                 }
                 LRESULT(0)
             }
@@ -8827,5 +9708,33 @@ pub fn pick_folder(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
         s.map(std::path::PathBuf::from)
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+
+    #[test]
+    fn parses_filters() {
+        let t = parse_filter(r#"server -spenta os:ubuntu supporto:"in scadenza" -tipo:rdp referente: "business unit":vendite 10.0.1"#);
+        let f = |field: Option<&str>, value: &str, neg: bool| FilterTerm { field: field.map(|s| s.to_string()), value: value.into(), neg };
+        assert_eq!(
+            t,
+            vec![
+                f(None, "server", false),
+                f(None, "spenta", true),
+                f(Some("os"), "ubuntu", false),
+                f(Some("supporto"), "in scadenza", false),
+                f(Some("tipo"), "rdp", true),
+                f(Some("referente"), "", false),
+                f(Some("business unit"), "vendite", false),
+                f(None, "10.0.1", false),
+            ]
+        );
+        assert_eq!(parse_filter("-"), vec![f(None, "-", false)]);
+        assert_eq!(parse_filter(":x"), vec![f(None, ":x", false)]);
+        assert_eq!(parse_filter("https://host"), vec![f(None, "https://host", false)]);
+        assert_eq!(f(Some("supporto"), "in scadenza", false).to_text(), r#"supporto:"in scadenza""#);
     }
 }

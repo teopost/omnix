@@ -1092,6 +1092,21 @@ impl RdpSession {
         }
     }
 
+    /// Ctrl+Alt+Canc nella sessione remota (come Ctrl+Alt+Fine sulla tastiera): schermata di
+    /// sicurezza di Windows per cambiare password, bloccare, aprire Gestione attività.
+    /// SendKeys vuole il focus sul controllo.
+    pub fn send_ctrl_alt_del(&mut self) -> bool {
+        if self.state != RdpState::Connected {
+            return false;
+        }
+        self.focus();
+        const CTRL: u16 = 0x1D;
+        const ALT: u16 = 0x38;
+        const DEL: u16 = 0x53;
+        let keys = [(CTRL, false), (ALT, false), (DEL, false), (DEL, true), (ALT, true), (CTRL, true)];
+        self.disp.as_ref().and_then(|d| d.cast::<IUnknown>().ok()).is_some_and(|u| send_keys(&u, &keys))
+    }
+
     /// Secondo passo: Ctrl+V nella sessione remota.
     fn paste_keys(&mut self) {
         if self.paste_at.take().is_none() || self.state != RdpState::Connected {

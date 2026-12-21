@@ -489,7 +489,7 @@ pub struct Store {
 /// 2 = credenziali, gateway e spazi di lavoro si mostrano nell'ordine salvato (riordinabile):
 ///     una volta si mettono in ordine alfabetico, com'erano mostrati prima.
 /// 4 = comandi delle connessioni: si aggiungono una volta quelli predefiniti.
-const DATA_VERSION: u32 = 4;
+const DATA_VERSION: u32 = 5;
 
 /// Stato della finestra salvato tra un avvio e l'altro.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -512,6 +512,9 @@ pub struct UiState {
     pub nav_autohide: bool,
     /// Niente notifiche di fine comando / campanella.
     pub notify_off: bool,
+    /// Ridotta a icona resta sulla barra delle applicazioni invece di andare solo
+    /// nell'area di notifica.
+    pub min_to_taskbar: bool,
     /// Niente riconnessione automatica delle sessioni RDP cadute.
     pub rdp_no_retry: bool,
     /// File trascinati su una sessione RDP: niente incolla automatico (solo negli appunti).
@@ -532,6 +535,12 @@ pub struct UiState {
     /// Versione per cui l'utente ha risposto "No": non la si ripropone in automatico.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub update_skip: String,
+    /// Colonne nascoste nella tabella della Dashboard cartella (chiavi, es. "user", "eos").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub table_hidden: Vec<String>,
+    /// Larghezze scelte a mano per le colonne della tabella (chiave -> pixel a 96 DPI).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub table_widths: std::collections::BTreeMap<String, f32>,
 }
 
 /// Ultimo stato del file dati scritto o letto da noi (data di modifica, dimensione): serve a
@@ -718,7 +727,8 @@ impl Store {
                 c.credential_manual = false;
             }
         }
-        if s.upgrade() {
+        let upgraded = s.upgrade();
+        if s.vcenter_root_icons() || upgraded {
             let _ = s.save();
         }
     }
@@ -742,8 +752,49 @@ impl Store {
         if self.data_version < 4 && self.commands.is_empty() {
             self.commands = crate::commands::defaults();
         }
+        if self.data_version < 5 {
+            self.migrate_vcenter_roots();
+        }
         self.data_version = DATA_VERSION;
         true
+    }
+
+    /// Icona VMware sulle cartelle radice delle sorgenti vCenter/ESXi che non ne hanno una scelta
+    /// a mano. Restituisce true se ha cambiato qualcosa.
+    pub fn vcenter_root_icons(&mut self) -> bool {
+        let mut changed = false;
+        for v in &self.vcenters {
+            changed |= v.apply_root_icon(&mut self.folders);
+        }
+        changed
+    }
+
+    /// Ogni sorgente vCenter/ESXi ha la sua cartella radice. Una radice vuota (prima voleva dire
+    /// "VM direttamente nella radice") o già usata da una sorgente precedente diventa il nome
+    /// della sorgente; le VM già importate si spostano subito nella nuova cartella.
+    fn migrate_vcenter_roots(&mut self) {
+        for i in 0..self.vcenters.len() {
+            let old = if self.vcenters[i].root.trim().is_empty() { String::new() } else { self.vcenters[i].root_folder() };
+            let clash = !old.is_empty() && crate::vcenter::root_taken(&self.vcenters[..i], u64::MAX, &old).is_some();
+            if !old.is_empty() && !clash {
+                continue;
+            }
+            self.vcenters[i].root = String::new();
+            let mut root = self.vcenters[i].root_folder();
+            let mut n = 2;
+            while crate::vcenter::root_taken(&self.vcenters[..i], u64::MAX, &root).is_some() {
+                root = format!("{} {n}", self.vcenters[i].root_folder());
+                n += 1;
+            }
+            self.vcenters[i].root = root.clone();
+            let prefix = format!("vc:{}:", self.vcenters[i].id);
+            for c in self.connections.iter_mut().filter(|c| c.source.starts_with(&prefix)) {
+                let rest = if old.is_empty() { Some(c.group.as_str()) } else { c.group.strip_prefix(&old).map(|r| r.trim_start_matches('/')) };
+                if let Some(rest) = rest {
+                    c.group = if rest.is_empty() { root.clone() } else { format!("{root}/{rest}") };
+                }
+            }
+        }
     }
 
     /// "Usa l'app 1Password" dei profili diventa `op_access`; il token di Connect passa nella

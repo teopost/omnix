@@ -19,8 +19,28 @@ unsafe impl Send for Http {}
 
 
 fn err(msg: &str) -> String {
-    let e = windows::core::Error::from_thread();
-    format!("{msg}: {}", e.message())
+    format!("{msg}: {}", describe(&windows::core::Error::from_thread()))
+}
+
+/// Testo di un errore WinHTTP: FormatMessage non conosce i codici di winhttp.dll (12xxx) e
+/// restituisce una stringa vuota, quindi i più comuni si traducono qui.
+fn describe(e: &windows::core::Error) -> String {
+    let code = e.code().0 as u32 & 0xFFFF;
+    let known = match code {
+        12002 => Some(t!("tempo scaduto", "timed out")),
+        12007 => Some(t!("nome host non risolto", "host name not resolved")),
+        12029 => Some(t!("impossibile connettersi (host spento, indirizzo o porta errati, firewall)", "cannot connect (host down, wrong address or port, firewall)")),
+        12030 => Some(t!("connessione interrotta", "connection aborted")),
+        12152 => Some(t!("risposta non valida dal server", "invalid response from server")),
+        12175 => Some(t!("errore di sicurezza TLS/certificato", "TLS/certificate security error")),
+        _ => None,
+    };
+    let m = e.message();
+    match known {
+        Some(k) => k.to_string(),
+        None if m.trim().is_empty() => tf!("errore WinHTTP {}", "WinHTTP error {}", code),
+        None => m.to_string(),
+    }
 }
 
 impl Http {
@@ -94,13 +114,13 @@ impl Http {
                     0,
                 )
                 .map_err(|e| {
-                    let mut m = tf!("Richiesta a {host_s} fallita: {}", "Request to {host_s} failed: {}", e.message());
+                    let mut m = tf!("Richiesta a {host_s} fallita: {}", "Request to {host_s} failed: {}", describe(&e));
                     if e.code().0 as u32 & 0xFFFF == 12175 {
                         m.push_str(t!(" (certificato non attendibile: abilita \"Ignora errori certificato\")", " (untrusted certificate: enable \"Ignore certificate errors\")"));
                     }
                     m
                 })?;
-                WinHttpReceiveResponse(req, std::ptr::null_mut()).map_err(|e| tf!("Risposta da {host_s}: {}", "Response from {host_s}: {}", e.message()))?;
+                WinHttpReceiveResponse(req, std::ptr::null_mut()).map_err(|e| tf!("Risposta da {host_s}: {}", "Response from {host_s}: {}", describe(&e)))?;
 
                 let mut status = 0u32;
                 let mut len = 4u32;
