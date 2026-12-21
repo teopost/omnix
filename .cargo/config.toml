@@ -1,0 +1,3 @@
+# App macOS: la libreria Rust deve valere per la stessa versione minima dell'app Swift.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "14.0"

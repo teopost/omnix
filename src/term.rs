@@ -7,6 +7,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub use omnix_core::shell::{command_of, human_duration, is_user_prompt, looks_like_prompt};
+pub use omnix_core::transfer::title_dir;
+
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::{Column, Direction, Line, Point};
@@ -33,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::session::{notify_main, SessionEvent};
 use crate::store::{Connection, Launcher, LocalShell, Persist, Protocol};
 use crate::util::*;
+pub use omnix_core::ssh::{persist_markers, persist_remote_command, persist_session_name, ssh_target, PersistCmd};
 
 const WM_TERM_DIRTY: u32 = WM_APP + 10;
 const WM_TERM_EXIT: u32 = WM_APP + 11;
@@ -286,93 +290,6 @@ pub fn ssh_command_line_via(c: &Connection, conf: &str, alias: &str) -> String {
     format!("{} -F {} -J {} {} {}", quote_arg(&find_ssh()), quote_arg(conf), alias, ssh_options(c), quote_arg(&ssh_target(c)))
 }
 
-/// Cosa chiedere al programma della sessione persistente sul server.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PersistCmd {
-    /// Riaggancia la sessione (o la crea); senza il programma apre la shell di login.
-    Attach,
-    /// Termina la sessione.
-    Kill,
-}
-
-/// Nome della sessione persistente di una connessione: `omnix-<id>`, `omnix-<id>-2` per la
-/// seconda scheda aperta sulla stessa connessione, ecc. Solo caratteri sicuri per la shell.
-pub fn persist_session_name(c: &Connection, index: usize) -> String {
-    let base = if c.id != 0 {
-        c.id.to_string()
-    } else {
-        c.host.trim().chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '.' { ch } else { '_' }).collect()
-    };
-    if index <= 1 {
-        format!("omnix-{base}")
-    } else {
-        format!("omnix-{base}-{index}")
-    }
-}
-
-/// Righe stampate dal comando remoto prima di avviare tmux o herdr: Omnix le riconosce
-/// nell'output (sessione nuova, ripresa, programma assente). Niente apici: finiscono dentro
-/// `sh -c '...'`.
-pub fn persist_markers(tool: Persist, name: &str) -> [String; 3] {
-    let t = tool.tool();
-    [
-        tf!("[omnix] {t} {}: nuova sessione", "[omnix] {t} {}: new session", name),
-        tf!("[omnix] {t} {}: sessione ripresa", "[omnix] {t} {}: session resumed", name),
-        tf!(
-            "[omnix] {t} non trovato sul server: questa sessione non sopravvive alla disconnessione.",
-            "[omnix] {t} not found on the server: this session will not survive a disconnection."
-        ),
-    ]
-}
-
-/// Comando remoto (una sola stringa, eseguita dalla shell dell'utente sul server).
-/// `sh -c` perché funzioni anche con fish o csh; il PATH aggiunge le cartelle dove tmux, screen
-/// e herdr stanno spesso e che una shell non di login non ha (herdr si installa in ~/.local/bin). La
-/// pausa dopo la riga stampata serve alla ConPTY: se il programma passa subito allo schermo
-/// alternativo, la riga non arriva mai a Omnix.
-pub fn persist_remote_command(tool: Persist, name: &str, cmd: PersistCmd) -> String {
-    let path = r#"PATH="$PATH:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/snap/bin"; export PATH"#;
-    let t = tool.tool();
-    let body = match cmd {
-        PersistCmd::Attach => {
-            let [new, resumed, missing] = persist_markers(tool, name);
-            // Sessione già viva? tmux: has-session (nome esatto); herdr: stato "running" nella
-            // tabella di `herdr session list` (le sessioni ferme restano in elenco); screen:
-            // l'identificativo "pid.nome" esatto in `screen -ls` (screen -r accetta anche nomi
-            // solo simili: omnix-5 prenderebbe omnix-5-2).
-            let (pre, alive, attach) = match tool {
-                Persist::Herdr => (
-                    String::new(),
-                    format!(r#"herdr session list 2>/dev/null | grep -Eq "^{name}[[:space:]]+running([[:space:]]|$)""#),
-                    format!("exec herdr --session {name}"),
-                ),
-                Persist::Screen => (
-                    format!("{}; ", screen_find(name)),
-                    r#"[ -n "$s" ]"#.to_string(),
-                    format!(r#"if [ -n "$s" ]; then exec screen -D -r "$s"; fi; exec screen -S {name}"#),
-                ),
-                _ => (String::new(), format!("tmux has-session -t ={name} 2>/dev/null"), format!("exec tmux new-session -A -s {name}")),
-            };
-            format!(
-                r#"{path}; if command -v {t} >/dev/null 2>&1; then {pre}if {alive}; then echo "{resumed}"; else echo "{new}"; fi; sleep 0.3 2>/dev/null || sleep 1; {attach}; fi; echo "{missing}"; exec "${{SHELL:-/bin/sh}}" -l"#
-            )
-        }
-        PersistCmd::Kill => match tool {
-            Persist::Herdr => format!("{path}; herdr session stop {name}"),
-            Persist::Screen => format!(r#"{path}; {}; [ -n "$s" ] && screen -S "$s" -X quit"#, screen_find(name)),
-            _ => format!("{path}; tmux kill-session -t ={name}"),
-        },
-    };
-    format!("sh -c '{body}'")
-}
-
-/// Comando sh che mette in `$s` l'identificativo "pid.nome" della sessione screen con quel nome
-/// esatto (vuoto se non c'è).
-fn screen_find(name: &str) -> String {
-    let re = name.replace('.', "\\.");
-    format!(r#"s=$(screen -ls 2>/dev/null | grep -Eo "[0-9]+\.{re}([[:space:]]|$)" | head -n 1 | tr -d "[:space:]")"#)
-}
-
 /// Riga di comando ssh.exe con la sessione persistente (`-t` per avere il terminale anche con
 /// un comando remoto).
 pub fn ssh_command_line_persist(c: &Connection, via: Option<(&str, &str)>, tool: Persist, name: &str, cmd: PersistCmd) -> String {
@@ -384,15 +301,6 @@ pub fn ssh_command_line_persist(c: &Connection, via: Option<(&str, &str)>, tool:
         quote_arg(&ssh_target(c)),
         quote_arg(&persist_remote_command(tool, name, cmd))
     )
-}
-
-/// "utente@host" (o solo "host").
-fn ssh_target(c: &Connection) -> String {
-    if c.username.trim().is_empty() {
-        c.host.trim().to_string()
-    } else {
-        format!("{}@{}", c.username.trim(), c.host.trim())
-    }
 }
 
 /// Segnaposto dei comandi personalizzati.
@@ -634,68 +542,15 @@ pub fn post_command_lines(text: &str) -> Vec<String> {
     text.lines().map(|l| l.trim_end().to_string()).filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#')).collect()
 }
 
-/// La riga del cursore sembra il prompt della shell ("utente@host:~ $", "root@x:/# ", "PS C:\\> ")?
-pub fn looks_like_prompt(line: &str) -> bool {
-    let l = line.trim_end();
-    !l.is_empty() && !is_user_prompt(l) && ["$", "#", ">", "%", "\u{276f}", "\u{279c}"].iter().any(|p| l.ends_with(p))
-}
 
-/// Comando digitato, tolto il prompt davanti ("admin@server:~ $ apt upgrade" -> "apt upgrade").
-pub fn command_of(line: &str) -> String {
-    // Spazio finale: un prompt senza comando ("utente@host:~ $") dà la stringa vuota.
-    let padded = format!("{} ", line.trim());
-    let l = padded.as_str();
-    for sep in ["$ ", "# ", "> ", "% ", "\u{276f} "] {
-        if let Some(i) = l.rfind(sep) {
-            return l[i + sep.len()..].trim().to_string();
-        }
-    }
-    l.trim().to_string()
-}
 
-/// Cartella corrente dal titolo del terminale come lo imposta bash ("utente@host: /var/log",
-/// "utente@host:~/progetti"). None se il titolo non ha questa forma.
-pub fn title_dir(title: &str) -> Option<String> {
-    let at = title.find('@')?;
-    let colon = at + title[at..].find(':')?;
-    let host = &title[at + 1..colon];
-    if host.is_empty() || host.contains(char::is_whitespace) {
-        return None;
-    }
-    let d = title[colon + 1..].trim();
-    if d.starts_with('/') {
-        return Some(d.to_string());
-    }
-    // "~" è la home dell'utente del titolo, che può non essere quello della connessione
-    // (es. dopo `su - altro`): diventa "~utente/...".
-    let rest = d.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/'))?;
-    let user = title[..at].rsplit(|c: char| c.is_whitespace() || c == '[').next().unwrap_or("");
-    if !user.is_empty() && user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
-        Some(format!("~{user}{rest}"))
-    } else {
-        Some(d.to_string())
-    }
-}
 
-/// "3 min 12 s", "45 s", "1 h 05 min".
-pub fn human_duration(secs: u64) -> String {
-    match secs {
-        s if s < 60 => format!("{s} s"),
-        s if s < 3600 => format!("{} min {:02} s", s / 60, s % 60),
-        s => format!("{} h {:02} min", s / 3600, (s % 3600) / 60),
-    }
-}
 
-/// La riga del cursore è una richiesta a cui deve rispondere l'utente (password, sì/no)?
-/// In quel caso i comandi successivi aspettano.
-pub fn is_user_prompt(line: &str) -> bool {
-    let l = line.trim().to_lowercase();
-    if l.is_empty() {
-        return true;
-    }
-    ["password", "passphrase", "passwort", "(yes/no", "[y/n]", "(y/n)", "verification code", "otp"].iter().any(|k| l.contains(k))
-        || l.ends_with('?')
-}
+
+
+
+
+
 
 pub fn register_class() {
     unsafe {
@@ -2581,41 +2436,14 @@ pub fn askpass_main() -> i32 {
         return 0;
     }
     // Password dei gateway SSH: si riconosce il salto dal testo "utente@host's password:".
-    let hops = std::env::var("OMNIX_ASKPASS_HOPS").unwrap_or_default();
-    if !hops.is_empty() && lower.contains("password") {
-        let nonce = std::env::var("OMNIX_ASKPASS_NONCE").unwrap_or_default();
-        for (i, line) in hops.lines().enumerate() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 5 {
-                continue;
+    if let Some(saved) = crate::gateway::hop_password(&prompt) {
+        return match saved.or_else(|| crate::transfer::askpass_dialog(&prompt)) {
+            Some(pw) => {
+                let _ = writeln!(std::io::stdout(), "{pw}");
+                0
             }
-            let (user, host, alias, kind, value) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
-            // "utente@host's password:" (ssh scrive l'host reale); con l'utente si distinguono due
-            // gateway sullo stesso host.
-            let hit = |h: &str| if user.is_empty() { lower.contains(&format!("@{h}'s")) } else { lower.contains(&format!("{user}@{h}'s")) };
-            if !(hit(host) || hit(alias)) {
-                continue;
-            }
-            let marker = std::env::temp_dir().join(format!("omnix-askpass-{nonce}-h{i}"));
-            // Nessuna password salvata, oppure quella salvata è stata rifiutata: la si chiede.
-            let saved = if kind == "-" || marker.exists() {
-                let _ = std::fs::remove_file(&marker);
-                None
-            } else {
-                let _ = std::fs::write(&marker, b"");
-                if kind == "O" {
-                    let (mode, r) = crate::onepass::untag_ref(value);
-                    crate::onepass::with_access(mode, || crate::creds::op_read(r).ok())
-                } else { crate::store::cred_read(value) }
-            };
-            return match saved.or_else(|| crate::transfer::askpass_dialog(&prompt)) {
-                Some(pw) => {
-                    let _ = writeln!(std::io::stdout(), "{pw}");
-                    0
-                }
-                None => 1,
-            };
-        }
+            None => 1,
+        };
     }
     let target = std::env::var("OMNIX_ASKPASS_TARGET").unwrap_or_default();
     let op_ref = std::env::var("OMNIX_ASKPASS_OP").unwrap_or_default();

@@ -54,6 +54,9 @@ impl ColorDef {
     }
 }
 
+/// Glifo del logo VMware (nel font di Omnix).
+pub const VMWARE_GLYPH: char = '\u{F0E01}';
+
 pub const ICONS: &[IconDef] = &[
     IconDef { key: "monitor", name: "Monitor", name_en: "Monitor", glyph: '\u{E7F4}' },
     IconDef { key: "terminal", name: "Terminale", name_en: "Terminal", glyph: '\u{E756}' },
@@ -61,7 +64,7 @@ pub const ICONS: &[IconDef] = &[
     IconDef { key: "database", name: "Database", name_en: "Database", glyph: '\u{EE94}' },
     IconDef { key: "network", name: "Rete", name_en: "Network", glyph: '\u{E839}' },
     IconDef { key: "cloud", name: "Cloud", name_en: "Cloud", glyph: '\u{E753}' },
-    IconDef { key: "vmware", name: "VMware", name_en: "VMware", glyph: crate::gfx::glyph::VMWARE },
+    IconDef { key: "vmware", name: "VMware", name_en: "VMware", glyph: VMWARE_GLYPH },
     IconDef { key: "globe", name: "Web", name_en: "Web", glyph: '\u{E774}' },
     IconDef { key: "home", name: "Casa", name_en: "Home", glyph: '\u{E80F}' },
     IconDef { key: "work", name: "Lavoro", name_en: "Work", glyph: '\u{E821}' },

@@ -61,9 +61,7 @@ pub fn set(l: Lang) {
 
 /// Lingua dell'interfaccia di Windows: italiano se è italiano, altrimenti inglese.
 pub fn system() -> Lang {
-    let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
-    // LANG_ITALIAN = 0x10 (lingua primaria nei 10 bit bassi).
-    if id & 0x3FF == 0x10 {
+    if crate::platform::system_language_is_italian() {
         Lang::It
     } else {
         Lang::En

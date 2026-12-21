@@ -20,9 +20,13 @@ pub struct TermStyle {
     pub scrollback: u32,
 }
 
+/// Dimensione predefinita del carattere: 11 punti su Windows (a 96 dpi), 14 su Mac e iPad
+/// (circa la stessa altezza sullo schermo).
+pub const DEFAULT_SIZE: f32 = if cfg!(windows) { 11.0 } else { 14.0 };
+
 impl Default for TermStyle {
     fn default() -> Self {
-        TermStyle { scheme: SCHEMES[0].name.into(), font: String::new(), size: 11.0, cursor: CursorKind::Block, bold_bright: true, scrollback: 20000 }
+        TermStyle { scheme: SCHEMES[0].name.into(), font: String::new(), size: DEFAULT_SIZE, cursor: CursorKind::Block, bold_bright: true, scrollback: 20000 }
     }
 }
 
@@ -266,15 +270,28 @@ pub const SCHEMES: &[Scheme] = &[
 
 // ------------------------------------------------------------------ font
 
+#[cfg(windows)]
 pub fn default_font() -> String {
     if font_installed("Cascadia Mono") { "Cascadia Mono".into() } else { "Consolas".into() }
+}
+
+#[cfg(not(windows))]
+pub fn default_font() -> String {
+    "Menlo".into()
 }
 
 pub fn font_installed(face: &str) -> bool {
     monospace_fonts().iter().any(|f| f.eq_ignore_ascii_case(face))
 }
 
+/// Font a larghezza fissa (fuori da Windows li elenca l'interfaccia nativa).
+#[cfg(not(windows))]
+pub fn monospace_fonts() -> Vec<String> {
+    ["Menlo", "Monaco", "SF Mono", "Courier New"].iter().map(|s| s.to_string()).collect()
+}
+
 /// Font a larghezza fissa installati (ordinati, senza le varianti verticali "@").
+#[cfg(windows)]
 pub fn monospace_fonts() -> Vec<String> {
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::Graphics::Gdi::*;

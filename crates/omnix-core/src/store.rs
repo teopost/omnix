@@ -7,10 +7,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-use windows::core::PWSTR;
-use windows::Win32::Security::Credentials::*;
-
-use crate::util::w;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -259,6 +255,41 @@ impl LocalShell {
 }
 
 impl Connection {
+    /// Connessione al volo dal testo scritto dall'utente: "utente@host" (SSH), "host" (RDP),
+    /// "ssh host", "rdp host", "vnc host" o "vnc://host", con ":porta" facoltativa.
+    /// L'utente scritto vale (credenziale manuale); senza utente decidono le regole.
+    pub fn quick(text: &str) -> Option<Connection> {
+        let t = text.trim();
+        let (proto, rest) = if let Some(r) = t.strip_prefix("ssh ").or_else(|| t.strip_prefix("ssh://")) {
+            (Protocol::Ssh, r.trim())
+        } else if let Some(r) = t.strip_prefix("rdp ").or_else(|| t.strip_prefix("rdp://")) {
+            (Protocol::Rdp, r.trim())
+        } else if let Some(r) = t.strip_prefix("vnc ").or_else(|| t.strip_prefix("vnc://")) {
+            (Protocol::Vnc, r.trim())
+        } else if t.contains('@') {
+            (Protocol::Ssh, t)
+        } else {
+            (Protocol::Rdp, t)
+        };
+        let mut c = Connection::new(proto);
+        let (user, hostport) = match rest.rsplit_once('@') {
+            Some((u, h)) => (u.to_string(), h.to_string()),
+            None => (String::new(), rest.to_string()),
+        };
+        let (host, port) = match hostport.rsplit_once(':') {
+            Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
+            _ => (hostport.clone(), proto.default_port()),
+        };
+        if host.is_empty() || host.contains(char::is_whitespace) {
+            return None;
+        }
+        c.host = host;
+        c.port = port;
+        c.credential_manual = !user.is_empty();
+        c.username = user;
+        Some(c)
+    }
+
     pub fn new(protocol: Protocol) -> Self {
         let mut c = Connection {
             protocol,
@@ -266,7 +297,7 @@ impl Connection {
             redirect_clipboard: true,
             ..Default::default()
         };
-        if protocol == Protocol::Local && crate::term::pwsh_path().is_some() {
+        if protocol == Protocol::Local && crate::platform::pwsh_path().is_some() {
             c.shell = LocalShell::Pwsh;
         }
         c
@@ -312,6 +343,11 @@ impl Connection {
         cred_read(&self.cred_target())
     }
 
+    /// Password salvata, senza leggerla.
+    pub fn has_password(&self) -> bool {
+        cred_exists(&self.cred_target())
+    }
+
     pub fn set_password(&self, pw: Option<&str>) {
         match pw {
             Some(p) if !p.is_empty() => cred_write(&self.cred_target(), &self.username, p),
@@ -355,6 +391,10 @@ impl Gateway {
     }
     pub fn password(&self) -> Option<String> {
         cred_read(&self.target())
+    }
+    /// Password salvata, senza leggerla.
+    pub fn has_password(&self) -> bool {
+        cred_exists(&self.target())
     }
     pub fn set_password(&self, pw: Option<&str>) {
         match pw {
@@ -544,8 +584,7 @@ fn prune_backups(dir: &std::path::Path, suffix: &str, keep: usize) {
 impl Store {
     /// Cartella di Omnix sul PC (%APPDATA%\Omnix): posizione dei dati, cache e registri locali.
     pub fn local_dir() -> PathBuf {
-        let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-        base.join("Omnix")
+        crate::platform::local_dir()
     }
 
     /// Modalità portable: connections.json accanto all'eseguibile.
@@ -674,6 +713,10 @@ impl Store {
             if std::mem::take(&mut c.tmux_legacy) && c.persist.is_none() {
                 c.persist = Persist::Tmux;
             }
+            // Elemento 1Password collegato salvato dal Mac (≤ 0.1.9) con credential_manual vero.
+            if c.op_link.is_some() {
+                c.credential_manual = false;
+            }
         }
         if s.upgrade() {
             let _ = s.save();
@@ -769,6 +812,23 @@ impl Store {
     /// Credenziale effettiva della connessione e regola che la fornisce.
     pub fn effective_credential(&self, c: &Connection) -> (u64, Option<&crate::rules::Rule>) {
         crate::rules::credential(&self.rules, c)
+    }
+
+    /// Credenziale effettiva della connessione e da dove viene. Ordine: elemento 1Password
+    /// collegato, scelta a mano, regole, utente e password della connessione (None).
+    pub fn credential_for(&self, c: &Connection) -> (Option<crate::creds::Credential>, String) {
+        // Prima l'elemento 1Password collegato: le versioni Mac fino alla 0.1.9 lo salvavano
+        // con credential_manual vero (e credenziale 0), che altrimenti lo nasconderebbe.
+        if let Some(l) = &c.op_link {
+            return (Some(l.credential()), t!("elemento 1Password collegato", "linked 1Password item").into());
+        }
+        if c.credential_manual {
+            return (self.credential(c.credential).cloned(), String::new());
+        }
+        match self.effective_credential(c) {
+            (id, Some(r)) => (self.credential(id).cloned(), tf!("regola «{}»", "rule \"{}\"", r.title())),
+            (id, None) => (self.credential(id).cloned(), String::new()),
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -896,47 +956,7 @@ impl Store {
     }
 }
 
-// ---------------------------------------------------------------- Credential Manager
-
-pub fn cred_read(target: &str) -> Option<String> {
-    let t = w(target);
-    unsafe {
-        let mut pcred: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(t.pcwstr(), CRED_TYPE_GENERIC, None, &mut pcred).ok()?;
-        let cred = &*pcred;
-        let blob = std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize);
-        let u16s: Vec<u16> = blob.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let s = String::from_utf16_lossy(&u16s);
-        CredFree(pcred as *const _);
-        Some(s)
-    }
-}
-
-pub fn cred_write(target: &str, user: &str, secret: &str) {
-    let mut t = w(target);
-    let mut u = w(user);
-    let mut blob: Vec<u8> = secret.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-    let cred = CREDENTIALW {
-        Type: CRED_TYPE_GENERIC,
-        TargetName: t.pwstr(),
-        CredentialBlobSize: blob.len() as u32,
-        CredentialBlob: blob.as_mut_ptr(),
-        Persist: CRED_PERSIST_LOCAL_MACHINE,
-        UserName: if user.is_empty() { PWSTR::null() } else { u.pwstr() },
-        ..Default::default()
-    };
-    unsafe {
-        let _ = CredWriteW(&cred, 0);
-    }
-    blob.iter_mut().for_each(|b| *b = 0);
-}
-
-pub fn cred_delete(target: &str) {
-    let t = w(target);
-    unsafe {
-        let _ = CredDeleteW(t.pcwstr(), CRED_TYPE_GENERIC, None);
-    }
-}
+pub use crate::platform::secrets::{cred_delete, cred_exists, cred_read, cred_write};
 
 /// Giorni dal 1970-01-01 -> (anno, mese, giorno) nel calendario gregoriano.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -1030,5 +1050,21 @@ mod persist_tests {
         assert_eq!(p, [Persist::Tmux, Persist::Herdr, Persist::None, Persist::Screen]);
         let out = serde_json::to_string(&s.connections).unwrap();
         assert!(out.contains(r#""persist":"tmux""#) && !out.contains(r#""tmux":"#));
+    }
+}
+
+#[cfg(test)]
+mod op_link_tests {
+    use super::*;
+
+    /// Elemento 1Password collegato con credential_manual vero (salvato dal Mac ≤ 0.1.9): vince
+    /// l'elemento, non "nessuna credenziale".
+    #[test]
+    fn linked_item_wins_over_manual_flag() {
+        let store = Store::default();
+        let link: crate::onepass::OpLink = serde_json::from_value(serde_json::json!({"vault":"v","item":"i","title":"T"})).unwrap();
+        let c = Connection { credential_manual: true, credential: 0, op_link: Some(link), ..Default::default() };
+        let (cred, why) = store.credential_for(&c);
+        assert!(cred.is_some_and(|cr| cr.op_ref.contains("v/i")), "{why}");
     }
 }

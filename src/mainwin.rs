@@ -957,32 +957,9 @@ impl App {
     }
 
     /// Profilo temporaneo per un elemento 1Password collegato alla connessione (letto con l'app).
-    fn op_cred(&self, l: &crate::onepass::OpLink) -> Credential {
-        // Utente e password si leggono dall'elemento, con l'app 1Password.
-        Credential {
-            name: format!("1Password · {}", l.title),
-            source: CredSource::OnePassword,
-            op_ref: l.reference(),
-            op_label: l.label(),
-            op_access: Some(crate::onepass::OpMode::Desktop),
-            ..Default::default()
-        }
-    }
-
-    /// Credenziale effettiva della connessione e da dove viene. Ordine: scelta a mano, elemento
-    /// 1Password collegato, regole,
-    /// utente e password della connessione.
+    /// Credenziale effettiva della connessione e da dove viene (vedi `Store::credential_for`).
     fn cred_for(&self, c: &Connection) -> (Option<Credential>, String) {
-        if c.credential_manual {
-            return (self.store.credential(c.credential).cloned(), String::new());
-        }
-        if let Some(l) = &c.op_link {
-            return (Some(self.op_cred(l)), t!("elemento 1Password collegato", "linked 1Password item").into());
-        }
-        match self.store.effective_credential(c) {
-            (id, Some(r)) => (self.store.credential(id).cloned(), tf!("regola «{}»", "rule \"{}\"", r.title())),
-            (id, None) => (self.store.credential(id).cloned(), String::new()),
-        }
+        self.store.credential_for(c)
     }
 
     /// Profilo che "Automatica" userebbe per questa connessione (la prima regola che assegna una
@@ -4305,36 +4282,11 @@ impl App {
             }
             Key::Folder(path) => {
                 let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
-                if self.store.connections.iter().any(|c| inside(&c.group) && c.is_synced()) {
-                    self.set_status(&tf!("La cartella contiene VM di vCenter: non si può spostare. {vc_msg}", "The folder contains vCenter VMs and can't be moved. {vc_msg}"), pal().warn);
-                    return;
-                }
-                let name = path.rsplit('/').next().unwrap_or(path);
-                let new_path = if target.is_empty() { name.to_string() } else { format!("{target}/{name}") };
-                if self.folder_exists(&new_path) {
-                    self.set_status(&tf!("Esiste già una cartella «{name}» in {shown}.", "A folder named \"{name}\" already exists in {shown}."), pal().warn);
-                    return;
-                }
-                for c in self.store.connections.iter_mut().filter(|c| inside(&c.group)) {
-                    c.group = format!("{new_path}{}", &c.group[path.len()..]);
-                }
-                for f in self.store.folder_list.iter_mut().filter(|f| inside(f)) {
-                    *f = format!("{new_path}{}", &f[path.len()..]);
-                }
-                // Colore e icona delle cartelle spostate.
-                let styled: Vec<String> = self.store.folders.keys().filter(|g| inside(g)).cloned().collect();
-                for g in styled {
-                    if let Some(st) = self.store.folders.remove(&g) {
-                        self.store.folders.insert(format!("{new_path}{}", &g[path.len()..]), st);
-                    }
-                }
-                // Ordine manuale delle cartelle spostate.
-                let ordered: Vec<String> = self.store.order.keys().filter(|g| inside(g)).cloned().collect();
-                for g in ordered {
-                    if let Some(o) = self.store.order.remove(&g) {
-                        self.store.order.insert(format!("{new_path}{}", &g[path.len()..]), o);
-                    }
-                }
+                let name = crate::tree::folder_name(path).to_string();
+                let new_path = match self.store.move_folder(path, target) {
+                    Ok(p) => p,
+                    Err(e) => return self.set_status(&e, pal().warn),
+                };
                 // Mantiene lo stato chiuso/aperto delle sottocartelle.
                 let moved: Vec<String> = self.collapsed.iter().filter(|g| inside(g)).cloned().collect();
                 for g in moved {
@@ -5587,20 +5539,8 @@ impl App {
 
     fn duplicate_selected(&mut self) {
         let Some(id) = self.selected_conn() else { return };
-        let Some(mut c) = self.store.get(id).cloned() else { return };
-        let pw = c.password();
-        c.id = self.store.alloc_id();
-        c.name = tf!("{} (copia)", "{} (copy)", c.display_name());
-        // La copia di una VM del vCenter è una connessione manuale: libera da spostare e
-        // modificare, e la sincronizzazione non la tocca.
-        c.source.clear();
-        c.vm = None;
-        c.favorite = false;
-        if let Some(p) = pw {
-            c.set_password(Some(&p));
-        }
-        self.sel = Some(Key::Conn(c.id));
-        self.store.upsert(c);
+        let Some(new_id) = self.store.duplicate_connection(id) else { return };
+        self.sel = Some(Key::Conn(new_id));
         self.save();
         self.rebuild_rows();
     }
@@ -5699,35 +5639,7 @@ impl App {
 
     /// Connessione rapida dal campo di ricerca quando nessuna voce corrisponde.
     fn quick_connect(&mut self, text: &str) {
-        let t = text.trim();
-        let (proto, rest) = if let Some(r) = t.strip_prefix("ssh ") {
-            (Protocol::Ssh, r.trim())
-        } else if let Some(r) = t.strip_prefix("rdp ") {
-            (Protocol::Rdp, r.trim())
-        } else if let Some(r) = t.strip_prefix("vnc ").or_else(|| t.strip_prefix("vnc://")) {
-            (Protocol::Vnc, r.trim())
-        } else if t.contains('@') {
-            (Protocol::Ssh, t)
-        } else {
-            (Protocol::Rdp, t)
-        };
-        let mut c = Connection::new(proto);
-        let (user, hostport) = match rest.rsplit_once('@') {
-            Some((u, h)) => (u.to_string(), h.to_string()),
-            None => (String::new(), rest.to_string()),
-        };
-        let (host, port) = match hostport.rsplit_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap()),
-            _ => (hostport.clone(), proto.default_port()),
-        };
-        if host.is_empty() {
-            return;
-        }
-        c.host = host;
-        c.port = port;
-        // "utente@host": vale l'utente scritto; altrimenti le regole possono dare un profilo.
-        c.credential_manual = !user.is_empty();
-        c.username = user;
+        let Some(c) = Connection::quick(text) else { return };
         self.open_session(c);
     }
 
@@ -6151,12 +6063,12 @@ impl App {
         let title = if parent.is_empty() { t!("Nuova cartella", "New folder").to_string() } else { tf!("Nuova cartella in {}", "New folder in {}", parent.replace('/', " › ")) };
         let Some(name) = self.ask_folder_name(&title, "") else { return };
         let path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
-        if self.folder_exists(&path) {
-            self.set_status(&tf!("La cartella «{name}» esiste già.", "The folder \"{name}\" already exists."), pal().warn);
-        } else {
-            self.store.folder_list.push(path.clone());
-            self.save();
-            self.set_status(&tf!("Cartella «{name}» creata: trascinaci dentro le connessioni.", "Folder \"{name}\" created: drag connections into it."), pal().ok);
+        match self.store.create_folder(&parent, &name) {
+            Err(e) => self.set_status(&e, pal().warn),
+            Ok(_) => {
+                self.save();
+                self.set_status(&tf!("Cartella «{name}» creata: trascinaci dentro le connessioni.", "Folder \"{name}\" created: drag connections into it."), pal().ok);
+            }
         }
         // La nuova cartella va mostrata (e selezionata).
         self.collapsed.remove(CONN_SECTION);
@@ -6179,60 +6091,19 @@ impl App {
 
     fn rename_folder(&mut self) {
         let Some(Key::Folder(path)) = self.sel.clone() else { return };
-        let old = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let old = crate::tree::folder_name(&path).to_string();
         let Some(name) = self.ask_folder_name(t!("Rinomina cartella", "Rename folder"), &old) else { return };
         if name == old {
             return;
         }
-        let parent = parent_folder(&path).to_string();
-        let new_path = if parent.is_empty() { name.clone() } else { format!("{parent}/{name}") };
+        let new_path = match self.store.rename_folder(&path, &name) {
+            Ok(p) => p,
+            Err(e) => return self.set_status(&e, pal().warn),
+        };
         let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
-        if self.store.connections.iter().any(|c| inside(&norm_group(&c.group)) && c.is_synced()) {
-            self.set_status(
-                t!(
-                    "La cartella contiene VM di vCenter: il suo nome lo decide la sincronizzazione (Sorgenti vCenter › Raggruppa per).",
-                    "The folder contains vCenter VMs: its name is set by the sync (vCenter sources › Group by)."
-                ),
-                pal().warn,
-            );
-            return;
-        }
-        if !name.eq_ignore_ascii_case(&old) && self.folder_exists(&new_path) {
-            self.set_status(&tf!("Esiste già una cartella «{name}».", "A folder named \"{name}\" already exists."), pal().warn);
-            return;
-        }
-        let re = |g: &str| format!("{new_path}{}", &g[path.len()..]);
-        for c in self.store.connections.iter_mut() {
-            let g = norm_group(&c.group);
-            if inside(&g) {
-                c.group = re(&g);
-            }
-        }
-        for f in self.store.folder_list.iter_mut() {
-            let g = norm_group(f);
-            if inside(&g) {
-                *f = re(&g);
-            }
-        }
-        for g in self.store.folders.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-            if let Some(st) = self.store.folders.remove(&g) {
-                self.store.folders.insert(re(&g), st);
-            }
-        }
-        for g in self.store.order.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-            if let Some(o) = self.store.order.remove(&g) {
-                self.store.order.insert(re(&g), o);
-            }
-        }
-        // Posizione nella cartella madre.
-        if let Some(o) = self.store.order.get_mut(&parent) {
-            for k in o.iter_mut().filter(|k| **k == format!("f:{old}")) {
-                *k = format!("f:{name}");
-            }
-        }
         for g in self.collapsed.iter().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
             self.collapsed.remove(&g);
-            self.collapsed.insert(re(&g));
+            self.collapsed.insert(format!("{new_path}{}", &g[path.len()..]));
         }
         self.sel = Some(Key::Folder(new_path));
         self.save();
@@ -6243,12 +6114,12 @@ impl App {
     /// superiore (predefinito) oppure eliminare tutto.
     fn delete_folder(&mut self) {
         let Some(Key::Folder(path)) = self.sel.clone() else { return };
-        let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
-        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let name = crate::tree::folder_name(&path).to_string();
         let parent = parent_folder(&path).to_string();
-        let ids: Vec<u64> = self.store.connections.iter().filter(|c| inside(&norm_group(&c.group))).map(|c| c.id).collect();
+        let ids = self.store.connections_in(&path);
         let n = ids.len();
         let synced = ids.iter().filter(|id| self.store.get(**id).is_some_and(|c| c.is_synced())).count();
+        let mut mode = crate::tree::DeleteMode::All;
         if n > 0 {
             const MOVE_UP: i32 = 1001;
             const DELETE_ALL: i32 = 1002;
@@ -6274,49 +6145,8 @@ impl App {
             );
             match r {
                 MOVE_UP => {
-                    // Contenuto (sottocartelle comprese) un livello più su.
-                    let re = |g: &str| {
-                        let rest = g[path.len()..].trim_start_matches('/');
-                        match (parent.is_empty(), rest.is_empty()) {
-                            (true, _) => rest.to_string(),
-                            (false, true) => parent.clone(),
-                            (false, false) => format!("{parent}/{rest}"),
-                        }
-                    };
-                    for c in self.store.connections.iter_mut().filter(|c| !c.is_synced()) {
-                        let g = norm_group(&c.group);
-                        if inside(&g) {
-                            c.group = re(&g);
-                        }
-                    }
-                    let mut list: Vec<String> = Vec::new();
-                    for f in &self.store.folder_list {
-                        let g = norm_group(f);
-                        let nf = if inside(&g) { re(&g) } else { g };
-                        if !nf.is_empty() && !list.contains(&nf) {
-                            list.push(nf);
-                        }
-                    }
-                    self.store.folder_list = list;
-                    for g in self.store.folders.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-                        if let Some(st) = self.store.folders.remove(&g) {
-                            let ng = re(&g);
-                            if g != path && !ng.is_empty() {
-                                self.store.folders.entry(ng).or_insert(st);
-                            }
-                        }
-                    }
-                    for g in self.store.order.keys().filter(|g| inside(g)).cloned().collect::<Vec<_>>() {
-                        if let Some(o) = self.store.order.remove(&g) {
-                            if g != path {
-                                self.store.order.entry(re(&g)).or_insert(o);
-                            }
-                        }
-                    }
-                    if let Some(o) = self.store.order.get_mut(&parent) {
-                        o.retain(|k| *k != format!("f:{name}"));
-                    }
-                    let moved = n - synced;
+                    let d = self.store.delete_folder(&path, crate::tree::DeleteMode::MoveUp);
+                    let moved = d.moved;
                     let msg = if synced > 0 {
                         tf!(
                             "{moved} connessioni spostate in {up}; la cartella resta per le {synced} VM di vCenter.",
@@ -6345,20 +6175,13 @@ impl App {
                     if message_box(self.hwnd, &q, t!("Elimina tutto", "Delete everything"), MB_YESNO | MB_ICONWARNING) != IDYES {
                         return;
                     }
-                    for id in &ids {
-                        self.store.remove(*id);
-                    }
                     self.multi.clear();
+                    mode = crate::tree::DeleteMode::All;
                 }
                 _ => return,
             }
         }
-        self.store.folder_list.retain(|f| !inside(&norm_group(f)));
-        self.store.folders.retain(|g, _| !inside(g));
-        self.store.order.retain(|g, _| !inside(g));
-        if let Some(o) = self.store.order.get_mut(&parent) {
-            o.retain(|k| *k != format!("f:{name}"));
-        }
+        self.store.delete_folder(&path, mode);
         self.sel = if parent.is_empty() { Some(Key::Conns) } else { Some(Key::Folder(parent)) };
         self.save();
         self.rebuild_rows();
@@ -7515,122 +7338,13 @@ shell working directory:s:{}
             }
         }
 
-        // Voci credenziali di RDM -> profili (riusati se esiste già uno uguale).
-        let mut profile_of: HashMap<String, u64> = HashMap::new();
-        let (mut new_profiles, mut profile_pw) = (0usize, 0usize);
-        for rc in &r.credentials {
-            let existing = self.store.credentials.iter().find(|c| {
-                c.name.eq_ignore_ascii_case(&rc.name) && c.username.eq_ignore_ascii_case(&rc.username) && c.domain.eq_ignore_ascii_case(&rc.domain)
-            });
-            let cred = match existing {
-                Some(c) => c.clone(),
-                None => {
-                    let c = crate::creds::Credential {
-                        id: self.store.alloc_id(),
-                        name: rc.name.clone(),
-                        username: rc.username.clone(),
-                        domain: rc.domain.clone(),
-                        ..Default::default()
-                    };
-                    self.store.credentials.push(c.clone());
-                    new_profiles += 1;
-                    c
-                }
-            };
-            if let Some(pw) = &rc.password {
-                if cred.source == crate::creds::CredSource::Local && cred.local_password().as_deref() != Some(pw.as_str()) {
-                    cred.set_local_password(Some(pw));
-                    profile_pw += 1;
-                }
-            }
-            profile_of.insert(rc.id.clone(), cred.id);
-        }
-
-        let key = |c: &Connection| (c.protocol == Protocol::Rdp, c.name.to_lowercase(), c.host.to_lowercase(), c.effective_port());
-        let mut have: HashMap<_, u64> = self.store.connections.iter().map(|c| (key(c), c.id)).collect();
-        let (mut added, mut dup, mut rdp, mut conn_pw, mut linked, mut updated) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
-        for rc in r.connections {
-            let profile = rc.cred_ref.as_ref().and_then(|id| profile_of.get(id)).copied();
-            if let Some(&id) = have.get(&key(&rc.conn)) {
-                // Già presente: si completano password e profilo, senza toccare scelte fatte a mano.
-                dup += 1;
-                let Some(c) = self.store.connections.iter_mut().find(|c| c.id == id) else { continue };
-                let mut changed = false;
-                if let Some(pw) = &rc.password {
-                    if c.password().is_none() {
-                        c.set_password(Some(pw));
-                        conn_pw += 1;
-                        changed = true;
-                    }
-                }
-                if let Some(pid) = profile {
-                    if !c.credential_manual && c.op_link.is_none() {
-                        c.credential = pid;
-                        c.credential_manual = true;
-                        linked += 1;
-                        changed = true;
-                    }
-                }
-                updated += changed as usize;
-                continue;
-            }
-            let mut c = rc.conn;
-            c.id = self.store.alloc_id();
-            if let Some(pid) = profile {
-                c.credential = pid;
-                c.credential_manual = true;
-                linked += 1;
-            }
-            if let Some(pw) = &rc.password {
-                c.set_password(Some(pw));
-                conn_pw += 1;
-            }
-            rdp += (c.protocol == Protocol::Rdp) as usize;
-            have.insert(key(&c), c.id);
-            self.store.upsert(c);
-            added += 1;
-        }
-        if added + updated + new_profiles + profile_pw > 0 {
+        let (with_pw, skipped) = (r.with_password, r.skipped.clone());
+        let m = crate::import::merge_rdm(&mut self.store, r);
+        if m.added + m.updated + m.new_profiles + m.profile_passwords > 0 {
             self.save();
             self.rebuild_rows();
         }
-
-        let mut msg = if added == 0 {
-            t!("Nessuna connessione nuova da importare.", "No new connections to import.").to_string()
-        } else {
-            tf!(
-                "Importate {added} connessioni ({rdp} RDP, {} SSH) nella cartella «RDM».",
-                "Imported {added} connections ({rdp} RDP, {} SSH) into the \"RDM\" folder.",
-                added - rdp
-            )
-        };
-        if dup > 0 {
-            msg += &tf!("\nGià presenti, non duplicate: {dup} (completate: {updated}).", "\nAlready present, not duplicated: {dup} (completed: {updated}).");
-        }
-        if !r.credentials.is_empty() {
-            msg += &tf!(
-                "\nProfili credenziali dalle voci di RDM: {} ({new_profiles} nuovi), usati da {linked} connessioni.",
-                "\nCredential profiles from RDM entries: {} ({new_profiles} new), used by {linked} connections.",
-                r.credentials.len()
-            );
-        }
-        if csv_path.is_some() {
-            msg += &tf!(
-                "\nPassword salvate nel Gestione credenziali di Windows: {conn_pw} delle connessioni, {profile_pw} dei profili (dal CSV: {} connessioni e {} credenziali abbinate).",
-                "\nPasswords saved in Windows Credential Manager: {conn_pw} for connections, {profile_pw} for profiles (from the CSV: {} connections and {} credentials matched).",
-                matched.connections,
-                matched.credentials
-            );
-        } else if r.with_password > 0 {
-            msg += t!(
-                "\n\nPassword non importate: serve l'export CSV di RDM. Puoi rifare l'importazione con il CSV: le connessioni già importate vengono solo completate.",
-                "\n\nPasswords not imported: the RDM CSV export is needed. You can import again with the CSV: connections already imported are just completed."
-            );
-        }
-        if !r.skipped.is_empty() {
-            let list: Vec<String> = r.skipped.iter().map(|(k, n)| format!("{k} {n}")).collect();
-            msg += &tf!("\nVoci non importate (tipi non gestiti): {}.", "\nEntries not imported (unsupported types): {}.", list.join(", "));
-        }
+        let msg = m.message(with_pw, &skipped, csv_path.as_ref().map(|_| &matched), t!("Gestione credenziali di Windows", "Windows Credential Manager"));
         message_box(self.hwnd, &msg, "Omnix", MB_ICONINFORMATION);
 
         // Il CSV contiene le password in chiaro: meglio non lasciarlo in giro.
@@ -7653,11 +7367,7 @@ shell working directory:s:{}
         };
         match crate::import::import_csv(&path) {
             Ok(list) => {
-                let n = list.len();
-                for mut c in list {
-                    c.id = self.store.alloc_id();
-                    self.store.upsert(c);
-                }
+                let n = crate::import::merge_csv(&mut self.store, list);
                 self.save();
                 self.rebuild_rows();
                 message_box(self.hwnd, &tf!("Importate {n} connessioni.", "Imported {n} connections."), "Omnix", MB_ICONINFORMATION);

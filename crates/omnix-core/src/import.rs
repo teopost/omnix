@@ -505,3 +505,159 @@ Nome utente e password,0,Root Linux,Credenziali,,,,root,,s3cret\r\n";
         assert_eq!(split_domain("u@dom"), ("".into(), "u@dom".into()));
     }
 }
+
+// ---------------------------------------------------------------- unione con i dati
+
+/// Esito dell'unione di un export RDM con le connessioni esistenti.
+#[derive(Default, Debug, Clone)]
+pub struct RdmMerge {
+    pub added: usize,
+    pub rdp: usize,
+    pub duplicates: usize,
+    pub updated: usize,
+    pub profiles: usize,
+    pub new_profiles: usize,
+    pub profile_passwords: usize,
+    pub conn_passwords: usize,
+    pub linked: usize,
+}
+
+impl RdmMerge {
+    /// Riepilogo per l'utente. `vault` = dove finiscono le password ("Portachiavi", "Gestione
+    /// credenziali di Windows"); `csv` = abbinamenti del CSV se usato; `with_password` e
+    /// `skipped` dall'import.
+    pub fn message(&self, imp_with_password: usize, skipped: &std::collections::BTreeMap<String, usize>, csv: Option<&CsvMatch>, vault: &str) -> String {
+        let mut msg = if self.added == 0 {
+            t!("Nessuna connessione nuova da importare.", "No new connections to import.").to_string()
+        } else {
+            tf!(
+                "Importate {} connessioni ({} RDP, {} SSH) nella cartella «RDM».",
+                "Imported {} connections ({} RDP, {} SSH) into the \"RDM\" folder.",
+                self.added,
+                self.rdp,
+                self.added - self.rdp
+            )
+        };
+        if self.duplicates > 0 {
+            msg += &tf!(
+                "\nGià presenti, non duplicate: {} (completate: {}).",
+                "\nAlready present, not duplicated: {} (completed: {}).",
+                self.duplicates,
+                self.updated
+            );
+        }
+        if self.profiles > 0 {
+            msg += &tf!(
+                "\nProfili credenziali dalle voci di RDM: {} ({} nuovi), usati da {} connessioni.",
+                "\nCredential profiles from RDM entries: {} ({} new), used by {} connections.",
+                self.profiles,
+                self.new_profiles,
+                self.linked
+            );
+        }
+        if let Some(m) = csv {
+            msg += &tf!(
+                "\nPassword salvate in {vault}: {} delle connessioni, {} dei profili (dal CSV: {} connessioni e {} credenziali abbinate).",
+                "\nPasswords saved in {vault}: {} for connections, {} for profiles (from the CSV: {} connections and {} credentials matched).",
+                self.conn_passwords,
+                self.profile_passwords,
+                m.connections,
+                m.credentials
+            );
+        } else if imp_with_password > 0 {
+            msg += t!(
+                "\n\nPassword non importate: serve l'export CSV di RDM. Puoi rifare l'importazione con il CSV: le connessioni già importate vengono solo completate.",
+                "\n\nPasswords not imported: the RDM CSV export is needed. You can import again with the CSV: connections already imported are just completed."
+            );
+        }
+        if !skipped.is_empty() {
+            let list: Vec<String> = skipped.iter().map(|(k, n)| format!("{k} {n}")).collect();
+            msg += &tf!("\nVoci non importate (tipi non gestiti): {}.", "\nEntries not imported (unsupported types): {}.", list.join(", "));
+        }
+        msg
+    }
+}
+
+/// Unisce un export RDM ai dati: le voci credenziali diventano profili (riusati se uguali), le
+/// connessioni già presenti (stesso nome, host e porta) vengono solo completate con password e
+/// profilo, senza toccare le scelte fatte a mano. Le password vanno nel portachiavi del sistema.
+pub fn merge_rdm(store: &mut crate::store::Store, r: RdmImport) -> RdmMerge {
+    use std::collections::HashMap;
+    let mut m = RdmMerge { profiles: r.credentials.len(), ..Default::default() };
+    let mut profile_of: HashMap<String, u64> = HashMap::new();
+    for rc in &r.credentials {
+        let existing = store.credentials.iter().find(|c| {
+            c.name.eq_ignore_ascii_case(&rc.name) && c.username.eq_ignore_ascii_case(&rc.username) && c.domain.eq_ignore_ascii_case(&rc.domain)
+        });
+        let cred = match existing {
+            Some(c) => c.clone(),
+            None => {
+                let c = crate::creds::Credential { id: store.alloc_id(), name: rc.name.clone(), username: rc.username.clone(), domain: rc.domain.clone(), ..Default::default() };
+                store.credentials.push(c.clone());
+                m.new_profiles += 1;
+                c
+            }
+        };
+        if let Some(pw) = &rc.password {
+            if cred.source == crate::creds::CredSource::Local && cred.local_password().as_deref() != Some(pw.as_str()) {
+                cred.set_local_password(Some(pw));
+                m.profile_passwords += 1;
+            }
+        }
+        profile_of.insert(rc.id.clone(), cred.id);
+    }
+
+    let key = |c: &Connection| (c.protocol == Protocol::Rdp, c.name.to_lowercase(), c.host.to_lowercase(), c.effective_port());
+    let mut have: HashMap<_, u64> = store.connections.iter().map(|c| (key(c), c.id)).collect();
+    for rc in r.connections {
+        let profile = rc.cred_ref.as_ref().and_then(|id| profile_of.get(id)).copied();
+        if let Some(&id) = have.get(&key(&rc.conn)) {
+            m.duplicates += 1;
+            let Some(c) = store.connections.iter_mut().find(|c| c.id == id) else { continue };
+            let mut changed = false;
+            if let Some(pw) = &rc.password {
+                if c.password().is_none() {
+                    c.set_password(Some(pw));
+                    m.conn_passwords += 1;
+                    changed = true;
+                }
+            }
+            if let Some(pid) = profile {
+                if !c.credential_manual && c.op_link.is_none() {
+                    c.credential = pid;
+                    c.credential_manual = true;
+                    m.linked += 1;
+                    changed = true;
+                }
+            }
+            m.updated += changed as usize;
+            continue;
+        }
+        let mut c = rc.conn;
+        c.id = store.alloc_id();
+        if let Some(pid) = profile {
+            c.credential = pid;
+            c.credential_manual = true;
+            m.linked += 1;
+        }
+        if let Some(pw) = &rc.password {
+            c.set_password(Some(pw));
+            m.conn_passwords += 1;
+        }
+        m.rdp += (c.protocol == Protocol::Rdp) as usize;
+        have.insert(key(&c), c.id);
+        store.upsert(c);
+        m.added += 1;
+    }
+    m
+}
+
+/// Aggiunge le connessioni lette da un CSV: restituisce quante.
+pub fn merge_csv(store: &mut crate::store::Store, list: Vec<Connection>) -> usize {
+    let n = list.len();
+    for mut c in list {
+        c.id = store.alloc_id();
+        store.upsert(c);
+    }
+    n
+}

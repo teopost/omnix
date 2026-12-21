@@ -15,6 +15,8 @@ Options › Language). Website: **https://teopost.github.io/omnix/**
 sessioni in schede. Interfaccia in **italiano e inglese** (segue Windows, oppure Impostazioni ›
 Opzioni › Lingua). Sito: **https://teopost.github.io/omnix/** - il resto di questo documento è in italiano.
 
+**macOS**: versione nativa in sviluppo nel branch `macos`, vedi [apple/README.md](apple/README.md).
+
 **Download / Installazione**: dalla pagina [Releases](https://github.com/teopost/omnix/releases)
 scarica `Omnix-Setup-<versione>.exe` e avvialo. Non servono diritti di amministratore (si installa
 per l'utente corrente; dal setup si può scegliere l'installazione per tutti gli utenti). Opzioni:

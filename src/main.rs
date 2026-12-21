@@ -2,43 +2,37 @@
 #![windows_subsystem = "windows"]
 
 #[macro_use]
-mod i18n;
+extern crate omnix_core;
+
+// Moduli condivisi (crate omnix-core): restano raggiungibili come `crate::store` ecc.
+use omnix_core::{creds, http, i18n, import, look, onepass, rfb, rules, store, termstyle, tree, vcenter};
+
 mod aboutdlg;
 mod commands;
 mod cmddlg;
-mod creds;
 mod dialogs;
 mod form;
 mod gfx;
 mod icon;
-mod http;
-mod import;
-mod look;
 mod mainwin;
 mod menu;
-mod onepass;
 mod opdlg;
 mod optdlg;
 mod rdp;
-mod rules;
 mod rulesdlg;
 mod session;
 mod setdlg;
 mod single;
 mod spotlight;
-mod store;
 mod term;
 mod termdlg;
-mod termstyle;
 mod theme;
 mod thumb;
 mod transfer;
 mod update;
-mod rfb;
 mod vnc;
 mod traypeek;
 mod util;
-mod vcenter;
 mod gateway;
 
 use windows::Win32::System::Ole::OleInitialize;
@@ -171,6 +165,12 @@ fn main() {
         };
         let _ = InitCommonControlsEx(&icc);
     }
+
+    // Cache di 1Password aggiornata in background: avvisa le finestre in ascolto.
+    onepass::set_notifier(|hwnd| unsafe {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        let _ = PostMessageW(Some(HWND(hwnd as *mut std::ffi::c_void)), WM_COMMAND, WPARAM(onepass::CACHE_NOTIFY as usize), LPARAM(0));
+    });
 
     form::register_class();
     menu::register_class();

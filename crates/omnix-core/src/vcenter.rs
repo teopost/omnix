@@ -180,6 +180,44 @@ impl VmInfo {
     pub fn powered_on(&self) -> bool {
         self.power_state == "poweredOn"
     }
+
+    /// Righe del riquadro «VCENTER» della pagina della connessione (come su Windows): VM,
+    /// stato, sistema, rete, datacenter, poi i campi principali (azienda, BU, referente,
+    /// servizi, accesso remoto, dominio) e gli altri campi brevi. `(chiave, etichetta, valore)`.
+    pub fn detail_rows(&self) -> Vec<(String, String, String)> {
+        let mut r: Vec<(String, String, String)> = vec![
+            ("vm".into(), "VM".into(), format!("{}  ({})", self.vm_name, self.vcenter)),
+            ("state".into(), t!("Stato", "State").into(), if self.powered_on() { t!("Accesa", "Powered on").into() } else if self.power_state == "suspended" { t!("Sospesa", "Suspended").into() } else { t!("Spenta", "Powered off").into() }),
+            ("os".into(), t!("Sistema", "System").into(), if self.guest_os.is_empty() { "-".into() } else { self.guest_os.clone() }),
+            ("network".into(), t!("Rete", "Network").into(), [self.dns_name.as_str(), self.ip.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join("  ·  ")),
+            ("datacenter".into(), "Datacenter".into(), if self.folder.is_empty() { self.datacenter.clone() } else { format!("{}  ›  {}", self.datacenter, self.folder.replace('/', " › ")) }),
+        ];
+        let label = |k: &str| match k {
+            "company" => t!("Azienda", "Company").to_string(),
+            "bu" | "business unit" => "BU".to_string(),
+            "referente" => t!("Referente", "Contact").to_string(),
+            "servizi" => t!("Servizi", "Services").to_string(),
+            other => {
+                let mut s = other.to_string();
+                if let Some(f) = s.get_mut(0..1) {
+                    f.make_ascii_uppercase();
+                }
+                s
+            }
+        };
+        const MAIN: [&str; 7] = ["company", "bu", "business unit", "referente", "servizi", "accesso remoto", "dominio"];
+        for k in MAIN {
+            if let Some(v) = self.fields.get(k) {
+                r.push((format!("field:{k}"), label(k), v.replace('\n', " ")));
+            }
+        }
+        for (k, v) in &self.fields {
+            if !MAIN.contains(&k.as_str()) && !["note", "xdconfig", "veeam"].contains(&k.as_str()) && v.len() < 160 {
+                r.push((format!("field:{k}"), label(k), v.replace('\n', " ")));
+            }
+        }
+        r
+    }
 }
 
 /// VM letta da vCenter.
@@ -433,7 +471,14 @@ fn login_of(cred: &Credential) -> Result<(String, String), String> {
     } else {
         r.username.clone()
     };
-    Ok((user, r.password.unwrap_or_default()))
+    match r.password {
+        Some(pw) if !pw.is_empty() => Ok((user, pw)),
+        _ => Err(tf!(
+            "Il profilo «{}» non ha una password salvata: aprilo in Credenziali e inseriscila.",
+            "The profile \"{}\" has no saved password: open it in Credentials and enter it.",
+            cred.name
+        )),
+    }
 }
 
 /// Scarica l'elenco delle VM (bloccante: da chiamare in un thread).
@@ -1086,5 +1131,25 @@ mod tests {
         println!("seconda sync (deve essere tutto invariato): {}", st2.summary());
         assert_eq!((st2.added, st2.updated, st2.removed), (0, 0, 0));
         assert!(vms.len() > 0);
+    }
+}
+
+#[cfg(test)]
+mod detail_rows_tests {
+    use super::*;
+
+    #[test]
+    fn main_fields_first_and_long_ones_hidden() {
+        let mut vm = VmInfo { vcenter: "vCenter".into(), vm_name: "HO-HD02".into(), power_state: "poweredOff".into(), ip: "10.0.0.1".into(), ..Default::default() };
+        vm.fields.insert("antivirus".into(), "CrowdStrike".into());
+        vm.fields.insert("company".into(), "Horsa".into());
+        vm.fields.insert("veeam".into(), "Last backup".into());
+        let r = vm.detail_rows();
+        let labels: Vec<&str> = r.iter().map(|x| x.1.as_str()).collect();
+        assert_eq!(r[1].2, t!("Spenta", "Powered off"));
+        let company = labels.iter().position(|l| *l == t!("Azienda", "Company")).unwrap();
+        let av = labels.iter().position(|l| *l == "Antivirus").unwrap();
+        assert!(company < av);
+        assert!(!r.iter().any(|x| x.2 == "Last backup"), "veeam escluso come su Windows");
     }
 }

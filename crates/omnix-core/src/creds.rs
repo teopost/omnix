@@ -6,7 +6,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::store::{cred_delete, cred_read, cred_write};
+use crate::store::{cred_delete, cred_exists, cred_read, cred_write};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -58,6 +58,11 @@ impl Credential {
 
     pub fn local_password(&self) -> Option<String> {
         cred_read(&self.target())
+    }
+
+    /// Password salvata, senza leggerla.
+    pub fn has_local_password(&self) -> bool {
+        cred_exists(&self.target())
     }
 
     pub fn set_local_password(&self, pw: Option<&str>) {
@@ -128,7 +133,7 @@ impl Credential {
     pub fn source_label(&self) -> String {
         match self.source {
             CredSource::Local => {
-                if self.local_password().is_some() {
+                if self.has_local_password() {
                     "Windows Credential Manager".into()
                 } else {
                     t!("Locale (password non salvata)", "Local (password not saved)").into()
@@ -176,7 +181,7 @@ impl Credential {
         match self.source {
             CredSource::Local => {
                 if need_password {
-                    r.password = self.local_password();
+                    r.password = crate::platform::secrets::cred_read_checked(&self.target())?;
                 }
             }
             CredSource::OnePassword if !need_password && self.quick_username().is_some() => {

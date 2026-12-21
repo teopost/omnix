@@ -3,3 +3,10 @@
 connections.json
 __pycache__/
 /dist
+/apple/.build
+/apple/dist
+/apple/.swiftpm
+/apple/ipad/build
+/apple/ipad/OmnixPad.xcodeproj
+/apple/ipad/Info.plist
+.DS_Store

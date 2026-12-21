@@ -3,7 +3,7 @@
 //! dimensione) e messaggi verso il server (tastiera, mouse, appunti).
 //!
 //! Il framebuffer è sempre BGRX a 32 bit: lo si chiede al server con SetPixelFormat, così si
-//! disegna direttamente con StretchDIBits.
+//! disegna direttamente (StretchDIBits su Windows, CGImage su macOS).
 
 use std::io::{Read, Write};
 
@@ -78,8 +78,7 @@ pub fn log(line: &str) {
     if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
         let _ = std::fs::remove_file(&path);
     }
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let (h, m, s) = (t.wHour, t.wMinute, t.wSecond);
+    let (h, m, s) = crate::platform::local_time_hms();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{h:02}:{m:02}:{s:02} {line}");
     }
@@ -176,46 +175,12 @@ pub fn vnc_response(password: &str, challenge: &[u8; 16]) -> Option<[u8; 16]> {
     crate::rfb::des_ecb(&vnc_key(password), challenge)
 }
 
-/// DES-ECB tramite la CNG di Windows (BCrypt).
+/// DES-ECB (chiave a 8 byte, due blocchi).
 pub fn des_ecb(key: &[u8; 8], data: &[u8; 16]) -> Option<[u8; 16]> {
-    use windows::Win32::Security::Cryptography::BCRYPT_DES_ALGORITHM;
-    ecb_encrypt(BCRYPT_DES_ALGORITHM, key, data)?.try_into().ok()
+    crate::platform::crypto::des_ecb(key, data)
 }
 
-/// Cifratura a blocchi in modalità ECB (DES o AES) con la CNG di Windows.
-fn ecb_encrypt(alg_id: windows::core::PCWSTR, key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    use windows::Win32::Security::Cryptography::*;
-    unsafe {
-        let mut alg = BCRYPT_ALG_HANDLE::default();
-        BCryptOpenAlgorithmProvider(&mut alg, alg_id, None, BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0)).ok().ok()?;
-        let mode: Vec<u16> = "ChainingModeECB\0".encode_utf16().collect();
-        let mode_bytes = std::slice::from_raw_parts(mode.as_ptr() as *const u8, mode.len() * 2);
-        let ok = BCryptSetProperty(alg.into(), BCRYPT_CHAINING_MODE, mode_bytes, 0).is_ok();
-        let mut out = vec![0u8; data.len()];
-        let mut done = false;
-        if ok {
-            let mut hkey = BCRYPT_KEY_HANDLE::default();
-            if BCryptGenerateSymmetricKey(alg, &mut hkey, None, key, 0).is_ok() {
-                let mut written = 0u32;
-                done = BCryptEncrypt(hkey, Some(data), None, None, Some(&mut out), &mut written, BCRYPT_FLAGS(0)).is_ok() && written as usize == data.len();
-                let _ = BCryptDestroyKey(hkey);
-            }
-        }
-        let _ = BCryptCloseAlgorithmProvider(alg, 0);
-        done.then_some(out)
-    }
-}
-
-fn md5(data: &[u8]) -> Option<[u8; 16]> {
-    use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_MD5_ALG_HANDLE};
-    let mut out = [0u8; 16];
-    unsafe { BCryptHash(BCRYPT_MD5_ALG_HANDLE, None, data, &mut out) }.is_ok().then_some(out)
-}
-
-fn random(buf: &mut [u8]) -> bool {
-    use windows::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
-    unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.is_ok()
-}
+use crate::platform::crypto::{aes128_ecb, md5, random};
 
 /// Numero big-endian riportato a `len` byte (zeri a sinistra).
 fn be_padded(n: &num_bigint::BigUint, len: usize) -> Vec<u8> {
@@ -257,8 +222,7 @@ pub fn ard_response(gen: u16, prime: &[u8], server_pub: &[u8], user: &str, passw
     creds[un] = 0;
     creds[64..64 + pn].copy_from_slice(&pw[..pn]);
     creds[64 + pn] = 0;
-    use windows::Win32::Security::Cryptography::BCRYPT_AES_ALGORITHM;
-    let mut out = ecb_encrypt(BCRYPT_AES_ALGORITHM, &key, &creds)?;
+    let mut out = aes128_ecb(&key, &creds)?;
     out.extend(be_padded(&client_pub, len));
     Some(out)
 }
