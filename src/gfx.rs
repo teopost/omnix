@@ -459,6 +459,10 @@ impl Painter {
             self.vmware(r, font, c, 2);
             return;
         }
+        if glyph == glyph::PROXMOX {
+            self.proxmox(r, font, c);
+            return;
+        }
         if glyph == glyph::ONEPASSWORD {
             self.onepassword(r, font, c);
             return;
@@ -483,6 +487,28 @@ impl Painter {
             let off = step * i as f32;
             let q = R::new(x0 + off, y0 + off, side, side);
             self.round_stroke(q, s * 0.08, c, width);
+        }
+    }
+
+    /// Simbolo Proxmox (non c'è nei font di icone): una X tra due punte di freccia, sopra e sotto.
+    fn proxmox(&self, r: R, font: Font, c: u32) {
+        let s: f32 = match font {
+            Font::IconSmall => 12.0,
+            Font::IconLarge => 28.0,
+            _ => 16.0,
+        };
+        let s = s.min(r.w).min(r.h);
+        let (x0, y0) = (r.x + (r.w - s) / 2.0, r.y + (r.h - s) / 2.0);
+        let width = (s * 0.13).max(1.3);
+        let line = |a: (f32, f32), b: (f32, f32)| unsafe {
+            let at = |p: (f32, f32)| Vector2 { X: x0 + p.0 * s, Y: y0 + p.1 * s };
+            self.rt.DrawLine(at(a), at(b), self.b(c, 1.0), width, None);
+        };
+        line((0.05, 0.12), (0.95, 0.88));
+        line((0.95, 0.12), (0.05, 0.88));
+        for (edge, tip) in [(0.05, 0.3), (0.95, 0.7)] {
+            line((0.28, edge), (0.5, tip));
+            line((0.72, edge), (0.5, tip));
         }
     }
 
@@ -533,6 +559,8 @@ pub mod glyph {
     pub const ONEPASSWORD: char = '\u{F0E02}';
     /// Simbolo VMware ESXi (due quadrati invece di tre), disegnato a mano da `Painter::icon`.
     pub const ESXI: char = '\u{F0E03}';
+    /// Simbolo Proxmox, disegnato a mano da `Painter::icon`.
+    pub const PROXMOX: char = '\u{F0E04}';
     pub const MONITOR: char = '\u{E7F4}';
     /// VNC (schermo remoto condiviso).
     pub const VNC: char = '\u{E8AF}';

@@ -12,6 +12,29 @@ use crate::creds::Credential;
 use crate::http::Http;
 use crate::store::{Connection, Protocol, Store};
 
+/// Tipo di sorgente da cui si importano le VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    /// vCenter o host ESXi standalone.
+    #[default]
+    Vmware,
+    /// Proxmox VE, nodo singolo o cluster (vedi `proxmox.rs`).
+    Proxmox,
+}
+
+impl SourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::Vmware => "vCenter",
+            SourceKind::Proxmox => "Proxmox",
+        }
+    }
+    fn is_default(&self) -> bool {
+        *self == SourceKind::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum GroupBy {
@@ -35,6 +58,16 @@ impl GroupBy {
             GroupBy::Datacenter => "Datacenter",
             GroupBy::Folder => t!("Datacenter › cartelle vCenter", "Datacenter › vCenter folders"),
             GroupBy::Os => t!("Sistema operativo", "Operating system"),
+        }
+    }
+
+    /// Etichetta con i termini della sorgente.
+    pub fn label_for(self, kind: SourceKind) -> &'static str {
+        match (self, kind) {
+            (GroupBy::Datacenter, SourceKind::Proxmox) => "Cluster",
+            (GroupBy::Folder, SourceKind::Proxmox) => "Cluster › pool",
+            (GroupBy::Attribute, SourceKind::Proxmox) => t!("Attributo (nodo, pool, tag…)", "Attribute (node, pool, tags…)"),
+            _ => self.label(),
         }
     }
 
@@ -64,6 +97,12 @@ impl MissingAttr {
             MissingAttr::Folders => t!("Datacenter › cartelle vCenter", "Datacenter › vCenter folders"),
         }
     }
+    pub fn label_for(self, kind: SourceKind) -> &'static str {
+        match (self, kind) {
+            (MissingAttr::Folders, SourceKind::Proxmox) => "Cluster › pool",
+            _ => self.label(),
+        }
+    }
 }
 
 /// Configurazioni salvate prima che gli attributi fossero configurabili: azienda › BU.
@@ -84,6 +123,8 @@ pub struct CredRule {
 #[serde(default)]
 pub struct VcenterSource {
     pub id: u64,
+    #[serde(skip_serializing_if = "SourceKind::is_default")]
+    pub kind: SourceKind,
     pub name: String,
     /// Es. "vcenter.contoso.local" o "https://vcenter.contoso.local".
     pub url: String,
@@ -266,7 +307,9 @@ impl VcenterSource {
     /// nome della sorgente. Ogni vCenter o host ESXi ha la sua (vedi `root_taken`).
     /// Icona automatica della cartella radice: ESXi standalone o vCenter.
     pub fn root_icon(&self) -> &'static str {
-        if self.esxi {
+        if self.kind == SourceKind::Proxmox {
+            "proxmox"
+        } else if self.esxi {
             "esxi"
         } else {
             "vmware"
@@ -278,11 +321,21 @@ impl VcenterSource {
     pub fn apply_root_icon(&self, folders: &mut BTreeMap<String, crate::look::FolderStyle>) -> bool {
         let want = self.root_icon();
         let style = folders.entry(self.root_folder()).or_default();
-        if style.icon.is_empty() || (style.icon != want && (style.icon == "vmware" || style.icon == "esxi")) {
+        if style.icon.is_empty() || (style.icon != want && ["vmware", "esxi", "proxmox"].contains(&style.icon.as_str())) {
             style.icon = want.into();
             return true;
         }
         false
+    }
+
+    /// Sorgente nuova del tipo indicato, con le impostazioni iniziali.
+    pub fn new_of(kind: SourceKind) -> VcenterSource {
+        let mut s = VcenterSource { kind, name: kind.label().into(), ..Default::default() };
+        if kind == SourceKind::Proxmox {
+            // Pronto per il cambio veloce: il nodo è il raggruppamento tipico di Proxmox.
+            s.group_attrs = vec!["node".into()];
+        }
+        s
     }
 
     pub fn root_folder(&self) -> String {
@@ -300,6 +353,7 @@ impl Default for VcenterSource {
     fn default() -> Self {
         VcenterSource {
             id: 0,
+            kind: SourceKind::Vmware,
             name: "vCenter".into(),
             url: String::new(),
             credential: 0,
@@ -400,9 +454,22 @@ impl VmInfo {
     }
 }
 
-/// VM letta da vCenter.
+/// Quanto manca nei dati letti di una VM: ciò che non si è potuto leggere non sostituisce quello
+/// già noto (vedi `keep_known`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Partial {
+    #[default]
+    No,
+    /// Mancano i dati del guest (nome host, IP, versione del sistema): VM spenta o agent fermo.
+    Guest,
+    /// Solo i dati dell'elenco: configurazione non leggibile o nodo irraggiungibile.
+    All,
+}
+
+/// VM letta da vCenter o da Proxmox.
 #[derive(Clone, Debug, Default)]
 pub struct Vm {
+    pub partial: Partial,
     pub uuid: String,
     pub name: String,
     pub template: bool,
@@ -497,6 +564,12 @@ fn os_parts(vm: &Vm) -> Vec<String> {
 }
 
 impl Vm {
+    /// Indirizzi della VM: il primo è il principale.
+    pub fn set_ips(&mut self, ips: Vec<String>) {
+        self.ip = ips.first().cloned().unwrap_or_default();
+        self.ips = ips;
+    }
+
     pub fn is_windows(&self) -> bool {
         self.guest_family == "windowsGuest" || self.guest_os.to_lowercase().contains("windows")
     }
@@ -716,32 +789,44 @@ pub fn normalize_url(url: &str) -> String {
     }
 }
 
+/// Profilo risolto, con la password.
+fn resolved(cred: &Credential) -> Result<crate::creds::Resolved, String> {
+    let r = cred.resolve(true)?;
+    if r.password.as_deref().unwrap_or("").is_empty() {
+        return Err(tf!(
+            "Il profilo «{}» non ha una password salvata: aprilo in Credenziali e inseriscila.",
+            "The profile \"{}\" has no saved password: open it in Credentials and enter it.",
+            cred.name
+        ));
+    }
+    Ok(r)
+}
+
 /// Utente (DOMINIO\\utente se serve) e password di un profilo, per l'accesso a vCenter.
 fn login_of(cred: &Credential) -> Result<(String, String), String> {
-    let r = cred.resolve(true)?;
+    let r = resolved(cred)?;
     let user = if !r.domain.is_empty() && !r.username.contains('@') && !r.username.contains('\\') {
         format!("{}\\{}", r.domain, r.username)
     } else {
         r.username.clone()
     };
-    match r.password {
-        Some(pw) if !pw.is_empty() => Ok((user, pw)),
-        _ => Err(tf!(
-            "Il profilo «{}» non ha una password salvata: aprilo in Credenziali e inseriscila.",
-            "The profile \"{}\" has no saved password: open it in Credentials and enter it.",
-            cred.name
-        )),
-    }
+    Ok((user, r.password.unwrap_or_default()))
 }
 
 /// Scarica l'elenco delle VM (bloccante: da chiamare in un thread).
 pub fn fetch(src: &VcenterSource, cred: &Credential) -> Result<Inventory, String> {
+    if src.kind == SourceKind::Proxmox {
+        return crate::proxmox::fetch(src, &resolved(cred)?);
+    }
     let (user, pw) = login_of(cred)?;
     fetch_with_login(src, &user, &pw)
 }
 
 /// Nomi dei custom attribute definiti nel vCenter (bloccante).
 pub fn list_attributes(src: &VcenterSource, cred: &Credential) -> Result<Vec<String>, String> {
+    if src.kind == SourceKind::Proxmox {
+        return Ok(crate::proxmox::ATTRIBUTES.iter().map(|a| a.to_string()).collect());
+    }
     let (user, pw) = login_of(cred)?;
     let s = VcSession::login(src, &user, &pw)?;
     let r = s.field_names();
@@ -910,6 +995,7 @@ pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Resu
                 guest_os = os;
             }
             vms.push(Vm {
+                partial: Partial::No,
                 uuid: g("config.instanceUuid"),
                 name: g("name"),
                 template: g("config.template") == "true",
@@ -934,7 +1020,7 @@ pub fn fetch_with_login(src: &VcenterSource, user: &str, password: &str) -> Resu
     })();
 
     session.logout();
-    result.map(|vms| Inventory { vms, esxi })
+    result.map(|vms| Inventory { vms, esxi, warning: None })
 }
 
 /// Risultato di una lettura: le VM e il tipo di sorgente.
@@ -942,6 +1028,18 @@ pub struct Inventory {
     pub vms: Vec<Vm>,
     /// Host ESXi standalone invece di un vCenter.
     pub esxi: bool,
+    /// Lettura riuscita ma con dati mancanti: da aggiungere al risultato mostrato.
+    pub warning: Option<String>,
+}
+
+impl Inventory {
+    /// Riepilogo della sincronizzazione, con l'eventuale avviso.
+    pub fn summary(&self, st: &SyncStats) -> String {
+        match &self.warning {
+            Some(w) => format!("{} - {w}", st.summary()),
+            None => st.summary(),
+        }
+    }
 }
 
 // ------------------------------------------------------------------ sincronizzazione
@@ -979,6 +1077,32 @@ fn vm_addrs(vm: &Vm) -> Vec<String> {
     v
 }
 
+/// Completa una lettura parziale con quello che si sapeva già della VM.
+fn keep_known(vm: &Vm, conn: &Connection) -> Vm {
+    let mut v = vm.clone();
+    let Some(prev) = &conn.vm else { return v };
+    if vm.partial == Partial::All {
+        v.guest_os = prev.guest_os.clone();
+        v.guest_family = if conn.protocol == Protocol::Rdp { "windowsGuest".into() } else { vm.guest_family.clone() };
+        if vm.power_state == "unknown" {
+            v.power_state = prev.power_state.clone();
+        }
+    } else if vm.host_name.is_empty() && !prev.dns_name.is_empty() && !prev.guest_os.is_empty() {
+        // Versione esatta letta in passato dal guest, se il tipo di sistema è ancora quello.
+        let known = Vm { guest_os: prev.guest_os.clone(), ..Default::default() };
+        if known.is_windows() == vm.is_windows() {
+            v.guest_os = known.guest_os;
+        }
+    }
+    if v.host_name.is_empty() {
+        v.host_name = prev.dns_name.clone();
+    }
+    if v.ip.is_empty() {
+        v.ip = prev.ip.clone();
+        v.ips = prev.ips.clone();
+    }
+    v
+}
 
 /// Applica l'elenco delle VM alle connessioni: aggiunge, aggiorna, rimuove.
 pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
@@ -986,12 +1110,14 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
     let mut seen = HashSet::new();
     let prefix = format!("vc:{}:", src.id);
     for vm in vms {
-        if vm.template || vm.uuid.is_empty() || (!src.include_powered_off && vm.power_state != "poweredOn") {
+        if vm.template || vm.uuid.is_empty() || (!src.include_powered_off && !["poweredOn", "unknown"].contains(&vm.power_state.as_str())) {
             st.skipped += 1;
             continue;
         }
         let key = source_key(src, &vm.uuid);
         seen.insert(key.clone());
+        let known = if vm.partial == Partial::No { None } else { store.connections.iter().find(|c| c.source == key).map(|c| keep_known(vm, c)) };
+        let vm = known.as_ref().unwrap_or(vm);
 
         let proto = if vm.is_windows() { Protocol::Rdp } else { Protocol::Ssh };
         let dns_ok = vm.host_name.contains('.') && !vm.host_name.starts_with("localhost");
@@ -1041,7 +1167,7 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
             }
             c.group = parts.join("/");
             c.vm = Some(info);
-            if src.import_notes {
+            if src.import_notes && vm.partial != Partial::All {
                 c.notes = vm.annotation.clone();
             }
             if serde_json::to_string(c).unwrap_or_default() != before {
@@ -1081,6 +1207,31 @@ pub fn apply(store: &mut Store, src: &VcenterSource, vms: &[Vm]) -> SyncStats {
         s.merge_attrs(&attr_names(vms.iter().map(|v| &v.fields)));
     }
     st
+}
+
+/// Rimette nelle cartelle le VM già importate secondo il criterio attuale della sorgente, senza
+/// rileggere il vCenter. Restituisce false se serve comunque una sincronizzazione: il criterio usa
+/// un attributo sensibile, che nelle connessioni non è salvato.
+pub fn regroup(store: &mut Store, source: u64) -> bool {
+    let Some(src) = store.vcenters.iter().find(|s| s.id == source).cloned() else { return true };
+    if src.group_by == GroupBy::Attribute && src.group_attrs.iter().any(|a| src.attr_sensitive(a)) {
+        return false;
+    }
+    let prefix = format!("vc:{}:", src.id);
+    for c in store.connections.iter_mut().filter(|c| c.source.starts_with(&prefix)) {
+        let Some(info) = &c.vm else { continue };
+        let vm = Vm {
+            datacenter: info.datacenter.clone(),
+            folder: info.folder.clone(),
+            guest_os: info.guest_os.clone(),
+            fields: info.fields.clone(),
+            ..Default::default()
+        };
+        let mut parts = vec![src.root_folder()];
+        parts.extend(group_parts(&src, &vm));
+        c.group = parts.join("/");
+    }
+    true
 }
 
 #[cfg(test)]
@@ -1190,6 +1341,35 @@ mod tests {
         store.connections[0].host_manual = false;
         apply(&mut store, &s, &vms);
         assert_eq!(store.connections[0].host, "172.26.127.4");
+    }
+
+    #[test]
+    fn regroup_without_sync() {
+        let mut store = Store::default();
+        store.vcenters.push(source());
+        let mut v = vm("DC01", "DC01.contoso.local", "windowsGuest", "poweredOn");
+        v.folder = "Server/Produzione".into();
+        let vms = vec![v, vm("web", "web.contoso.local", "linuxGuest", "poweredOn")];
+        apply(&mut store, &source(), &vms);
+        let mut manual = Connection::new(Protocol::Ssh);
+        manual.group = "Mie".into();
+        store.connections.push(manual);
+        // Stesso risultato della sincronizzazione, per ogni criterio.
+        for g in GroupBy::ALL {
+            store.vcenters[0].group_by = g;
+            assert!(regroup(&mut store, 7));
+            let got: Vec<String> = store.connections.iter().map(|c| c.group.clone()).collect();
+            let src = store.vcenters[0].clone();
+            apply(&mut store, &src, &vms);
+            assert_eq!(got, store.connections.iter().map(|c| c.group.clone()).collect::<Vec<_>>());
+            assert_eq!(got[2], "Mie");
+        }
+        // Attributo sensibile: il valore non è salvato, serve la sincronizzazione.
+        store.vcenters[0].group_by = GroupBy::Attribute;
+        store.vcenters[0].group_attrs = vec!["note".into()];
+        let before = store.connections[0].group.clone();
+        assert!(!regroup(&mut store, 7));
+        assert_eq!(store.connections[0].group, before);
     }
 
     #[test]

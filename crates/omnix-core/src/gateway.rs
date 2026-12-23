@@ -49,6 +49,9 @@ pub struct Spec {
     pub alias: String,
     conf: String,
     hops: Vec<Hop>,
+    /// Chiavi pubbliche di 1Password usate dai salti: i file `.pub` si scrivono con la
+    /// configurazione.
+    keys: Vec<String>,
 }
 
 /// Utente con cui si accede al gateway: il suo, altrimenti quello del profilo credenziali.
@@ -63,6 +66,7 @@ fn gateway_user(store: &Store, g: &Gateway) -> String {
 fn password_source(store: &Store, g: &Gateway) -> (char, String) {
     if let Some(c) = store.credential(g.credential) {
         return match c.source {
+            CredSource::OnePassword if c.is_ssh_key() => ('-', String::new()),
             CredSource::OnePassword => ('O', c.askpass_op_ref()),
             CredSource::Local if c.has_local_password() => ('T', c.target()),
             CredSource::Local => ('-', String::new()),
@@ -138,6 +142,7 @@ pub fn spec_for(store: &Store, id: u64) -> Result<Option<Spec>, String> {
     }
     let mut conf = String::from("# Generato da Omnix: gateway SSH (nessuna password in questo file).\n");
     let mut hops = Vec::new();
+    let mut keys = Vec::new();
     for g in &chain {
         conf.push_str(&format!("Host {}\n  HostName {}\n  Port {}\n", alias(g.id), g.host.trim(), g.effective_port()));
         let user = gateway_user(store, g);
@@ -146,6 +151,11 @@ pub fn spec_for(store: &Store, id: u64) -> Result<Option<Spec>, String> {
         }
         if !g.identity_file.trim().is_empty() {
             conf.push_str(&format!("  IdentityFile \"{}\"\n", g.identity_file.trim().replace('\\', "/")));
+        } else if let Some(key) = store.credential(g.credential).filter(|c| c.is_ssh_key()).and_then(|c| crate::sshagent::normalize_public_key(&c.op_public_key)) {
+            // Chiave SSH di 1Password: firma l'agent dell'app.
+            let p = crate::sshagent::public_key_path(&key).display().to_string().replace('\\', "/");
+            conf.push_str(&format!("  IdentityFile \"{p}\"\n  IdentitiesOnly yes\n  IdentityAgent \"{}\"\n", crate::sshagent::identity_agent()));
+            keys.push(key);
         }
         if g.via != 0 {
             conf.push_str(&format!("  ProxyJump {}\n", alias(g.via)));
@@ -162,7 +172,7 @@ pub fn spec_for(store: &Store, id: u64) -> Result<Option<Spec>, String> {
         }
     }
     let label = chain.iter().rev().map(|g| g.name.as_str()).collect::<Vec<_>>().join(" › ");
-    Ok(Some(Spec { label, alias: alias(id), conf, hops }))
+    Ok(Some(Spec { label, alias: alias(id), conf, hops, keys }))
 }
 
 impl Spec {
@@ -176,6 +186,9 @@ impl Spec {
             dir = std::env::temp_dir().join("omnix-ssh");
         }
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        for k in &self.keys {
+            crate::sshagent::write_public_key(k)?;
+        }
         let p = dir.join(format!("{}.conf", self.alias));
         std::fs::write(&p, &self.conf).map_err(|e| tf!("Impossibile scrivere {}: {e}", "Could not write {}: {e}", p.display()))?;
         Ok(crate::platform::short_path(&p).replace('\\', "/"))
@@ -184,6 +197,11 @@ impl Spec {
     /// Valore di `OMNIX_ASKPASS_HOPS`: una riga per salto (utente, host, alias, tipo, riferimento).
     pub fn hops_env(&self) -> String {
         self.hops.iter().map(|h| format!("{}\t{}\t{}\t{}\t{}", h.user, h.host, h.alias, h.kind, h.value)).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Chiavi SSH di 1Password usate dai salti.
+    pub fn agent_keys(&self) -> &[String] {
+        &self.keys
     }
 
     /// Almeno un salto ha una password salvata.
@@ -370,6 +388,30 @@ mod tests {
         // Anello: 1 -> 2 -> 1.
         store.gateways[0].via = 2;
         assert!(spec_for(&store, 2).is_err());
+    }
+
+    #[test]
+    fn onepassword_ssh_key_on_a_hop() {
+        let mut store = Store::default();
+        store.credentials.push(crate::creds::Credential {
+            id: 5,
+            name: "chiave".into(),
+            username: "ops".into(),
+            source: CredSource::OnePassword,
+            op_ref: "op://v/i".into(),
+            op_public_key: crate::sshagent::TEST_KEY.into(),
+            ..Default::default()
+        });
+        store.gateways.push(Gateway { id: 1, name: "bastion".into(), host: "b.example".into(), credential: 5, ..Default::default() });
+        let s = spec_for(&store, 1).unwrap().unwrap();
+        assert!(s.conf.contains("  User ops\n  IdentityFile \"") && s.conf.contains("  IdentitiesOnly yes\n  IdentityAgent \""), "{}", s.conf);
+        assert_eq!(s.agent_keys(), [crate::sshagent::TEST_KEY]);
+        // Niente password da leggere in 1Password.
+        assert!(!s.has_saved_passwords());
+        // Con un file di chiave indicato nel gateway vale quello.
+        store.gateways[0].identity_file = "C:/keys/id".into();
+        let s = spec_for(&store, 1).unwrap().unwrap();
+        assert!(s.conf.contains("IdentityFile \"C:/keys/id\"") && !s.conf.contains("IdentitiesOnly") && s.agent_keys().is_empty());
     }
 
     #[test]

@@ -39,7 +39,7 @@ fn check_name(name: &str) -> Result<String, String> {
 }
 
 const VC_MSG: (&str, &str) = (
-    "Le VM importate da vCenter restano nelle cartelle decise dalla sincronizzazione (Sorgenti vCenter › Raggruppa per).",
+    "Le VM sincronizzate restano nelle cartelle decise dalla sincronizzazione (Sorgenti vCenter e Proxmox › Raggruppa per).",
     "VMs imported from vCenter stay in the folders set by the sync (vCenter sources › Group by).",
 );
 
@@ -101,11 +101,7 @@ impl Store {
                 *f = re(&g);
             }
         }
-        for g in self.folders.keys().filter(|g| inside(path, g)).cloned().collect::<Vec<_>>() {
-            if let Some(st) = self.folders.remove(&g) {
-                self.folders.insert(re(&g), st);
-            }
-        }
+        crate::look::repath_styles(&mut self.folders, path, new_path);
         for g in self.order.keys().filter(|g| inside(path, g)).cloned().collect::<Vec<_>>() {
             if let Some(o) = self.order.remove(&g) {
                 self.order.insert(re(&g), o);
@@ -142,8 +138,8 @@ impl Store {
             new_path = new_root;
         } else if self.has_synced_in(&path) {
             return Err(t!(
-                "La cartella contiene VM di vCenter: il suo nome lo decide la sincronizzazione (Sorgenti vCenter › Raggruppa per).",
-                "The folder contains vCenter VMs: its name is set by the sync (vCenter sources › Group by)."
+                "La cartella contiene VM sincronizzate: il suo nome lo decide la sincronizzazione (Sorgenti vCenter e Proxmox › Raggruppa per).",
+                "The folder contains synced VMs: its name is set by the sync (vCenter and Proxmox sources › Group by)."
             )
             .into());
         }
@@ -173,8 +169,8 @@ impl Store {
         }
         if self.has_synced_in(&path) {
             return Err(tf!(
-                "La cartella contiene VM di vCenter: non si può spostare. {}",
-                "The folder contains vCenter VMs and can't be moved. {}",
+                "La cartella contiene VM sincronizzate: non si può spostare. {}",
+                "The folder contains synced VMs and can't be moved. {}",
                 t!(VC_MSG.0, VC_MSG.1)
             ));
         }
@@ -224,14 +220,7 @@ impl Store {
                     }
                 }
                 self.folder_list = list;
-                for g in self.folders.keys().filter(|g| inside(&path, g)).cloned().collect::<Vec<_>>() {
-                    if let Some(st) = self.folders.remove(&g) {
-                        let ng = re(&g);
-                        if g != path && !ng.is_empty() {
-                            self.folders.entry(ng).or_insert(st);
-                        }
-                    }
-                }
+                crate::look::lift_styles(&mut self.folders, &path);
                 for g in self.order.keys().filter(|g| inside(&path, g)).cloned().collect::<Vec<_>>() {
                     if let Some(o) = self.order.remove(&g) {
                         if g != path {

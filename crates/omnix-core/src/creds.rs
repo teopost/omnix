@@ -34,6 +34,9 @@ pub struct Credential {
     pub op_ref: String,
     /// Descrizione leggibile dell'elemento 1Password ("Vault › Titolo").
     pub op_label: String,
+    /// Elemento «Chiave SSH»: la chiave pubblica (vedi `sshagent`). Vuoto = utente e password.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub op_public_key: String,
     /// 1Password: Some(Desktop) = sempre l'app (Windows Hello); altrimenti la modalità attiva
     /// in Impostazioni › 1Password.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +80,20 @@ impl Credential {
         field_ref(&self.op_ref, "password")
     }
 
+    /// Il profilo è una chiave SSH di 1Password: niente password, firma l'agent dell'app.
+    pub fn is_ssh_key(&self) -> bool {
+        self.source == CredSource::OnePassword && !self.op_public_key.trim().is_empty()
+    }
+
+    /// Se il profilo è una chiave SSH, prepara la connessione SSH perché la usi. Da chiamare su
+    /// una copia della connessione, prima di costruire la riga di comando.
+    pub fn prepare_ssh(&self, conn: &mut crate::store::Connection) -> Result<(), String> {
+        if self.is_ssh_key() && conn.protocol == crate::store::Protocol::Ssh {
+            crate::sshagent::use_key(conn, &self.op_public_key)?;
+        }
+        Ok(())
+    }
+
     /// Il profilo chiede sempre l'app 1Password, qualunque sia la modalità attiva.
     pub fn op_app(&self) -> bool {
         self.op_access == Some(crate::onepass::OpMode::Desktop)
@@ -98,7 +115,8 @@ impl Credential {
         if !self.username.trim().is_empty() {
             return Some(self.username.clone());
         }
-        if self.source != CredSource::OnePassword {
+        // Una chiave SSH non ha un utente suo.
+        if self.source != CredSource::OnePassword || self.is_ssh_key() {
             return None;
         }
         let r = self.op_ref.trim().trim_start_matches("op://").trim_end_matches('/');
@@ -115,8 +133,18 @@ impl Credential {
     }
 
     /// Utente come mostrato all'utente, es. "CONTOSO\\admin" o "CONTOSO\\(da 1Password)".
+    /// Come `user_label`, ma per una chiave SSH senza utente mostra quello della connessione.
+    pub fn user_label_for(&self, conn: &crate::store::Connection) -> String {
+        if self.is_ssh_key() && self.username.is_empty() && !conn.username.is_empty() {
+            return conn.username.clone();
+        }
+        self.user_label()
+    }
+
     pub fn user_label(&self) -> String {
-        let user = if self.username.is_empty() && self.source == CredSource::OnePassword {
+        let user = if self.username.is_empty() && self.is_ssh_key() {
+            t!("(utente della connessione)", "(username of the connection)").to_string()
+        } else if self.username.is_empty() && self.source == CredSource::OnePassword {
             t!("(dall'elemento 1Password)", "(from the 1Password item)").to_string()
         } else if self.username.is_empty() {
             "-".to_string()
@@ -141,6 +169,8 @@ impl Credential {
             }
             CredSource::OnePassword => {
                 let via = match self.access() {
+                    // La chiave la usa sempre l'agent dell'app.
+                    _ if self.is_ssh_key() => t!("  ·  chiave SSH", "  ·  SSH key").to_string(),
                     crate::onepass::OpMode::Desktop => String::new(),
                     m => format!("  ·  {}", m.label()),
                 };
@@ -154,7 +184,9 @@ impl Credential {
     }
 
     pub fn summary(&self) -> String {
-        let user = if self.username.is_empty() {
+        let user = if self.username.is_empty() && self.is_ssh_key() {
+            t!("chiave SSH", "SSH key").to_string()
+        } else if self.username.is_empty() {
             t!("utente da 1Password", "username from 1Password").to_string()
         } else if self.domain.is_empty() {
             self.username.clone()
@@ -184,6 +216,8 @@ impl Credential {
                     r.password = crate::platform::secrets::cred_read_checked(&self.target())?;
                 }
             }
+            // Chiave SSH: l'utente è quello del profilo (o della connessione), non c'è password.
+            CredSource::OnePassword if self.is_ssh_key() => {}
             CredSource::OnePassword if !need_password && self.quick_username().is_some() => {
                 // Solo l'utente, già noto: nessuna chiamata a 1Password.
                 r.username = self.quick_username().unwrap_or_default();

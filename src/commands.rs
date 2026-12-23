@@ -175,6 +175,11 @@ pub fn run_remote(notify: HWND, job: RemoteJob) {
             conn.protocol = Protocol::Ssh;
             conn.port = 0;
         }
+        if let Some(Err(e)) = cred.as_ref().map(|cr| cr.prepare_ssh(&mut conn)) {
+            out.error = Some(e);
+            post(notify, out);
+            return;
+        }
         let askpass = askpass_for(&conn, cred.as_ref());
         let command = expand(&conn, &cmd.template);
         out.command = command.clone();
@@ -217,6 +222,8 @@ pub fn run_remote(notify: HWND, job: RemoteJob) {
 /// Da dove ssh prende la password (come per l'apertura della sessione SSH).
 pub fn askpass_for(c: &Connection, cred: Option<&Credential>) -> AskPass {
     match cred {
+        // Chiave SSH: firma l'agent di 1Password, non c'è password da leggere.
+        Some(cr) if cr.is_ssh_key() => AskPass::None,
         Some(cr) if cr.source == CredSource::OnePassword => AskPass::Op(cr.askpass_op_ref()),
         Some(cr) if cr.local_password().is_some() => AskPass::Target(cr.target()),
         Some(_) => AskPass::None,

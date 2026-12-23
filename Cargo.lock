@@ -2502,7 +2502,7 @@ dependencies = [
 
 [[package]]
 name = "omnix"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "alacritty_terminal",
  "miniz_oxide 0.8.9",
@@ -2517,7 +2517,7 @@ dependencies = [
 
 [[package]]
 name = "omnix-core"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "aes 0.8.4",
  "des 0.8.1",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "omnix-ffi"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "ironrdp",
  "ironrdp-cliprdr",

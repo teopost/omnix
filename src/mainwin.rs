@@ -150,6 +150,7 @@ const NAV_AUTO_HIDE_W: f32 = 820.0;
 const M_VCENTER: u16 = 1502;
 const M_SYNC: u16 = 1503;
 const M_ADD_VC: u16 = 1504;
+const M_ADD_PVE: u16 = 1505;
 
 /// Credenziali risolte in background (1Password): lParam = Box<CredJob>.
 const WM_CRED_DONE: u32 = WM_APP + 201;
@@ -222,6 +223,17 @@ const M_QF_MENU: u16 = 2949;
 const M_QF: u16 = 2950;
 const M_QF_CLEAR: u16 = 2980;
 const M_QF_HELP: u16 = 2981;
+/// Cartella radice di un vCenter › Raggruppa per: M_VC_GROUP + indice in `GroupBy::ALL`.
+const M_VC_GROUP: u16 = 2990;
+/// Connessione › Vai a: credenziale, gateway SSH, posizione nella sua cartella (dai Preferiti).
+const M_GO_CRED: u16 = 2985;
+const M_GO_GW: u16 = 2986;
+const M_GO_CONN: u16 = 2987;
+/// Scheda RDP › Risoluzione: automatica, M_RES + 1 + indice in `rdpview::RESOLUTIONS`.
+const M_RES: u16 = 3000;
+const M_RES_CUSTOM: u16 = 3019;
+/// Scheda RDP › Scala: automatica, M_SCALE + 1 + indice in `rdpview::SCALES`.
+const M_SCALE: u16 = 3020;
 const M_CMD_WOL: u16 = 1971;
 const M_CMDS: u16 = 1972;
 const M_NEW_LOCAL: u16 = 1973;
@@ -882,7 +894,8 @@ fn menu_glyph(id: u16) -> Option<char> {
         M_NEW_VNC => glyph::VNC,
         M_NEW_LOCAL => glyph::LOCAL_TERM,
         M_VNC_CAD | M_TABS_CAD => glyph::KEY,
-        M_ADD_VC => glyph::CLOUD,
+        M_ADD_VC => glyph::VMWARE,
+        M_ADD_PVE => glyph::PROXMOX,
         M_IMPORT | M_IMPORT_RDM => glyph::IMPORT,
         M_RECONNECT | M_TABS_RECONNECT => glyph::REFRESH,
         M_TMUX_KILL => glyph::DELETE,
@@ -1055,6 +1068,16 @@ fn parse_filter(s: &str) -> Vec<FilterTerm> {
         .collect()
 }
 
+/// Nuovo percorso della cartella `path` spostata dentro `target` ("" = primo livello). None se
+/// è già lì o se finirebbe dentro se stessa.
+fn moved_folder(path: &str, target: &str) -> Option<String> {
+    if target == parent_folder(path) || target == path || target.starts_with(&format!("{path}/")) {
+        return None;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Some(if target.is_empty() { name.to_string() } else { format!("{target}/{name}") })
+}
+
 fn norm_group(g: &str) -> String {
     g.split('/').map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("/")
 }
@@ -1080,17 +1103,38 @@ impl App {
 
     /// Colore della cartella o della più vicina cartella superiore che ne ha uno.
     fn folder_color(&self, path: &str) -> Option<u32> {
-        let mut p = norm_group(path);
-        loop {
-            if let Some(c) = self.store.folders.get(&p).and_then(|s| crate::look::color(&s.color)) {
-                return Some(c);
-            }
-            match p.rsplit_once('/') {
-                Some((a, _)) => p = a.to_string(),
-                None if !p.is_empty() => p = String::new(),
-                None => return None,
-            }
+        crate::look::folder_color(&self.store.folders, &norm_group(path))
+    }
+
+    /// Per una cartella (di connessioni, credenziali o spazi di lavoro): gli stili della sua
+    /// sezione e il percorso. None per le altre voci.
+    fn folder_styles<'a>(&'a self, key: &'a Key) -> Option<(&'a crate::look::FolderStyles, &'a str)> {
+        match key {
+            Key::Folder(p) => Some((&self.store.folders, p)),
+            Key::CredFolder(p) => Some((&self.store.cred_styles, p)),
+            Key::WorkFolder(p) => Some((&self.store.ws_styles, p)),
+            _ => None,
         }
+    }
+
+    /// Stili delle cartelle di una sezione, da modificare.
+    fn styles_mut(&mut self, sec: Option<Sec>) -> &mut crate::look::FolderStyles {
+        match sec {
+            None => &mut self.store.folders,
+            Some(Sec::Cred) => &mut self.store.cred_styles,
+            Some(Sec::Ws) => &mut self.store.ws_styles,
+        }
+    }
+
+    /// Colore che un profilo o uno spazio di lavoro eredita dalla sua cartella.
+    fn item_color(&self, key: &Key) -> Option<u32> {
+        let (styles, key) = match key {
+            Key::Cred(_) => (&self.store.cred_styles, key.clone()),
+            Key::Work(id) | Key::FavWork(id) => (&self.store.ws_styles, Key::Work(*id)),
+            _ => return None,
+        };
+        let folder = self.item_folder(&key).filter(|f| !f.is_empty())?;
+        crate::look::folder_color(styles, &folder)
     }
 
     /// Colore: quello della connessione, poi quello di una regola, poi quello della cartella.
@@ -2224,6 +2268,65 @@ impl App {
         }
     }
 
+    /// Sposta la selezione dell'albero su una connessione, una credenziale o un gateway, aprendo
+    /// sezione e cartelle che lo contengono. Una ricerca attiva si azzera: potrebbe nasconderlo.
+    fn go_to(&mut self, key: Key) {
+        self.multi_cred.clear();
+        if !get_text(self.search).trim().is_empty() {
+            set_text(self.search, "");
+        }
+        match key {
+            Key::Cred(id) => {
+                let folder = self.store.credential(id).map(|c| c.folder.clone()).unwrap_or_default();
+                self.reveal_in(Sec::Cred, key, &folder);
+                return;
+            }
+            Key::Gw(_) => {
+                self.collapsed.remove(GW_SECTION);
+            }
+            Key::Conn(id) => {
+                self.collapsed.remove(CONN_SECTION);
+                let g = self.store.get(id).map(|c| norm_group(&c.group)).unwrap_or_default();
+                let mut acc = String::new();
+                for part in g.split('/').filter(|p| !p.is_empty()) {
+                    if !acc.is_empty() {
+                        acc.push('/');
+                    }
+                    acc.push_str(part);
+                    self.collapsed.remove(&acc);
+                }
+            }
+            _ => {}
+        }
+        self.multi.clear();
+        self.sel = Some(key);
+        self.dash_scroll = 0.0;
+        self.rebuild_rows();
+        if let Some(i) = self.sel_index() {
+            self.ensure_visible(i);
+        }
+    }
+
+    /// Profilo di credenziali usato dalla connessione selezionata (scelto a mano o dato da una
+    /// regola); None se non ne ha uno o se usa un elemento 1Password collegato.
+    fn linked_cred(&self) -> Option<&Credential> {
+        let c = self.store.get(self.selected_conn()?)?;
+        if !c.protocol.is_remote() || c.op_link.is_some() {
+            return None;
+        }
+        let id = if c.credential_manual { c.credential } else { self.store.effective_credential(c).0 };
+        self.store.credential(id)
+    }
+
+    /// Gateway SSH della connessione selezionata.
+    fn linked_gw(&self) -> Option<&crate::store::Gateway> {
+        let c = self.store.get(self.selected_conn()?)?;
+        if !c.protocol.is_remote() {
+            return None;
+        }
+        self.store.gateway(c.ssh_gateway)
+    }
+
     /// Nuova cartella dentro quella corrente della sezione (resta anche vuota).
     fn sec_new_folder(&mut self, sec: Sec) {
         let parent = self.selected_sec_folder(sec);
@@ -2261,6 +2364,14 @@ impl App {
             self.set_status(&tf!("Esiste già una cartella «{name}».", "A folder named \"{name}\" already exists."), pal().warn);
             return;
         }
+        self.sec_repath(sec, &path, &new_path);
+        self.save();
+        self.reveal_in(sec, sec.folder(new_path), &parent);
+    }
+
+    /// Cambia il percorso di una cartella della sezione in tutto ciò che contiene: voci,
+    /// sottocartelle e stato aperto/chiuso.
+    fn sec_repath(&mut self, sec: Sec, path: &str, new_path: &str) {
         let inside = |g: &str| g == path || g.starts_with(&format!("{path}/"));
         let re = |g: &str| format!("{new_path}{}", &g[path.len()..]);
         {
@@ -2278,13 +2389,39 @@ impl App {
                 }
             }
         }
+        crate::look::repath_styles(self.styles_mut(Some(sec)), path, new_path);
         let pre = sec.folder_key("");
         for k in self.collapsed.iter().filter(|k| k.strip_prefix(&pre).is_some_and(|g| inside(g))).cloned().collect::<Vec<_>>() {
             self.collapsed.remove(&k);
             self.collapsed.insert(sec.folder_key(&re(&k[pre.len()..])));
         }
+    }
+
+    /// Sposta una cartella della sezione, con tutto il contenuto, dentro `target` ("" = primo
+    /// livello della sezione).
+    fn sec_move_folder(&mut self, sec: Sec, path: &str, target: &str) {
+        let Some(new_path) = moved_folder(path, target) else { return };
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        if self.sec_folder_exists(sec, &new_path) {
+            self.set_status(&tf!("Nella destinazione esiste già una cartella «{name}».", "The destination already has a folder named \"{name}\"."), pal().warn);
+            return;
+        }
+        // La cartella di partenza resta anche se era lì solo per quella che si sposta.
+        let old_parent = parent_folder(path).to_string();
+        if !old_parent.is_empty() && !self.sec_manual(sec).iter().any(|f| f.trim_matches('/') == old_parent) {
+            self.sec_folders_mut(sec).1.push(old_parent);
+        }
+        self.sec_repath(sec, path, &new_path);
         self.save();
-        self.reveal_in(sec, sec.folder(new_path), &parent);
+        self.set_status(
+            &if target.is_empty() {
+                tf!("Cartella «{name}» spostata al primo livello.", "Folder \"{name}\" moved to the top level.")
+            } else {
+                tf!("Cartella «{name}» spostata in «{}».", "Folder \"{name}\" moved to \"{}\".", target.replace('/', " › "))
+            },
+            pal().ok,
+        );
+        self.reveal_in(sec, sec.folder(new_path), target);
     }
 
     /// Elimina la cartella: le voci e le sottocartelle che contiene salgono di un livello.
@@ -2341,6 +2478,7 @@ impl App {
             }
             *manual = list;
         }
+        crate::look::lift_styles(self.styles_mut(Some(sec)), &path);
         self.save();
         self.set_status(&tf!("Cartella «{name}» eliminata.", "Folder \"{name}\" deleted."), pal().ok);
         if parent.is_empty() {
@@ -2895,7 +3033,8 @@ impl App {
                             Key::Cred(cid) => (if self.store.credential(cid).is_some_and(|cr| cr.source == CredSource::OnePassword) { glyph::ONEPASSWORD } else { glyph::KEY }, c.text_dim),
                             _ => (glyph::NETWORK, c.ssh),
                         };
-                        p.icon(g, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, gcol);
+                        let icol = self.item_color(&row.key);
+                        p.icon(g, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, icol.unwrap_or(gcol));
                         let mut right = rr.right() - 8.0;
                         // Connessioni che la usano: in arancio se nessuna (candidata da eliminare).
                         let cnt = row.count.to_string();
@@ -2910,12 +3049,13 @@ impl App {
                         if sw > 0.0 && x0 + lw + 12.0 + sw < right {
                             p.text(&row.sub, R::new(right - sw, y, sw, rr.h), Font::Small, c.text_faint, Align::Right);
                         }
-                        p.text(&row.label, R::new(x0, y, right - x0, rr.h), Font::Body, c.text, Align::Left);
+                        p.text(&row.label, R::new(x0, y, right - x0, rr.h), Font::Body, icol.unwrap_or(c.text), Align::Left);
                     }
                     Key::Work(wid) | Key::FavWork(wid) => {
                         let wid = *wid;
                         let g = if wid == LAST_WS { glyph::HISTORY } else { glyph::GRID };
-                        p.icon(g, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, c.accent);
+                        let icol = self.item_color(&row.key);
+                        p.icon(g, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, icol.unwrap_or(c.accent));
                         let mut right = rr.right() - 8.0;
                         if hovered {
                             // Al passaggio del mouse: pulsante per aprire tutto lo spazio di lavoro.
@@ -2935,29 +3075,15 @@ impl App {
                             right -= cw + 8.0;
                         }
                         let x0 = indent + 42.0;
-                        p.text(&row.label, R::new(x0, y, right - x0, rr.h), Font::Body, c.text, Align::Left);
+                        p.text(&row.label, R::new(x0, y, right - x0, rr.h), Font::Body, icol.unwrap_or(c.text), Align::Left);
                     }
-                    Key::CredFolder(_) | Key::WorkFolder(_) => {
+                    Key::Folder(_) | Key::CredFolder(_) | Key::WorkFolder(_) => {
                         let ch = R::new(indent, y, 16.0, rr.h);
                         p.icon(if row.expanded { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }, ch, Font::IconSmall, c.text_dim);
                         self.hit_in(ch, list, Act::Chevron(i));
-                        p.icon(if row.expanded { glyph::FOLDER_OPEN } else { glyph::FOLDER }, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, c.folder);
-                        let cnt = row.count.to_string();
-                        let cw = crate::gfx::measure(&cnt, Font::Small) + 12.0;
-                        p.text(&row.label, R::new(indent + 42.0, y, rr.right() - indent - 48.0 - cw, rr.h), Font::BodyBold, c.text, Align::Left);
-                        p.round(R::new(rr.right() - cw - 6.0, y + 7.0, cw, rr.h - 14.0), 7.0, c.hover);
-                        p.text(&cnt, R::new(rr.right() - cw - 6.0, y, cw, rr.h), Font::Small, c.text_dim, Align::Center);
-                    }
-                    Key::Folder(_) => {
-                        let ch = R::new(indent, y, 16.0, rr.h);
-                        p.icon(if row.expanded { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT }, ch, Font::IconSmall, c.text_dim);
-                        self.hit_in(ch, list, Act::Chevron(i));
-                        let path = match &row.key {
-                            Key::Folder(p) => p.as_str(),
-                            _ => "",
-                        };
-                        let fcol = self.folder_color(path);
-                        let fglyph = self.store.folders.get(path).and_then(|s| crate::look::icon(&s.icon));
+                        let st = self.folder_styles(&row.key);
+                        let fcol = st.and_then(|(styles, path)| crate::look::folder_color(styles, path));
+                        let fglyph = st.and_then(|(styles, path)| styles.get(path)).and_then(|s| crate::look::icon(&s.icon));
                         let g = fglyph.unwrap_or(if row.expanded { glyph::FOLDER_OPEN } else { glyph::FOLDER });
                         p.icon(g, R::new(indent + 16.0, y, 22.0, rr.h), Font::Icon, fcol.unwrap_or(c.folder));
                         let cnt = row.count.to_string();
@@ -3170,7 +3296,7 @@ impl App {
             p.text(msg, R::new(r.x + 28.0, r.y, r.w - rw - 36.0, r.h), Font::Small, c.text_dim, Align::Left);
         } else if !self.syncing.is_empty() {
             p.circle(r.x + 16.0, r.y + r.h / 2.0, 4.0, c.warn);
-            p.text(t!("Sincronizzazione vCenter in corso…", "Syncing vCenter…"), R::new(r.x + 28.0, r.y, r.w - rw - 36.0, r.h), Font::Small, c.text_dim, Align::Left);
+            p.text(t!("Sincronizzazione delle VM in corso…", "Syncing VMs…"), R::new(r.x + 28.0, r.y, r.w - rw - 36.0, r.h), Font::Small, c.text_dim, Align::Left);
         } else {
             p.text(t!("Pronto", "Ready"), R::new(r.x + 14.0, r.y, 200.0, r.h), Font::Small, c.text_dim, Align::Left);
         }
@@ -3443,7 +3569,7 @@ impl App {
                 Some(cr) => {
                     let how = if origin.is_empty() { String::new() } else { format!("  ({origin})") };
                     rows.push((glyph::KEY, t!("Credenziale", "Credential").into(), format!("{}{how}", cr.name)));
-                    rows.push((glyph::PERSON, t!("Utente", "User").into(), cr.user_label()));
+                    rows.push((glyph::PERSON, t!("Utente", "User").into(), cr.user_label_for(conn)));
                     rows.push((glyph::KEY, t!("Origine", "Source").into(), cr.source_label()));
                 }
                 None => {
@@ -3474,12 +3600,19 @@ impl App {
                     opts.push(t!("dischi locali", "local drives"));
                 }
                 rows.push((glyph::MONITOR, t!("Opzioni", "Options").into(), if opts.is_empty() { "-".into() } else { opts.join(", ") }));
+                if !conn.rdp_view.is_default() {
+                    let mut v = conn.rdp_view.resolution_text();
+                    if conn.rdp_view.scale != 0 {
+                        v.push_str(&tf!("  ·  scala {}%", "  ·  scale {}%", conn.rdp_view.scale));
+                    }
+                    rows.push((glyph::FULLSCREEN, t!("Risoluzione", "Resolution").into(), v));
+                }
                 if !conn.start_program.is_empty() {
                     rows.push((glyph::PLAY, t!("Programma all'avvio", "Start program").into(), conn.start_program.clone()));
                 }
             }
             Protocol::Ssh => {
-                rows.push((glyph::KEY, t!("Chiave privata", "Private key").into(), if conn.identity_file.is_empty() { t!("Predefinita / ssh-agent", "Default / ssh-agent").into() } else { conn.identity_file.clone() }));
+                rows.push((glyph::KEY, t!("Chiave privata", "Private key").into(), if let Some(cr) = self.cred_for(conn).0.filter(|cr| cr.is_ssh_key()) { tf!("1Password  ·  {}", "1Password  ·  {}", cr.op_label) } else if conn.identity_file.is_empty() { t!("Predefinita / ssh-agent", "Default / ssh-agent").into() } else { conn.identity_file.clone() }));
                 let cmd = match crate::gateway::spec_for(&self.store, conn.ssh_gateway) {
                     Ok(Some(g)) if conn.launcher == crate::store::Launcher::Ssh => crate::term::ssh_command_line_via(conn, t!("<config Omnix>", "<Omnix config>"), &g.alias),
                     _ => ssh_command_line(conn),
@@ -3599,7 +3732,7 @@ impl App {
         // Altri usi: accesso API di vCenter, gateway SSH.
         let mut other: Vec<(char, String, String)> = Vec::new();
         for v in self.store.vcenters.iter().filter(|v| v.credential == id) {
-            other.push((glyph::CLOUD, "vCenter".into(), tf!("{}  (accesso API per la sincronizzazione)", "{}  (API access for the sync)", v.name)));
+            other.push((glyph::CLOUD, v.kind.label().into(), tf!("{}  (accesso API per la sincronizzazione)", "{}  (API access for the sync)", v.name)));
         }
         for g in self.store.gateways.iter().filter(|g| g.credential == id) {
             other.push((glyph::NETWORK, t!("Gateway SSH", "SSH gateway").into(), format!("{}  ({})", g.name, g.address())));
@@ -4068,7 +4201,7 @@ impl App {
             return String::new();
         }
         if let Some(cr) = self.cred_for(c).0 {
-            return cr.user_label();
+            return cr.user_label_for(c);
         }
         match (c.domain.is_empty(), c.username.is_empty()) {
             (_, true) => String::new(),
@@ -4545,6 +4678,16 @@ impl App {
                     Key::Works => target_sec = Some(String::new()),
                     _ => {}
                 },
+                // Cartella di Credenziali o Spazi di lavoro: dentro un'altra cartella della sezione
+                // (anche passando da una voce che contiene) o sull'intestazione (primo livello).
+                Key::CredFolder(path) | Key::WorkFolder(path) if Sec::of(&rk) == Sec::of(&key) => {
+                    target_sec = match &rk {
+                        Key::CredFolder(p) | Key::WorkFolder(p) => Some(p.clone()),
+                        Key::Creds | Key::Works => Some(String::new()),
+                        _ => self.item_folder(&rk),
+                    }
+                    .filter(|t| moved_folder(path, t).is_some());
+                }
                 Key::Conn(_) | Key::Folder(_) => {
                     place = match &rk {
                         Key::Conn(_) => Some(half(i)),
@@ -4598,6 +4741,11 @@ impl App {
             }
             if let (Key::Cred(_) | Key::Work(_), Some(f)) = (&d.key, &d.target_sec) {
                 self.sec_move(&d.key, f);
+                self.invalidate();
+                return;
+            }
+            if let (Key::CredFolder(p) | Key::WorkFolder(p), Some(f), Some(sec)) = (&d.key, &d.target_sec, Sec::of(&d.key)) {
+                self.sec_move_folder(sec, p, f);
                 self.invalidate();
                 return;
             }
@@ -4734,8 +4882,8 @@ impl App {
                 if synced > 0 {
                     self.set_status(
                         &tf!(
-                            "{synced} VM di vCenter restano nella loro cartella (la decide la sincronizzazione): dentro la cartella puoi solo cambiarne l'ordine.",
-                            "{synced} vCenter VMs stay in their folder (set by the sync): inside the folder you can only change their order."
+                            "{synced} VM sincronizzate restano nella loro cartella (la decide la sincronizzazione): dentro la cartella puoi solo cambiarne l'ordine.",
+                            "{synced} synced VMs stay in their folder (set by the sync): inside the folder you can only change their order."
                         ),
                         pal().warn,
                     );
@@ -4841,8 +4989,8 @@ impl App {
     fn move_to_folder(&mut self, key: &Key, target: &str) {
         let shown = if target.is_empty() { t!("radice", "root").to_string() } else { target.replace('/', " › ") };
         let vc_msg = t!(
-            "Le VM importate da vCenter restano nelle cartelle decise dalla sincronizzazione (Sorgenti vCenter › Raggruppa per).",
-            "VMs imported from vCenter stay in the folders set by the sync (vCenter sources › Group by)."
+            "Le VM sincronizzate restano nelle cartelle decise dalla sincronizzazione (Sorgenti vCenter e Proxmox › Raggruppa per).",
+            "Synced VMs stay in the folders set by the sync (vCenter and Proxmox sources › Group by)."
         );
         match key {
             Key::Conn(id) => {
@@ -4949,12 +5097,12 @@ impl App {
             }
         }
         let g = match d.key {
-            Key::Folder(_) => glyph::FOLDER,
+            Key::Folder(_) | Key::CredFolder(_) | Key::WorkFolder(_) => glyph::FOLDER,
             Key::Conn(id) => self.store.get(id).map(|c| proto_glyph(c.protocol)).unwrap_or(glyph::FOLDER),
             Key::Favs | Key::Fav(_) => GLYPH_STAR,
-            Key::Works | Key::Work(_) | Key::FavWork(_) | Key::WorkFolder(_) => glyph::GRID,
+            Key::Works | Key::Work(_) | Key::FavWork(_) => glyph::GRID,
             Key::Conns => glyph::GLOBE,
-            Key::Creds | Key::Cred(_) | Key::CredFolder(_) => glyph::KEY,
+            Key::Creds | Key::Cred(_) => glyph::KEY,
             Key::Gws | Key::Gw(_) => glyph::NETWORK,
         };
         let tw = crate::gfx::measure(&d.label, Font::Body).min(260.0);
@@ -5155,7 +5303,7 @@ impl App {
                         Key::Gws => self.toggle_folder(GW_SECTION),
                         Key::Gw(id) => self.gw_edit(id),
                     }
-                } else if matches!(key, Key::Conn(_) | Key::Folder(_) | Key::Cred(_) | Key::Gw(_) | Key::Fav(_) | Key::FavWork(_)) || matches!(key, Key::Work(w) if w != LAST_WS) {
+                } else if matches!(key, Key::Conn(_) | Key::Folder(_) | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gw(_) | Key::Fav(_) | Key::FavWork(_)) || matches!(key, Key::Work(w) if w != LAST_WS) {
                     // Possibile inizio di un trascinamento.
                     let label = match key {
                         Key::Conn(id) if keep_multi && self.multi.contains(&id) => tf!("{} connessioni", "{} connections", self.multi.len()),
@@ -5223,26 +5371,7 @@ impl App {
                 set_text(self.ffilter, "");
                 let _ = SetFocus(Some(self.ffilter));
             },
-            Act::GoConn(id) => {
-                self.multi.clear();
-                self.sel = Some(Key::Conn(id));
-                self.dash_scroll = 0.0;
-                // La cartella della connessione va aperta per mostrarla.
-                let g = self.store.get(id).map(|c| norm_group(&c.group)).unwrap_or_default();
-                let mut acc = String::new();
-                for part in g.split('/').filter(|p| !p.is_empty()) {
-                    if !acc.is_empty() {
-                        acc.push('/');
-                    }
-                    acc.push_str(part);
-                    self.collapsed.remove(&acc);
-                }
-                self.collapsed.remove(CONN_SECTION);
-                self.rebuild_rows();
-                if let Some(i) = self.sel_index() {
-                    self.ensure_visible(i);
-                }
-            }
+            Act::GoConn(id) => self.go_to(Key::Conn(id)),
             Act::ExportTable(i) => {
                 let t = self.copy_tables.borrow().get(i).cloned();
                 if let Some(t) = t {
@@ -5520,6 +5649,7 @@ impl App {
             (0, "", true, false),
             (M_GW_NEW, t!("Nuovo gateway SSH…", "New SSH gateway…"), true, false),
             (M_ADD_VC, t!("Aggiungi vCenter…", "Add vCenter…"), true, false),
+            (M_ADD_PVE, t!("Aggiungi Proxmox…", "Add Proxmox…"), true, false),
             (M_IMPORT_RDM, t!("Importa da Remote Desktop Manager…", "Import from Remote Desktop Manager…"), true, false),
             (M_IMPORT, t!("Importa da CSV…", "Import from CSV…"), true, false),
         ]);
@@ -5545,8 +5675,8 @@ impl App {
             (M_ONEPASS, "1Password…", true, false),
             (M_RULES, t!("Regole…", "Rules…"), true, false),
             (M_CMDS, t!("Comandi…", "Commands…"), true, false),
-            (M_VCENTER, t!("Sorgenti vCenter…", "vCenter sources…"), true, false),
-            (M_SYNC, t!("Sincronizza vCenter ora", "Sync vCenter now"), !self.store.vcenters.is_empty() && self.syncing.is_empty(), false),
+            (M_VCENTER, t!("Sorgenti vCenter e Proxmox…", "vCenter and Proxmox sources…"), true, false),
+            (M_SYNC, t!("Sincronizza vCenter e Proxmox ora", "Sync vCenter and Proxmox now"), !self.store.vcenters.is_empty() && self.syncing.is_empty(), false),
         ])
     }
 
@@ -5586,14 +5716,18 @@ impl App {
         let Some(sel) = self.sel.clone() else { return };
         let sel = if self.is_multi() { Key::Conn(self.selected_ids()[0]) } else { sel };
         let (cur_color, cur_icon, inherited, default_glyph) = match &sel {
-            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws | Key::Gw(_) => return,
+            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::Gws | Key::Gw(_) => return,
             Key::Conn(id) | Key::Fav(id) => {
                 let Some(c) = self.store.get(*id) else { return };
                 (c.color.clone(), c.icon.clone(), self.folder_color(&c.group), proto_glyph(c.protocol))
             }
-            Key::Folder(p) => {
-                let st = self.store.folders.get(p).cloned().unwrap_or_default();
-                (st.color, st.icon, self.folder_color(parent_folder(p)), glyph::FOLDER)
+            Key::Folder(_) | Key::CredFolder(_) | Key::WorkFolder(_) => {
+                let Some((styles, p)) = self.folder_styles(&sel) else { return };
+                let st = styles.get(p).cloned().unwrap_or_default();
+                // Una cartella di primo livello non eredita nulla.
+                let up = parent_folder(p);
+                let above = if up.is_empty() && !matches!(sel, Key::Folder(_)) { None } else { crate::look::folder_color(styles, up) };
+                (st.color, st.icon, above, glyph::FOLDER)
             }
         };
         let mut items = Vec::new();
@@ -5625,7 +5759,7 @@ impl App {
             n => ICONS.get(n as usize - 10).map(|c| c.key.to_string()).unwrap_or_default(),
         };
         match &sel {
-            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::CredFolder(_) | Key::WorkFolder(_) | Key::Gws | Key::Gw(_) => {}
+            Key::Favs | Key::Works | Key::Work(_) | Key::FavWork(_) | Key::Conns | Key::Creds | Key::Cred(_) | Key::Gws | Key::Gw(_) => {}
             Key::Conn(_) | Key::Fav(_) => {
                 for id in self.selected_ids() {
                     if let Some(c) = self.store.connections.iter_mut().find(|c| c.id == id) {
@@ -5637,15 +5771,16 @@ impl App {
                     }
                 }
             }
-            Key::Folder(p) => {
-                let st = self.store.folders.entry(p.clone()).or_default();
+            Key::Folder(p) | Key::CredFolder(p) | Key::WorkFolder(p) => {
+                let styles = self.styles_mut(Sec::of(&sel));
+                let st = styles.entry(p.clone()).or_default();
                 if color {
                     st.color = value;
                 } else {
                     st.icon = value;
                 }
                 if st.is_empty() {
-                    self.store.folders.remove(p);
+                    styles.remove(p);
                 }
             }
         }
@@ -5758,6 +5893,9 @@ impl App {
                     (0, "", true, false),
                     (M_CRED_FOLDER_RENAME, t!("Rinomina cartella…\tF2", "Rename folder…\tF2"), true, false),
                     (M_CRED_FOLDER_DEL, t!("Elimina cartella\tCanc", "Delete folder\tDel"), true, false),
+                    (0, "", true, false),
+                    (M_COLOR, t!("Colore…", "Color…"), true, false),
+                    (M_ICON, t!("Icona…", "Icon…"), true, false),
                 ]);
                 return;
             }
@@ -5799,6 +5937,9 @@ impl App {
                     (0, "", true, false),
                     (M_CRED_FOLDER_RENAME, t!("Rinomina cartella…\tF2", "Rename folder…\tF2"), true, false),
                     (M_CRED_FOLDER_DEL, t!("Elimina cartella\tCanc", "Delete folder\tDel"), true, false),
+                    (0, "", true, false),
+                    (M_COLOR, t!("Colore…", "Color…"), true, false),
+                    (M_ICON, t!("Icona…", "Icon…"), true, false),
                 ]);
                 return;
             }
@@ -5865,6 +6006,20 @@ impl App {
             gl.push(Item::separator());
             gl.push(Item::new(M_GW_NEW, t!("Nuovo gateway SSH…", "New SSH gateway…"), true, false).with_glyph(glyph::NETWORK));
             items.push(Item::submenu(t!("Gateway SSH", "SSH gateway"), remote, gl).with_glyph(glyph::NETWORK));
+            // Vai a: gli elementi dell'albero collegati a questa connessione.
+            if one {
+                let mut go = Vec::new();
+                if let Some(cr) = self.linked_cred() {
+                    go.push(Item::new(M_GO_CRED, &tf!("Credenziale: {}", "Credential: {}", cr.name), true, false).with_glyph(glyph::KEY));
+                }
+                if let Some(g) = self.linked_gw() {
+                    go.push(Item::new(M_GO_GW, &tf!("Gateway SSH: {}", "SSH gateway: {}", g.name), true, false).with_glyph(glyph::NETWORK));
+                }
+                if matches!(self.sel, Some(Key::Fav(_))) {
+                    go.push(Item::new(M_GO_CONN, t!("Connessione nella sua cartella", "Connection in its folder"), true, false).with_glyph(glyph::FOLDER));
+                }
+                items.push(Item::submenu(t!("Vai a", "Go to"), !go.is_empty(), go).with_glyph(glyph::LINK));
+            }
         }
         {
             use crate::menu::Item;
@@ -5889,6 +6044,26 @@ impl App {
             };
             items.push(crate::menu::Item::separator());
             items.push(crate::menu::Item::new(M_SORT_ALPHA, t!("Ordina alfabeticamente", "Sort alphabetically"), self.store.order.contains_key(&path), false));
+        }
+        if let (Some(src), false) = (self.selected_vc_root(), multi) {
+            use crate::menu::Item;
+            use crate::vcenter::GroupBy;
+            let groups = GroupBy::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let label = match g {
+                        // Attributi ancora da scegliere: la voce apre le impostazioni della sorgente.
+                        GroupBy::Attribute if src.group_attrs.is_empty() => format!("{}…", g.label()),
+                        GroupBy::Attribute if src.kind == crate::vcenter::SourceKind::Proxmox => tf!("Attributo: {}", "Attribute: {}", src.group_attrs.join(" › ")),
+                        GroupBy::Attribute => format!("{}: {}", g.label(), src.group_attrs.join(" › ")),
+                        _ => g.label_for(src.kind).to_string(),
+                    };
+                    Item::new(M_VC_GROUP + i as u16, &label, true, *g == src.group_by)
+                })
+                .collect();
+            items.push(Item::separator());
+            items.push(Item::submenu(t!("Raggruppa per", "Group by"), true, groups).with_glyph(glyph::GRID));
         }
         let is_folder = matches!(self.sel, Some(Key::Folder(_)));
         items.extend(Self::menu_items(&[
@@ -6090,6 +6265,29 @@ impl App {
         items.push(Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), remote_tab, Self::copy_items(M_TAB_COPY)).with_glyph(glyph::COPY));
         let color_label = if multi { tf!("Colore di {n} schede", "Color of {n} tabs") } else { t!("Colore scheda", "Tab color").to_string() };
         items.push(Item::submenu(&color_label, n > 0, colors).with_glyph(glyph::PALETTE));
+        // Risoluzione e scala delle schede RDP selezionate (spunta: valore comune a tutte).
+        let views: Vec<crate::rdpview::RdpView> = sel.iter().filter(|&&i| matches!(self.sessions[i], Session::Rdp(_))).map(|&i| self.sessions[i].conn().rdp_view).collect();
+        if let Some(v0) = views.first() {
+            use crate::rdpview::{auto_resolution, auto_scale, resolution_label, RESOLUTIONS, SCALES};
+            let same_res = views.iter().all(|v| v.fixed() == v0.fixed());
+            let same_scale = views.iter().all(|v| v.scale == v0.scale);
+            let mut res = vec![Item::new(M_RES, auto_resolution(), true, same_res && v0.fixed().is_none()), Item::separator()];
+            let mut known = v0.fixed().is_none();
+            for (i, (w, h)) in RESOLUTIONS.iter().enumerate() {
+                let on = v0.fixed() == Some((*w as i32, *h as i32));
+                known |= on;
+                res.push(Item::new(M_RES + 1 + i as u16, &resolution_label(*w, *h), true, same_res && on));
+            }
+            res.push(Item::separator());
+            let custom = if same_res && !known { tf!("Personalizzata ({})…", "Custom ({})…", v0.resolution_text()) } else { t!("Personalizzata…", "Custom…").to_string() };
+            res.push(Item::new(M_RES_CUSTOM, &custom, true, same_res && !known));
+            items.push(Item::submenu(t!("Risoluzione", "Resolution"), true, res).with_glyph(glyph::MONITOR));
+            let mut sc = vec![Item::new(M_SCALE, auto_scale(), true, same_scale && v0.scale == 0), Item::separator()];
+            for (i, s) in SCALES.iter().enumerate() {
+                sc.push(Item::new(M_SCALE + 1 + i as u16, &format!("{s}%"), true, same_scale && v0.scale == *s));
+            }
+            items.push(Item::submenu(t!("Scala", "Scale"), true, sc).with_glyph(glyph::SEARCH));
+        }
         {
             let ids = self.tab_targets();
             let mut ws: Vec<Item> = self
@@ -6124,6 +6322,52 @@ impl App {
             items.push(Item::new(M_TMUX_KILL, &label, true, false).with_glyph(glyph::DELETE));
         }
         self.popup_items(items);
+    }
+
+    /// Cambia risoluzione o scala nelle schede RDP selezionate (solo in quelle schede).
+    fn set_tabs_view(&mut self, change: impl Fn(&mut crate::rdpview::RdpView)) {
+        let mut done = false;
+        for i in self.sel_tabs() {
+            if let Session::Rdp(r) = &mut self.sessions[i] {
+                let mut v = r.conn().rdp_view;
+                change(&mut v);
+                r.set_view(v);
+                done = true;
+            }
+        }
+        if done {
+            self.set_status(
+                t!(
+                    "Vale per questa scheda finché resta aperta: per renderlo definitivo usa Modifica › Opzioni della connessione.",
+                    "Applies to this tab while it stays open: to make it permanent use Edit › Options of the connection."
+                ),
+                pal().ok,
+            );
+        }
+    }
+
+    fn ask_tabs_resolution(&mut self) {
+        let cur = self.sel_tabs().into_iter().find_map(|i| match &self.sessions[i] {
+            Session::Rdp(r) => Some(r.conn().rdp_view),
+            _ => None,
+        });
+        let Some(cur) = cur else { return };
+        let mut text = cur.fixed().map(|(w, h)| format!("{w}x{h}")).unwrap_or_default();
+        loop {
+            let Some(t) = dialogs::ask_name(self.hwnd, t!("Risoluzione personalizzata", "Custom resolution"), t!("Larghezza x altezza", "Width x height"), &text) else { return };
+            match crate::rdpview::parse_resolution(&t) {
+                Some((w, h)) => {
+                    return self.set_tabs_view(|v| {
+                        v.width = w;
+                        v.height = h;
+                    });
+                }
+                None => {
+                    message_box(self.hwnd, t!("Scrivi larghezza x altezza, es. 1366x768 (da 640x480 a 8192x8192).", "Enter width x height, e.g. 1366x768 (from 640x480 to 8192x8192)."), "Omnix", MB_ICONWARNING);
+                    text = t;
+                }
+            }
+        }
     }
 
     /// Colore della scheda: quello scelto per la scheda, altrimenti quello della connessione.
@@ -6214,8 +6458,8 @@ impl App {
             let mut msg = tf!("Eliminare le {n} connessioni selezionate e le loro password salvate?", "Delete the {n} selected connections and their saved passwords?");
             if synced > 0 {
                 msg.push_str(&tf!(
-                    "\n\n{synced} sono VM del vCenter: verranno importate di nuovo alla prossima sincronizzazione.",
-                    "\n\n{synced} are vCenter VMs: they will be imported again at the next sync."
+                    "\n\n{synced} sono VM sincronizzate: verranno importate di nuovo alla prossima sincronizzazione.",
+                    "\n\n{synced} are synced VMs: they will be imported again at the next sync."
                 ));
             }
             if message_box(self.hwnd, &msg, "Omnix", MB_YESNO | MB_ICONQUESTION) == IDYES {
@@ -6234,8 +6478,8 @@ impl App {
         let Some(c) = self.store.get(id) else { return };
         let again = if c.is_synced() {
             t!(
-                "\n\nÈ una VM del vCenter: verrà importata di nuovo alla prossima sincronizzazione.",
-                "\n\nThis is a vCenter VM: it will be imported again at the next sync."
+                "\n\nÈ una VM sincronizzata: verrà importata di nuovo alla prossima sincronizzazione.",
+                "\n\nThis is a synced VM: it will be imported again at the next sync."
             )
         } else {
             ""
@@ -6308,7 +6552,7 @@ impl App {
         c.credential_manual = true;
         // SSH con l'utente già noto (profilo o cache dei metadati 1Password): parte subito, la
         // password la legge askpass quando ssh la chiede.
-        let quick = c.protocol == Protocol::Ssh && cred.as_ref().is_some_and(|cr| cr.quick_username().is_some());
+        let quick = c.protocol == Protocol::Ssh && cred.as_ref().is_some_and(|cr| cr.is_ssh_key() || cr.quick_username().is_some());
         match cred {
             Some(cred) if cred.source == CredSource::OnePassword && !quick => {
                 self.set_status(&tf!("Recupero credenziali \"{}\" da 1Password…", "Retrieving credentials \"{}\" from 1Password…", cred.name), pal().warn);
@@ -6367,6 +6611,17 @@ impl App {
         };
         if gw.is_some() && c.protocol == Protocol::Ssh && c.launcher != crate::store::Launcher::Ssh {
             self.set_status(t!("Il gateway SSH vale solo con OpenSSH (ssh.exe): con herdr o un comando personalizzato non viene usato.", "The SSH gateway only works with OpenSSH (ssh.exe): it is not used with herdr or a custom command."), pal().warn);
+        }
+        // Chiavi SSH di 1Password (connessione e gateway): se l'agent non le offre, lo si dice.
+        let mut keys: Vec<String> = gw.as_ref().map(|g| g.agent_keys().to_vec()).unwrap_or_default();
+        keys.extend(cred.iter().filter(|cr| c.protocol == Protocol::Ssh && cr.is_ssh_key()).map(|cr| cr.op_public_key.clone()));
+        if !keys.is_empty() {
+            let hwnd = self.hwnd.0 as isize;
+            std::thread::spawn(move || {
+                if let Some(p) = keys.iter().find_map(|k| crate::sshagent::key_state(k).problem()) {
+                    crate::transfer::post_status(hwnd, p.to_string(), crate::transfer::Kind::Error);
+                }
+            });
         }
         let sid = self.next_session;
         self.next_session += 1;
@@ -6448,13 +6703,12 @@ impl App {
                 Session::Rdp(RdpSession::new(self.hwnd, sid, c, pw))
             }
             Protocol::Ssh => {
-                let askpass = match &cred {
-                    Some(cr) if cr.source == CredSource::OnePassword => AskPass::Op(cr.askpass_op_ref()),
-                    Some(cr) if cr.local_password().is_some() => AskPass::Target(cr.target()),
-                    Some(_) => AskPass::None,
-                    None if c.id != 0 && c.password().is_some() => AskPass::Target(c.cred_target_name()),
-                    None => AskPass::None,
-                };
+                if let Some(Err(e)) = cred.as_ref().map(|cr| cr.prepare_ssh(&mut c)) {
+                    self.set_status(&e, pal().err);
+                    message_box(self.hwnd, &e, t!("Credenziali", "Credentials"), MB_ICONWARNING);
+                    return;
+                }
+                let askpass = crate::commands::askpass_for(&c, cred.as_ref());
                 let style = self.store.terminal.with(&c.term);
                 Session::Ssh(TermSession::new(self.hwnd, sid, c, askpass, style))
             }
@@ -6779,8 +7033,8 @@ impl App {
             );
             if synced > 0 {
                 text.push_str(&tf!(
-                    "\n\n{synced} sono VM di vCenter: la loro cartella la decide la sincronizzazione, quindi non si spostano.",
-                    "\n\n{synced} are vCenter VMs: their folder is set by the sync, so they are not moved."
+                    "\n\n{synced} sono VM sincronizzate: la loro cartella la decide la sincronizzazione, quindi non si spostano.",
+                    "\n\n{synced} are synced VMs: their folder is set by the sync, so they are not moved."
                 ));
             }
             let move_label = tf!("Sposta in {up}", "Move to {up}");
@@ -6798,8 +7052,8 @@ impl App {
                     let moved = d.moved;
                     let msg = if synced > 0 {
                         tf!(
-                            "{moved} connessioni spostate in {up}; la cartella resta per le {synced} VM di vCenter.",
-                            "{moved} connections moved to {up}; the folder stays for the {synced} vCenter VMs."
+                            "{moved} connessioni spostate in {up}; la cartella resta per le {synced} VM sincronizzate.",
+                            "{moved} connections moved to {up}; the folder stays for the {synced} synced VMs."
                         )
                     } else {
                         tf!("Cartella «{name}» eliminata: {moved} connessioni spostate in {up}.", "Folder \"{name}\" deleted: {moved} connections moved to {up}.")
@@ -6817,8 +7071,8 @@ impl App {
                     );
                     if synced > 0 {
                         q.push_str(&tf!(
-                            "\n\n{synced} sono VM di vCenter: torneranno alla prossima sincronizzazione.",
-                            "\n\n{synced} are vCenter VMs: they will come back at the next sync."
+                            "\n\n{synced} sono VM sincronizzate: torneranno alla prossima sincronizzazione.",
+                            "\n\n{synced} are synced VMs: they will come back at the next sync."
                         ));
                     }
                     if message_box(self.hwnd, &q, t!("Elimina tutto", "Delete everything"), MB_YESNO | MB_ICONWARNING) != IDYES {
@@ -6857,8 +7111,8 @@ impl App {
             tf!("Descrizione di {} connessioni", "Description of {} connections", ids.len())
         };
         let note = t!(
-            "Mostrata accanto al nome nel pannello (es. HO-DC11 - Datacenter Milano) e usata dalle ricerche. Vuota = nessuna. La sincronizzazione vCenter non la cambia.",
-            "Shown next to the name in the panel (e.g. HO-DC11 - Milan datacenter) and used by searches. Empty = none. The vCenter sync does not change it."
+            "Mostrata accanto al nome nel pannello (es. HO-DC11 - Datacenter Milano) e usata dalle ricerche. Vuota = nessuna. La sincronizzazione delle VM non la cambia.",
+            "Shown next to the name in the panel (e.g. HO-DC11 - Milan datacenter) and used by searches. Empty = none. The VM sync does not change it."
         );
         let Some(d) = dialogs::ask_text(self.hwnd, &title, t!("Descrizione", "Description"), &initial, true, note) else { return };
         for c in self.store.connections.iter_mut().filter(|c| ids.contains(&c.id)) {
@@ -7343,6 +7597,12 @@ impl App {
                 let want_pw = what == M_COPY_PASS;
                 let cred = self.cred_for(&c).0;
                 match cred {
+                    // Chiave SSH: l'utente è già noto e una password non c'è.
+                    Some(cred) if cred.is_ssh_key() => {
+                        let username = if cred.username.is_empty() { c.username.clone() } else { cred.username.clone() };
+                        let r = Resolved { username, domain: cred.domain.clone(), password: None };
+                        self.finish_copy(CopyJob { name, password: want_pw, result: Ok(r) });
+                    }
                     Some(cred) if cred.source == CredSource::OnePassword => {
                         self.set_status(&tf!("Lettura da 1Password (\"{}\")…", "Reading from 1Password (\"{}\")…", cred.name), pal().warn);
                         let hwnd = self.hwnd.0 as isize;
@@ -7489,10 +7749,10 @@ impl App {
         }
         let Some(src) = self.store.vcenters.iter().find(|v| v.id == source).cloned() else { return };
         let Some(cred) = self.store.credential(src.credential).cloned() else {
-            let msg = tf!("vCenter \"{}\": nessun profilo di credenziali impostato.", "vCenter \"{}\": no credential profile set.", src.name);
+            let msg = tf!("{} \"{}\": nessun profilo di credenziali impostato.", "{} \"{}\": no credential profile set.", src.kind.label(), src.name);
             self.set_status(&msg, pal().err);
             if interactive {
-                message_box(self.hwnd, &msg, "vCenter", MB_ICONWARNING);
+                message_box(self.hwnd, &msg, src.kind.label(), MB_ICONWARNING);
             }
             return;
         };
@@ -7518,20 +7778,20 @@ impl App {
         let Some(mut src) = self.store.vcenters.iter().find(|v| v.id == job.source).cloned() else { return };
         match job.result {
             Ok(inv) => {
-                let vms = inv.vms;
+                let vms = &inv.vms;
                 src.esxi = inv.esxi;
                 if let Some(v) = self.store.vcenters.iter_mut().find(|v| v.id == job.source) {
                     v.esxi = inv.esxi;
                 }
-                let st = vcenter::apply(&mut self.store, &src, &vms);
-                let summary = st.summary();
+                let st = vcenter::apply(&mut self.store, &src, vms);
+                let summary = inv.summary(&st);
                 if let Some(v) = self.store.vcenters.iter_mut().find(|v| v.id == job.source) {
                     v.last_sync = now_label();
                     v.last_result = summary.clone();
                 }
                 self.save();
                 self.rebuild_rows();
-                self.set_status(&tf!("vCenter \"{}\" sincronizzato: {} VM, {}", "vCenter \"{}\" synced: {} VMs, {}", src.name, vms.len() - st.skipped, summary), pal().ok);
+                self.set_status(&tf!("{} \"{}\" sincronizzato: {} VM, {}", "{} \"{}\" synced: {} VMs, {}", src.kind.label(), src.name, vms.len() - st.skipped, summary), if inv.warning.is_some() { pal().warn } else { pal().ok });
             }
             Err(e) => {
                 if let Some(v) = self.store.vcenters.iter_mut().find(|v| v.id == job.source) {
@@ -7539,23 +7799,60 @@ impl App {
                     v.last_result = tf!("errore: {e}", "error: {e}");
                 }
                 let _ = self.store.save();
-                self.set_status(&format!("vCenter \"{}\": {e}", src.name), pal().err);
+                self.set_status(&format!("{} \"{}\": {e}", src.kind.label(), src.name), pal().err);
                 if interactive {
-                    message_box(self.hwnd, &tf!("Sincronizzazione di \"{}\" non riuscita:\n\n{e}", "Sync of \"{}\" failed:\n\n{e}", src.name), "vCenter", MB_ICONWARNING);
+                    message_box(self.hwnd, &tf!("Sincronizzazione di \"{}\" non riuscita:\n\n{e}", "Sync of \"{}\" failed:\n\n{e}", src.name), src.kind.label(), MB_ICONWARNING);
                 }
             }
         }
     }
 
-    fn manage_vcenters(&mut self, add: bool) {
+    /// Sorgente vCenter di cui è selezionata la cartella radice nel pannello.
+    fn selected_vc_root(&self) -> Option<&vcenter::VcenterSource> {
+        let Some(Key::Folder(path)) = &self.sel else { return None };
+        self.store.vcenters.iter().find(|v| v.root_folder() == *path)
+    }
+
+    /// Cambio veloce del raggruppamento dal menu della cartella radice.
+    fn set_vc_group(&mut self, index: usize) {
+        let group = vcenter::GroupBy::from_index(index);
+        let Some(mut src) = self.selected_vc_root().cloned() else { return };
+        if group == vcenter::GroupBy::Attribute && src.group_attrs.is_empty() {
+            src.group_by = group;
+            match setdlg::edit_vcenter(self.hwnd, &self.store, &src, false) {
+                Some(v) => src = v,
+                None => return,
+            }
+        } else if group == src.group_by {
+            return;
+        } else {
+            src.group_by = group;
+        }
+        let (id, kind, name, label) = (src.id, src.kind.label(), src.name.clone(), src.group_by.label_for(src.kind));
+        if let Some(v) = self.store.vcenters.iter_mut().find(|v| v.id == id) {
+            *v = src;
+        }
+        self.store.vcenter_root_icons();
+        let done = vcenter::regroup(&mut self.store, id);
+        self.save();
+        self.rebuild_rows();
+        if done {
+            self.set_status(&tf!("{kind} \"{name}\" raggruppato per: {label}", "{kind} \"{name}\" grouped by: {label}"), pal().ok);
+        } else {
+            self.start_sync(id, true);
+        }
+    }
+
+    /// `add`: aggiunge subito una sorgente di quel tipo; None = elenco delle sorgenti.
+    fn manage_vcenters(&mut self, add: Option<vcenter::SourceKind>) {
         if self.store.credentials.is_empty() {
             let r = message_box(
                 self.hwnd,
                 t!(
-                    "Per accedere al vCenter serve un profilo di credenziali (locale o 1Password).\n\nCrearlo adesso?",
-                    "Accessing vCenter requires a credential profile (local or 1Password).\n\nCreate one now?"
+                    "Per leggere le VM da vCenter o Proxmox serve un profilo di credenziali (locale o 1Password).\n\nCrearlo adesso?",
+                    "Reading VMs from vCenter or Proxmox requires a credential profile (local or 1Password).\n\nCreate one now?"
                 ),
-                "vCenter",
+                "Omnix",
                 MB_YESNO | MB_ICONQUESTION,
             );
             if r != IDYES {
@@ -7568,8 +7865,8 @@ impl App {
                 return;
             }
         }
-        let action = if add {
-            match setdlg::edit_vcenter(self.hwnd, &self.store, &vcenter::VcenterSource::default(), true) {
+        let action = if let Some(kind) = add {
+            match setdlg::edit_vcenter(self.hwnd, &self.store, &vcenter::VcenterSource::new_of(kind), true) {
                 Some(mut v) => {
                     v.id = self.store.alloc_id();
                     let id = v.id;
@@ -7614,6 +7911,10 @@ impl App {
                     "redirectclipboard:i:{}\r\nredirectdrives:i:{}\r\nadministrative session:i:{}\r\n",
                     c.redirect_clipboard as i32, c.redirect_drives as i32, c.admin as i32
                 ));
+                for l in c.rdp_view.rdp_file_lines() {
+                    rdp.push_str(&l);
+                    rdp.push_str("\r\n");
+                }
                 if !c.start_program.is_empty() {
                     rdp.push_str(&format!("alternate shell:s:{}
 shell working directory:s:{}
@@ -7625,6 +7926,11 @@ shell working directory:s:{}
                 }
             }
             Protocol::Ssh => {
+                let mut c = c;
+                if let Some(Err(e)) = self.cred_for(&c).0.map(|cr| cr.prepare_ssh(&mut c)) {
+                    self.set_status(&e, pal().err);
+                    return;
+                }
                 let cmd = ssh_command_line(&c);
                 let wt = std::env::var("LOCALAPPDATA").map(|p| format!("{p}\\Microsoft\\WindowsApps\\wt.exe")).unwrap_or_default();
                 if std::path::Path::new(&wt).exists() {
@@ -8527,7 +8833,7 @@ shell working directory:s:{}
                     self.rebuild_rows();
                 }
             }
-            M_VCENTER => self.manage_vcenters(false),
+            M_VCENTER => self.manage_vcenters(None),
             M_RULES => {
                 if crate::rulesdlg::manage_rules(self.hwnd, &mut self.store) {
                     self.save();
@@ -8541,6 +8847,34 @@ shell working directory:s:{}
                 }
             }
             M_CMD_WOL => self.wake_selected(),
+            n if (M_RES..=M_RES + crate::rdpview::RESOLUTIONS.len() as u16).contains(&n) => {
+                let (w, h) = if n == M_RES { (0, 0) } else { crate::rdpview::RESOLUTIONS[(n - M_RES - 1) as usize] };
+                self.set_tabs_view(|v| {
+                    v.width = w;
+                    v.height = h;
+                });
+            }
+            M_RES_CUSTOM => self.ask_tabs_resolution(),
+            n if (M_SCALE..=M_SCALE + crate::rdpview::SCALES.len() as u16).contains(&n) => {
+                let s = if n == M_SCALE { 0 } else { crate::rdpview::SCALES[(n - M_SCALE - 1) as usize] };
+                self.set_tabs_view(|v| v.scale = s);
+            }
+            M_GO_CRED => {
+                if let Some(id) = self.linked_cred().map(|c| c.id) {
+                    self.go_to(Key::Cred(id));
+                }
+            }
+            M_GO_GW => {
+                if let Some(id) = self.linked_gw().map(|g| g.id) {
+                    self.go_to(Key::Gw(id));
+                }
+            }
+            M_GO_CONN => {
+                if let Some(id) = self.selected_conn() {
+                    self.go_to(Key::Conn(id));
+                }
+            }
+            n if (M_VC_GROUP..M_VC_GROUP + vcenter::GroupBy::ALL.len() as u16).contains(&n) => self.set_vc_group((n - M_VC_GROUP) as usize),
             n if (M_TCOL..M_TCOL + 10).contains(&n) => self.toggle_table_col((n - M_TCOL) as u8),
             M_TCOL_AUTO => {
                 self.store.ui.table_widths.clear();
@@ -8584,7 +8918,8 @@ shell working directory:s:{}
             }
             M_ICON => self.pick_look(false),
             M_OPTIONS => self.options_dialog(),
-            M_ADD_VC => self.manage_vcenters(true),
+            M_ADD_VC => self.manage_vcenters(Some(vcenter::SourceKind::Vmware)),
+            M_ADD_PVE => self.manage_vcenters(Some(vcenter::SourceKind::Proxmox)),
             M_SYNC => {
                 let ids: Vec<u64> = self.store.vcenters.iter().map(|v| v.id).collect();
                 for id in ids {
@@ -9714,6 +10049,22 @@ pub fn pick_folder(owner: HWND, title: &str) -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn moved_folder_nests_and_rejects_cycles() {
+        use super::moved_folder;
+        assert_eq!(moved_folder("A", "B").as_deref(), Some("B/A"));
+        assert_eq!(moved_folder("A/B", "C/D").as_deref(), Some("C/D/B"));
+        assert_eq!(moved_folder("A/B", "").as_deref(), Some("B"));
+        assert_eq!(moved_folder("A/B/C", "A").as_deref(), Some("A/C"));
+        // Nome che inizia allo stesso modo: non è una sottocartella.
+        assert_eq!(moved_folder("A", "AB").as_deref(), Some("AB/A"));
+        // Già lì, su se stessa, dentro una propria sottocartella.
+        assert_eq!(moved_folder("A", ""), None);
+        assert_eq!(moved_folder("A/B", "A"), None);
+        assert_eq!(moved_folder("A", "A"), None);
+        assert_eq!(moved_folder("A", "A/B/C"), None);
+    }
 
     #[test]
     fn parses_filters() {

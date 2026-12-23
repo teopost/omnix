@@ -89,6 +89,9 @@ pub struct Connection {
     /// Solo RDP: cartella di lavoro del programma all'avvio.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub start_dir: String,
+    /// Solo RDP: risoluzione e scala (predefinite: seguono la scheda e lo schermo).
+    #[serde(skip_serializing_if = "crate::rdpview::RdpView::is_default")]
+    pub rdp_view: crate::rdpview::RdpView,
     /// Solo VNC: colori ridotti (16 bit) per avere meno dati da trasferire.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub vnc_fast: bool,
@@ -475,6 +478,12 @@ pub struct Store {
     /// Cartelle della sezione Spazi di lavoro create a mano (restano anche vuote).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ws_folders: Vec<String>,
+    /// Colore e icona delle cartelle del pannello Credenziali (come `folders`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cred_styles: crate::look::FolderStyles,
+    /// Colore e icona delle cartelle della sezione Spazi di lavoro (come `folders`).
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ws_styles: crate::look::FolderStyles,
     /// Ordine dei Preferiti ("c:<id>" connessione, "w:<id>" spazio di lavoro).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub fav_order: Vec<String>,

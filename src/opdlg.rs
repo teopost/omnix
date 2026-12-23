@@ -228,6 +228,10 @@ pub fn pick_item(owner: HWND, conn: Option<&Connection>, current: Option<&OpLink
     let ordered = {
         let conn = conn.clone();
         move |items: &[IndexItem]| -> Vec<(Option<Score>, IndexItem)> {
+            // Le chiavi SSH servono solo a SSH: altrove si cercano utente e password.
+            let no_keys = conn.as_ref().is_some_and(|c| c.protocol != crate::store::Protocol::Ssh);
+            let items: Vec<IndexItem> = items.iter().filter(|i| !(no_keys && i.is_ssh_key())).cloned().collect();
+            let items = items.as_slice();
             let mut order: Vec<(Option<Score>, IndexItem)> = Vec::new();
             if let Some(c) = &conn {
                 for (s, it) in onepass::candidates(c, items) {
@@ -248,7 +252,13 @@ pub fn pick_item(owner: HWND, conn: Option<&Connection>, current: Option<&OpLink
             Some(_) => "☆ ",
             None => "",
         };
-        let user = if it.username.is_empty() { String::new() } else { format!("{}  ·  ", it.username) };
+        let user = if it.is_ssh_key() {
+            t!("chiave SSH  ·  ", "SSH key  ·  ").to_string()
+        } else if it.username.is_empty() {
+            String::new()
+        } else {
+            format!("{}  ·  ", it.username)
+        };
         format!("{mark}{}\t{user}{}", it.title, it.vault_name)
     };
 
@@ -272,7 +282,7 @@ pub fn pick_item(owner: HWND, conn: Option<&Connection>, current: Option<&OpLink
     vi.extend(vaults.iter().map(|_| Some(crate::gfx::glyph::LOCK)));
     f.set_combo_icons(ID_VAULT, vi);
     let search = f.row_edit(t!("Cerca", "Search"), ID_SEARCH, "", 0);
-    set_cue(search, t!("titolo, utente o vault", "title, user or vault"));
+    set_cue(search, t!("titolo, utente, vault o «ssh»", "title, user, vault or \"ssh\""));
     f.row_list(ID_LIST, 320);
     if conn.is_some() {
         f.note_line(t!("★ corrispondenza esatta   ☆ il titolo contiene il nome", "★ exact match   ☆ title contains the name"));
@@ -298,7 +308,7 @@ pub fn pick_item(owner: HWND, conn: Option<&Connection>, current: Option<&OpLink
             let vis: Vec<usize> = (0..o.len())
                 .filter(|&n| {
                     let it = &o[n].1;
-                    q.is_empty() || it.title.to_lowercase().contains(&q) || it.username.to_lowercase().contains(&q) || it.vault_name.to_lowercase().contains(&q)
+                    q.is_empty() || it.title.to_lowercase().contains(&q) || it.username.to_lowercase().contains(&q) || it.vault_name.to_lowercase().contains(&q) || (it.is_ssh_key() && t!("chiave ssh", "ssh key").contains(&q))
                 })
                 .collect();
             let names: Vec<String> = vis.iter().map(|&n| label(&o[n].0, &o[n].1)).collect();
@@ -339,7 +349,22 @@ pub fn pick_item(owner: HWND, conn: Option<&Connection>, current: Option<&OpLink
         }
         _ if id == IDOK_ || (id == ID_LIST && code == LBN_DBLCLK) => {
             if let Some(n) = f.list_sel(ID_LIST).and_then(|s| v2.borrow().get(s).copied()) {
-                *r2.borrow_mut() = Some(Some(o2.borrow()[n].1.link()));
+                let it = o2.borrow()[n].1.clone();
+                let mut link = it.link();
+                if it.is_ssh_key() {
+                    // Serve solo la chiave pubblica; la privata resta in 1Password.
+                    match with_wait(|| onepass::read_public_key(&it.vault, &it.id)) {
+                        Ok(k) => link.public_key = k,
+                        Err(e) => {
+                            error_box(f.hwnd, &e, mode);
+                            return;
+                        }
+                    }
+                    if let Some(p) = with_wait(|| crate::sshagent::key_state(&link.public_key)).problem() {
+                        message_box(f.hwnd, &tf!("Chiave SSH scelta, ma per usarla manca un passaggio.\n\n{p}", "SSH key chosen, but one more step is needed to use it.\n\n{p}"), "1Password", MB_ICONWARNING);
+                    }
+                }
+                *r2.borrow_mut() = Some(Some(link));
                 f.close(IDOK_);
             }
         }

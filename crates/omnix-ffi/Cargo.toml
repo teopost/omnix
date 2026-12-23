@@ -1,6 +1,6 @@
 [package]
 name = "omnix-ffi"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 description = "Omnix: interfaccia C (JSON) di omnix-core per l'app macOS / iPadOS in Swift"
 

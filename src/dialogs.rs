@@ -53,6 +53,8 @@ const ID_TMUX: i32 = 137;
 const ID_STARTPROG: i32 = 138;
 const ID_STARTDIR: i32 = 139;
 const ID_MAC: i32 = 140;
+const ID_RDP_RES: i32 = 160;
+const ID_RDP_SCALE: i32 = 161;
 
 /// Campi delle opzioni SSH secondo il programma di avvio.
 fn apply_launcher(f: &Form, l: Launcher) {
@@ -91,6 +93,16 @@ pub enum PasswordChange {
 fn set_cue(h: HWND, text: &str) {
     let t = w(text);
     send(h, EM_SETCUEBANNER, 1, t.0.as_ptr() as isize);
+}
+
+/// Scale nella tendina: automatica, quelle proposte e l'eventuale valore già salvato.
+fn scale_choices(current: u16) -> Vec<u16> {
+    let mut v = vec![0];
+    v.extend(crate::rdpview::SCALES);
+    if !v.contains(&current) {
+        v.push(current);
+    }
+    v
 }
 
 /// Gruppi della finestra di una connessione che dipendono dal protocollo.
@@ -310,8 +322,8 @@ pub fn edit_connection(
     }
     if conn.vm.is_some() {
         f.note_line(t!(
-            "Importata da vCenter: nome, cartella e protocollo li decide la sincronizzazione. L'host scelto o scritto a mano resta; quello di vCenter torna automatico.",
-            "Imported from vCenter: name, folder and protocol are set by the sync. A host picked or typed by hand is kept; choosing the vCenter one makes it automatic again."
+            "VM sincronizzata: nome, cartella e protocollo li decide la sincronizzazione. L'host scelto o scritto a mano resta; quello letto dalla sorgente torna automatico.",
+            "Synced VM: name, folder and protocol are set by the sync. A host picked or typed by hand is kept; choosing the one read from the source makes it automatic again."
         ));
     }
     f.end_group();
@@ -391,6 +403,19 @@ pub fn edit_connection(
     let g_rdp = f.begin_group();
     let gw = f.row_edit("RD Gateway", ID_GATEWAY, &conn.gateway, 0);
     set_cue(gw, t!("nessuno", "none"));
+    {
+        use crate::rdpview::*;
+        let mut res = vec![auto_resolution().to_string()];
+        res.extend(RESOLUTIONS.iter().map(|(w, h)| resolution_label(*w, *h)));
+        let refs: Vec<&str> = res.iter().map(|s| s.as_str()).collect();
+        // Si può anche scrivere un valore a piacere, es. 1366x768.
+        let e = f.row_combo(t!("Risoluzione", "Resolution"), ID_RDP_RES, &refs, 0, true);
+        set_text(e, &conn.rdp_view.resolution_text());
+        set_cue(e, t!("automatica, oppure es. 1366x768", "automatic, or e.g. 1366x768"));
+        let sel = scale_choices(conn.rdp_view.scale).iter().position(|s| *s == conn.rdp_view.scale).unwrap_or(0);
+        let names: Vec<String> = scale_choices(conn.rdp_view.scale).iter().map(|s| if *s == 0 { auto_scale().to_string() } else { format!("{s}%") }).collect();
+        f.row_combo_s(t!("Scala", "Scale"), ID_RDP_SCALE, &names, sel);
+    }
     f.row_check(t!("Sessione amministrativa (/admin)", "Administrative session (/admin)"), ID_ADMIN, conn.admin);
     f.row_check(t!("Redireziona i dischi locali", "Redirect local drives"), ID_DRIVES, conn.redirect_drives);
     f.row_check(t!("Redireziona gli appunti", "Redirect clipboard"), ID_CLIP, conn.redirect_clipboard);
@@ -482,7 +507,8 @@ pub fn edit_connection(
         let creds_ids = creds.1.clone();
         let profiles: Vec<crate::creds::Credential> = profiles.to_vec();
         let pw_cue = if has_pw { t!("•••••• salvata (vuoto = invariata)", "•••••• saved (empty = unchanged)") } else { t!("facoltativa", "optional") };
-        move |f: &Form, sel: usize| {
+        // `link_key`: l'elemento 1Password collegato è una chiave SSH.
+        move |f: &Form, sel: usize, link_key: bool| {
             let profile_id = match sel {
                 0 => auto_profile,
                 CRED_OP => None,
@@ -490,14 +516,34 @@ pub fn edit_connection(
                 n => creds_ids.get(n - CRED_OP - 1).copied(),
             };
             let own = sel == CRED_OP + 1 || (sel == 0 && auto_profile.is_none());
+            // Chiave SSH senza un utente suo: l'utente è quello della connessione.
+            let key = match profile_id.and_then(|id| profiles.iter().find(|p| p.id == id)) {
+                Some(p) => p.is_ssh_key() && p.username.is_empty(),
+                None => sel == CRED_OP && link_key,
+            };
+            if key {
+                if !showing_own.get() {
+                    let v = own_vals.borrow();
+                    set_text(f.item(ID_USER), &v.0);
+                    set_text(f.item(ID_DOMAIN), &v.1);
+                    showing_own.set(true);
+                }
+                set_text(f.item(ID_PASS), "");
+                set_cue(f.item(ID_PASS), t!("non serve: chiave SSH di 1Password", "not needed: 1Password SSH key"));
+                f.enable(ID_USER, true);
+                for id in [ID_PASS, ID_CLEARPASS, ID_DOMAIN] {
+                    f.enable(id, false);
+                }
+                return;
+            }
             if own {
                 if !showing_own.get() {
                     let v = own_vals.borrow();
                     set_text(f.item(ID_USER), &v.0);
                     set_text(f.item(ID_DOMAIN), &v.1);
-                    set_cue(f.item(ID_PASS), pw_cue);
                     showing_own.set(true);
                 }
+                set_cue(f.item(ID_PASS), pw_cue);
                 for id in [ID_USER, ID_PASS, ID_CLEARPASS, ID_DOMAIN] {
                     f.enable(id, true);
                 }
@@ -524,7 +570,7 @@ pub fn edit_connection(
             }
         }
     };
-    show_vals(&f, cred_idx);
+    show_vals(&f, cred_idx, conn.op_link.as_ref().is_some_and(|l| l.is_ssh_key()));
     let op_link = std::rc::Rc::new(std::cell::RefCell::new(conn.op_link.clone()));
     let (op2, conn2) = (op_link.clone(), conn.clone());
     // Campo 1Password: modificabile solo con "Elemento 1Password"; con un profilo 1Password
@@ -563,10 +609,13 @@ pub fn edit_connection(
         ID_CRED if code == CBN_SELCHANGE => {
             let sel = f.combo_sel(ID_CRED);
             apply_cred(f, sel);
-            show_vals(f, sel);
+            show_vals(f, sel, op2.borrow().as_ref().is_some_and(|l| l.is_ssh_key()));
             // "Elemento 1Password" senza elemento: si apre subito la scelta.
             if sel == CRED_OP && op2.borrow().is_none() {
-                if let Some(Some(l)) = crate::opdlg::pick_app_item(f.hwnd, &conn2, None, false) {
+                let mut c = conn2.clone();
+                c.protocol = Protocol::from_index(f.combo_sel(ID_PROTO));
+                if let Some(Some(l)) = crate::opdlg::pick_app_item(f.hwnd, &c, None, false) {
+                    show_vals(f, sel, l.is_ssh_key());
                     *op2.borrow_mut() = Some(l);
                 }
             }
@@ -574,7 +623,9 @@ pub fn edit_connection(
         }
         ID_OPBTN => {
             let cur = op2.borrow().clone();
-            if let Some(choice) = crate::opdlg::pick_app_item(f.hwnd, &conn2, cur.as_ref(), true) {
+            let mut c = conn2.clone();
+            c.protocol = Protocol::from_index(f.combo_sel(ID_PROTO));
+            if let Some(choice) = crate::opdlg::pick_app_item(f.hwnd, &c, cur.as_ref(), true) {
                 set_text(f.item(ID_OPITEM), &op_label(&choice));
                 // Collegare un elemento = usarlo; scollegarlo = tornare ad Automatica.
                 let sel = match &choice {
@@ -584,7 +635,7 @@ pub fn edit_connection(
                 };
                 f.set_combo_sel(ID_CRED, sel);
                 apply_cred(f, sel);
-                show_vals(f, sel);
+                show_vals(f, sel, choice.as_ref().is_some_and(|l| l.is_ssh_key()));
                 *op2.borrow_mut() = choice;
                 show_op(f, sel, &op2.borrow());
             }
@@ -613,6 +664,11 @@ pub fn edit_connection(
             if f.text(ID_HOST).trim().is_empty() {
                 f.select_tab(ID_TABS, 0);
                 message_box(f.hwnd, t!("Specifica l'host (nome o indirizzo IP).", "Enter the host (name or IP address)."), "Omnix", MB_ICONWARNING);
+                return;
+            }
+            if Protocol::from_index(f.combo_sel(ID_PROTO)) == Protocol::Rdp && crate::rdpview::parse_resolution(&f.text(ID_RDP_RES)).is_none() {
+                f.select_tab(ID_TABS, 2);
+                message_box(f.hwnd, t!("La risoluzione non è valida: scrivi larghezza x altezza, es. 1366x768 (da 640x480 a 8192x8192), oppure scegli «Automatica».", "The resolution is not valid: enter width x height, e.g. 1366x768 (from 640x480 to 8192x8192), or choose \"Automatic\"."), "Omnix", MB_ICONWARNING);
                 return;
             }
             let mac = f.text(ID_MAC);
@@ -667,6 +723,10 @@ pub fn edit_connection(
     c.gateway = f.text(ID_GATEWAY).trim().to_string();
     c.ssh_gateway = gws.1.get(f.combo_sel(ID_SSHGW)).copied().unwrap_or(0);
     c.admin = f.checked(ID_ADMIN);
+    if let Some((width, height)) = crate::rdpview::parse_resolution(&f.text(ID_RDP_RES)) {
+        let scale = scale_choices(conn.rdp_view.scale).get(f.combo_sel(ID_RDP_SCALE)).copied().unwrap_or(0);
+        c.rdp_view = crate::rdpview::RdpView { width, height, scale };
+    }
     c.redirect_drives = f.checked(ID_DRIVES);
     c.start_program = f.text(ID_STARTPROG).trim().to_string();
     c.start_dir = f.text(ID_STARTDIR).trim().to_string();
@@ -789,8 +849,8 @@ pub fn ask_login(owner: HWND, conn: &Connection, allow_save: bool, creds: &(Vec<
     if conn.id != 0 {
         f.row_check(t!("Usa come predefinita per questa connessione", "Use as default for this connection"), ID_DEFAULT, true);
         f.note_line(t!(
-            "La connessione userà sempre questa scelta (come nelle sue proprietà), anche dopo le sincronizzazioni vCenter.",
-            "The connection will always use this choice (as in its properties), even after vCenter syncs."
+            "La connessione userà sempre questa scelta (come nelle sue proprietà), anche dopo le sincronizzazioni.",
+            "The connection will always use this choice (as in its properties), even after syncs."
         ));
     } else {
         f.note_line(t!("Connessione rapida: la scelta vale solo per questa volta.", "Quick connect: the choice applies only this time."));

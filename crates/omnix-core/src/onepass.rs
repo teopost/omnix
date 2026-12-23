@@ -90,9 +90,16 @@ pub struct OpLink {
     pub item: String,
     pub title: String,
     pub vault_name: String,
+    /// Elemento «Chiave SSH»: la chiave pubblica (la privata resta in 1Password, vedi
+    /// `sshagent`). Vuoto = elemento con utente e password.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub public_key: String,
 }
 
 impl OpLink {
+    pub fn is_ssh_key(&self) -> bool {
+        !self.public_key.is_empty()
+    }
     pub fn reference(&self) -> String {
         format!("op://{}/{}", self.vault, self.item)
     }
@@ -104,6 +111,7 @@ impl OpLink {
             op_ref: self.reference(),
             op_label: self.label(),
             op_access: Some(OpMode::Desktop),
+            op_public_key: self.public_key.clone(),
             ..Default::default()
         }
     }
@@ -126,11 +134,18 @@ pub struct IndexItem {
     pub vault_name: String,
     pub username: String,
     pub urls: Vec<String>,
+    /// Categoria di 1Password, es. "LOGIN" o "SSH_KEY".
+    pub category: String,
 }
 
 impl IndexItem {
+    /// Elemento «Chiave SSH». Le cache delle versioni precedenti non hanno la categoria: lì si
+    /// riconosce dall'impronta al posto dell'utente.
+    pub fn is_ssh_key(&self) -> bool {
+        self.category.to_uppercase().starts_with("SSH") || (self.category.is_empty() && self.username.starts_with("SHA256:"))
+    }
     pub fn link(&self) -> OpLink {
-        OpLink { vault: self.vault.clone(), item: self.id.clone(), title: self.title.clone(), vault_name: self.vault_name.clone() }
+        OpLink { vault: self.vault.clone(), item: self.id.clone(), title: self.title.clone(), vault_name: self.vault_name.clone(), public_key: String::new() }
     }
 }
 
@@ -566,12 +581,16 @@ fn parse_items(v: &serde_json::Value) -> Vec<IndexItem> {
             a.iter()
                 .filter_map(|x| {
                     let vault = x.get("vault")?;
+                    let category = x.get("category").and_then(|c| c.as_str()).unwrap_or("").to_string();
+                    let ssh = category.to_uppercase().starts_with("SSH");
                     Some(IndexItem {
                         id: x.get("id")?.as_str()?.to_string(),
                         title: x.get("title").and_then(|t| t.as_str()).unwrap_or("").to_string(),
                         vault: vault.get("id")?.as_str()?.to_string(),
                         vault_name: vault.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-                        username: x.get("additional_information").and_then(|u| u.as_str()).unwrap_or("").to_string(),
+                        // Per le chiavi SSH l'informazione aggiuntiva non è un utente (è l'impronta).
+                        username: x.get("additional_information").and_then(|u| u.as_str()).filter(|_| !ssh).unwrap_or("").to_string(),
+                        category,
                         urls: x
                             .get("urls")
                             .and_then(|u| u.as_array())
@@ -646,6 +665,25 @@ pub fn read_item(reference: &str) -> Result<(String, Option<String>), String> {
     let mut cmd = op_command();
     cmd.args(["item", "get", item, "--vault", vault, "--format", "json", "--reveal"]);
     run(cmd).map(|v| credentials_from_item(&v))
+}
+
+/// Chiave pubblica di un elemento «Chiave SSH», con l'accesso in uso. La chiave privata non
+/// viene richiesta (niente `--reveal`).
+pub fn read_public_key(vault: &str, item: &str) -> Result<String, String> {
+    let v = if connect_mode() {
+        ConnectServer::configured()?.item(vault, item)?
+    } else {
+        let mut cmd = op_command();
+        cmd.args(["item", "get", item, "--vault", vault, "--format", "json"]);
+        run(cmd)?
+    };
+    crate::sshagent::public_key_from_item(&v).ok_or_else(|| {
+        t!(
+            "L'elemento 1Password non contiene una chiave pubblica SSH utilizzabile (servono Ed25519 o RSA).",
+            "The 1Password item has no usable SSH public key (Ed25519 or RSA is required)."
+        )
+        .into()
+    })
 }
 
 // ------------------------------------------------------------------ abbinamento
@@ -769,6 +807,29 @@ fn unique_exact<'a>(c: &Connection, index: &'a [IndexItem]) -> Option<&'a IndexI
 mod tests {
     use super::*;
     use crate::store::Protocol;
+
+    #[test]
+    fn ssh_key_items() {
+        let v = serde_json::json!([
+            { "id": "k", "title": "Chiave", "vault": { "id": "v", "name": "Infra" }, "category": "SSH_KEY", "additional_information": "SHA256:abc" },
+            { "id": "l", "title": "Accesso", "vault": { "id": "v", "name": "Infra" }, "category": "LOGIN", "additional_information": "admin" },
+        ]);
+        let items = parse_items(&v);
+        assert!(items[0].is_ssh_key() && items[0].username.is_empty());
+        assert!(!items[1].is_ssh_key() && items[1].username == "admin");
+        // Cache di una versione precedente, senza categoria.
+        let old: IndexItem = serde_json::from_value(serde_json::json!({ "id": "k", "username": "SHA256:abc" })).unwrap();
+        assert!(old.is_ssh_key());
+
+        let link = OpLink { public_key: crate::sshagent::TEST_KEY.into(), ..items[0].link() };
+        let cr = link.credential();
+        assert!(cr.is_ssh_key());
+        // Niente lettura da 1Password: né password né utente.
+        let r = cr.resolve(true).unwrap();
+        assert!(r.username.is_empty() && r.password.is_none());
+        assert!(!items[1].link().credential().is_ssh_key());
+        assert!(!serde_json::to_string(&items[1].link()).unwrap().contains("public_key"));
+    }
 
     fn item(id: &str, title: &str, urls: &[&str]) -> IndexItem {
         IndexItem { id: id.into(), title: title.into(), vault: "v".into(), vault_name: "CORP ITC | Virtual Machines".into(), urls: urls.iter().map(|s| s.to_string()).collect(), ..Default::default() }

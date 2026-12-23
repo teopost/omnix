@@ -221,6 +221,7 @@ pub extern "C" fn omnix_load() -> *mut c_char {
 /// "O\t<riferimento>" 1Password), None = la chiede ssh nel terminale.
 fn askpass_for(c: &Connection, cred: Option<&Credential>) -> Option<String> {
     match cred {
+        Some(cr) if cr.is_ssh_key() => None,
         Some(cr) if cr.source == CredSource::OnePassword => Some(format!("O\t{}", cr.askpass_op_ref())),
         Some(cr) if cr.has_local_password() => Some(format!("T\t{}", cr.target())),
         Some(_) => None,
@@ -333,8 +334,11 @@ pub(crate) fn rdp_file(c: &Connection) -> String {
         lines.push(format!("alternate shell:s:{}", c.start_program.trim()));
         lines.push(format!("shell working directory:s:{}", c.start_dir.trim()));
     }
-    lines.push("screen mode id:i:1".into());
-    lines.push("dynamic resolution:i:1".into());
+    if c.rdp_view.fixed().is_none() {
+        lines.push("screen mode id:i:1".into());
+        lines.push("dynamic resolution:i:1".into());
+    }
+    lines.extend(c.rdp_view.rdp_file_lines());
     lines.join("\r\n") + "\r\n"
 }
 
@@ -409,6 +413,7 @@ fn session(id: u64, tab: u32) -> Result<Value, String> {
             if !cr.domain.trim().is_empty() {
                 c.domain = cr.domain.clone();
             }
+            cr.prepare_ssh(&mut c)?;
         }
         cred = cr;
     }
@@ -485,6 +490,7 @@ pub(crate) fn transfer(v: &Value) -> Result<Value, String> {
         if let Some(u) = user {
             c.username = u;
         }
+        cr.prepare_ssh(&mut c)?;
     }
     let mut env = serde_json::Map::new();
     let mut args: Vec<String> = Vec::new();
@@ -625,7 +631,14 @@ fn save_connection(json: &str) -> Result<u64, String> {
     } else {
         store.get(id).cloned().ok_or_else(|| tf!("Connessione {} non trovata.", "Connection {} not found.", id))?
     };
+    let old_link = c.op_link.clone();
     c = merge(&c, &patch)?;
+    // L'editor non conosce la chiave pubblica: se l'elemento è lo stesso, resta quella di prima.
+    if let (Some(new), Some(old)) = (&mut c.op_link, &old_link) {
+        if new.public_key.is_empty() && new.vault == old.vault && new.item == old.item {
+            new.public_key = old.public_key.clone();
+        }
+    }
     let id = c.id;
     store.upsert(c);
     store.save().map_err(|e| e.to_string())?;

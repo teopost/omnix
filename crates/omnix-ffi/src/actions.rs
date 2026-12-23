@@ -52,6 +52,14 @@ fn sec_folders<'a>(store: &'a mut Store, sec: &str) -> Result<(Vec<&'a mut Strin
     }
 }
 
+/// Colori e icone delle cartelle di una sezione.
+fn sec_styles<'a>(store: &'a mut Store, sec: &str) -> &'a mut omnix_core::look::FolderStyles {
+    match sec {
+        "cred" => &mut store.cred_styles,
+        _ => &mut store.ws_styles,
+    }
+}
+
 fn cred_view(store: &Store, c: &Credential) -> Value {
     json!({
         "id": c.id,
@@ -128,7 +136,7 @@ fn vc_sync(id: u64) -> Result<Value, String> {
     let store = load()?;
     let src = store.vcenters.iter().find(|v| v.id == id).cloned().ok_or_else(|| t!("Sorgente vCenter non trovata.", "vCenter source not found.").to_string())?;
     let cred = store.credential(src.credential).cloned().ok_or_else(|| {
-        tf!("vCenter «{}»: nessun profilo di credenziali impostato.", "vCenter \"{}\": no credential profile set.", src.name)
+        tf!("{} «{}»: nessun profilo di credenziali impostato.", "{} \"{}\": no credential profile set.", src.kind.label(), src.name)
     })?;
     drop(store);
     let result = omnix_core::vcenter::fetch(&src, &cred);
@@ -138,16 +146,16 @@ fn vc_sync(id: u64) -> Result<Value, String> {
         Ok(inv) => {
             let mut src = src.clone();
             src.esxi = inv.esxi;
-            let vms = inv.vms;
-            let st = omnix_core::vcenter::apply(&mut store, &src, &vms);
-            let summary = st.summary();
+            let vms = &inv.vms;
+            let st = omnix_core::vcenter::apply(&mut store, &src, vms);
+            let summary = inv.summary(&st);
             if let Some(v) = store.vcenters.iter_mut().find(|v| v.id == id) {
                 v.esxi = inv.esxi;
                 v.last_sync = omnix_core::platform::now_label();
                 v.last_result = summary.clone();
             }
             save(&store)?;
-            Ok(json!({ "summary": tf!("vCenter «{}» sincronizzato: {} VM, {}", "vCenter \"{}\" synced: {} VMs, {}", src.name, vms.len() - st.skipped, summary) }))
+            Ok(json!({ "summary": tf!("{} «{}» sincronizzato: {} VM, {}", "{} \"{}\" synced: {} VMs, {}", src.kind.label(), src.name, vms.len() - st.skipped, summary) }))
         }
         Err(e) => {
             if let Some(v) = store.vcenters.iter_mut().find(|v| v.id == id) {
@@ -188,7 +196,7 @@ fn onepassword(op: &str, v: &Value) -> Result<Value, String> {
                     onepass::cache(mode).items_of(vault.as_ref().map(|x| x.id.as_str())).unwrap_or_default()
                 }
             };
-            Ok(json!({ "items": items.iter().map(|i| json!({
+            Ok(json!({ "items": items.iter().filter(|i| !i.is_ssh_key()).map(|i| json!({
                 "vault": i.vault, "id": i.id, "title": i.title, "vault_name": i.vault_name, "username": i.username,
                 "reference": i.link().reference(), "label": i.link().label(),
             })).collect::<Vec<_>>() }))
@@ -370,6 +378,7 @@ fn act(v: &Value) -> Result<Value, String> {
                     *f = re(&g);
                 }
             }
+            omnix_core::look::repath_styles(sec_styles(&mut store, s(v, "sec")), &path, &new_path);
             save(&store)?;
             json!({ "path": new_path })
         }
@@ -403,6 +412,7 @@ fn act(v: &Value) -> Result<Value, String> {
             }
             manual.retain(|f| !f.is_empty());
             manual.dedup();
+            omnix_core::look::lift_styles(sec_styles(&mut store, s(v, "sec")), &path);
             save(&store)?;
             json!({ "moved": moved })
         }
@@ -471,7 +481,12 @@ fn act(v: &Value) -> Result<Value, String> {
             } else {
                 store.credential(id).cloned().ok_or_else(|| t!("Profilo non trovato.", "Profile not found.").to_string())?
             };
+            let old_ref = c.op_ref.clone();
             c = merge(&c, v)?;
+            if c.op_ref != old_ref && v.get("op_public_key").is_none() {
+                // Altro elemento: la chiave pubblica del precedente non vale più.
+                c.op_public_key.clear();
+            }
             if c.name.trim().is_empty() {
                 return Err(t!("Il profilo deve avere un nome.", "The profile needs a name.").into());
             }
@@ -618,6 +633,9 @@ fn act(v: &Value) -> Result<Value, String> {
                     if let Some(u) = cr.quick_username().filter(|u| !u.is_empty()).or_else(|| cr.resolve(false).ok().map(|r| r.username).filter(|u| !u.is_empty())) {
                         c2.username = u;
                     }
+                    c2.protocol = omnix_core::store::Protocol::Ssh;
+                    cr.prepare_ssh(&mut c2)?;
+                    c2.protocol = c.protocol;
                 }
                 let gw = crate::gateway_for(&store, &c)?;
                 let via = match &gw {

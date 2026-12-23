@@ -13,7 +13,7 @@ use crate::dialogs::PasswordChange;
 use crate::form::*;
 use crate::store::Store;
 use crate::util::*;
-use crate::vcenter::{parse_attr_list, AttrView, GroupBy, MissingAttr, VcenterSource};
+use crate::vcenter::{parse_attr_list, AttrView, GroupBy, MissingAttr, SourceKind, VcenterSource};
 
 const ID_LIST: i32 = 200;
 const ID_NEW: i32 = 201;
@@ -384,8 +384,8 @@ pub fn delete_credentials(owner: HWND, store: &mut Store, ids: &[u64]) -> bool {
     let vcs: Vec<String> = store.vcenters.iter().filter(|v| has(v.credential)).map(|v| v.name.clone()).collect();
     if !vcs.is_empty() {
         msg.push_str(&tf!(
-            "\n\nATTENZIONE: è l'accesso API di vCenter «{}». Senza credenziale la sincronizzazione smetterà di funzionare finché non ne scegli un'altra (Sorgenti vCenter).",
-            "\n\nWARNING: it is the API access of vCenter \"{}\". Without a credential the sync will stop working until you choose another one (vCenter sources).",
+            "\n\nATTENZIONE: è l'accesso API della sorgente «{}». Senza credenziale la sincronizzazione smetterà di funzionare finché non ne scegli un'altra (Sorgenti vCenter e Proxmox).",
+            "\n\nWARNING: it is the API access of the source \"{}\". Without a credential the sync will stop working until you choose another one (vCenter and Proxmox sources).",
             vcs.join("», «")
         ));
     }
@@ -401,6 +401,15 @@ pub fn delete_credentials(owner: HWND, store: &mut Store, ids: &[u64]) -> bool {
         store.remove_credential(c.id);
     }
     true
+}
+
+/// Suggerimento del campo Utente di un profilo 1Password (`key` = elemento «Chiave SSH»).
+fn op_user_cue(key: bool) -> &'static str {
+    if key {
+        t!("vuoto = utente della connessione", "empty = username of the connection")
+    } else {
+        t!("vuoto = dall'elemento 1Password", "empty = from the 1Password item")
+    }
 }
 
 /// Editor di un profilo credenziali.
@@ -432,7 +441,7 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
     }
     f.section("Account");
     let u = f.row_edit(t!("Utente", "Username"), ID_USER, &cred.username, 0);
-    set_cue(u, if cred.source == CredSource::OnePassword { t!("vuoto = dall'elemento 1Password", "empty = from the 1Password item") } else { t!("utente", "username") });
+    set_cue(u, if cred.source == CredSource::OnePassword { op_user_cue(cred.is_ssh_key()) } else { t!("utente", "username") });
     let d = f.row_edit(t!("Dominio", "Domain"), ID_DOMAIN, &cred.domain, 0);
     set_cue(d, t!("es. CONTOSO (facoltativo)", "e.g. CONTOSO (optional)"));
     let y0 = f.y();
@@ -457,10 +466,10 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
     };
     show(&f, cred.source == CredSource::OnePassword);
 
-    let op_sel = Rc::new(RefCell::new((cred.op_ref.clone(), cred.op_label.clone())));
+    let op_sel = Rc::new(RefCell::new((cred.op_ref.clone(), cred.op_label.clone(), cred.op_public_key.clone())));
     let op2 = op_sel.clone();
     let base = cred.clone();
-    let build = move |f: &Form, op: &(String, String)| -> Credential {
+    let build = move |f: &Form, op: &(String, String, String)| -> Credential {
         let mut c = base.clone();
         c.name = f.text(ID_NAME).trim().to_string();
         c.source = if f.combo_sel(ID_KIND) >= 1 { CredSource::OnePassword } else { CredSource::Local };
@@ -468,6 +477,7 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
         c.domain = f.text(ID_DOMAIN).trim().to_string();
         c.op_ref = op.0.clone();
         c.op_label = op.1.clone();
+        c.op_public_key = op.2.clone();
         c.op_access = (f.combo_sel(ID_KIND) == 2).then_some(OpMode::Desktop);
         c
     };
@@ -477,7 +487,7 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
         ID_KIND if code == CBN_SELCHANGE => {
             let op = f.combo_sel(ID_KIND) >= 1;
             show(f, op);
-            set_cue(f.item(ID_USER), if op { t!("vuoto = dall'elemento 1Password", "empty = from the 1Password item") } else { t!("utente", "username") });
+            set_cue(f.item(ID_USER), if op { op_user_cue(!op2.borrow().2.is_empty()) } else { t!("utente", "username") });
         }
         ID_OPBROWSE => {
             // Il selettore parte dal vault dell'elemento attuale (op://vault/elemento).
@@ -487,11 +497,23 @@ pub fn edit_credential(owner: HWND, cred: &Credential, is_new: bool) -> Option<(
             if let Some(Some(link)) = pick {
                 let (r, l) = (link.reference(), link.label());
                 set_text(f.item(ID_OPITEM), &l);
-                *op2.borrow_mut() = (r, l);
+                set_cue(f.item(ID_USER), op_user_cue(link.is_ssh_key()));
+                *op2.borrow_mut() = (r, l, link.public_key);
             }
         }
         ID_TEST => {
             let c = build2(f, &op2.borrow());
+            if c.is_ssh_key() {
+                // Nessuna password da leggere: si controlla che l'agent offra la chiave.
+                let state = with_wait_cursor(|| crate::sshagent::key_state(&c.op_public_key));
+                let (text, icon) = match (state.problem(), state) {
+                    (Some(p), _) => (p, MB_ICONWARNING),
+                    (None, crate::sshagent::KeyState::Ready) => (t!("L'agent SSH di 1Password è attivo e offre questa chiave.", "The 1Password SSH agent is running and offers this key."), MB_ICONINFORMATION),
+                    _ => (t!("L'agent SSH non ha risposto in tempo: sblocca 1Password e riprova.", "The SSH agent did not answer in time: unlock 1Password and try again."), MB_ICONWARNING),
+                };
+                message_box(f.hwnd, text, t!("Verifica credenziali", "Test credentials"), icon);
+                return;
+            }
             let typed = f.text(ID_PASS);
             let res = if c.source == CredSource::Local && !typed.is_empty() {
                 Ok(crate::creds::Resolved { username: c.username.clone(), domain: c.domain.clone(), password: Some(typed) })
@@ -567,14 +589,16 @@ pub fn manage_vcenters(owner: HWND, store: &mut Store) -> (bool, VcAction) {
             .iter()
             .map(|v| {
                 let last = if v.last_sync.is_empty() { t!("mai sincronizzato", "never synced").to_string() } else { format!("{}: {}", v.last_sync, v.last_result) };
-                format!("{}\t{}  ·  {}", v.name, v.url, last)
+                format!("{}\t{}  ·  {}  ·  {}", v.name, v.kind.label(), v.url, last)
             })
             .collect();
         const W: i32 = 640;
-        let mut f = Form::new(owner, t!("Sorgenti vCenter", "vCenter sources"), W, 360);
-        f.section(t!("vCenter configurati", "Configured vCenters"));
+        let mut f = Form::new(owner, t!("Sorgenti vCenter e Proxmox", "vCenter and Proxmox sources"), W, 360);
+        f.section(t!("Sorgenti configurate", "Configured sources"));
         f.row_list(ID_LIST, 170);
         f.list_set(ID_LIST, &items, sel.or(if items.is_empty() { None } else { Some(0) }));
+        let new_kind = Rc::new(std::cell::Cell::new(SourceKind::Vmware));
+        let k2 = new_kind.clone();
         f.button_bar(&[(ID_NEW, t!("Aggiungi…", "Add…"), 100), (ID_EDIT, t!("Modifica…", "Edit…"), 100), (ID_DEL, t!("Elimina", "Delete"), 100), (ID_SYNC, t!("Sincronizza ora", "Sync now"), 130)]);
         f.buttons_close(ID_CLOSE, W);
         f.fit_height(W);
@@ -589,6 +613,12 @@ pub fn manage_vcenters(owner: HWND, store: &mut Store) -> (bool, VcAction) {
                     f.close(IDOK_);
                 }
                 ID_NEW | ID_EDIT | ID_DEL | ID_SYNC => {
+                    if id == ID_NEW {
+                        match pick_kind(f.hwnd) {
+                            Some(k) => k2.set(k),
+                            None => return,
+                        }
+                    }
                     *a2.borrow_mut() = (id, s);
                     f.close(IDOK_);
                 }
@@ -604,12 +634,12 @@ pub fn manage_vcenters(owner: HWND, store: &mut Store) -> (bool, VcAction) {
         sel = s;
         match act {
             ID_NEW => {
-                if let Some(mut v) = edit_vcenter(owner, store, &VcenterSource::default(), true) {
+                if let Some(mut v) = edit_vcenter(owner, store, &VcenterSource::new_of(new_kind.get()), true) {
                     v.id = store.alloc_id();
                     let id = v.id;
                     store.vcenters.push(v);
                     changed = true;
-                    if message_box(owner, t!("Sincronizzare adesso questo vCenter?", "Sync this vCenter now?"), "Omnix", MB_YESNO | MB_ICONQUESTION) == IDYES {
+                    if message_box(owner, t!("Sincronizzare adesso questa sorgente?", "Sync this source now?"), "Omnix", MB_YESNO | MB_ICONQUESTION) == IDYES {
                         return (changed, VcAction::Sync(id));
                     }
                 }
@@ -663,26 +693,51 @@ pub fn manage_vcenters(owner: HWND, store: &mut Store) -> (bool, VcAction) {
     }
 }
 
+/// Menu per scegliere il tipo della nuova sorgente.
+fn pick_kind(owner: HWND) -> Option<SourceKind> {
+    use crate::gfx::glyph;
+    let items = vec![
+        crate::menu::Item::new(1, t!("vCenter o host ESXi", "vCenter or ESXi host"), true, false).with_glyph(glyph::VMWARE),
+        crate::menu::Item::new(2, "Proxmox VE", true, false).with_glyph(glyph::PROXMOX),
+    ];
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+    }
+    crate::menu::popup(owner, items, pt.x, pt.y, 200.0).map(|i| if i == 2 { SourceKind::Proxmox } else { SourceKind::Vmware })
+}
+
 pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: bool) -> Option<VcenterSource> {
     const W: i32 = 560;
-    let title = if is_new { t!("Aggiungi vCenter", "Add vCenter").to_string() } else { format!("vCenter - {}", src.name) };
+    let title = if is_new { tf!("Aggiungi {}", "Add {}", src.kind.label()) } else { format!("{} - {}", src.kind.label(), src.name) };
+    let kind = src.kind;
+    let pve = kind == SourceKind::Proxmox;
     let mut f = Form::new(owner, &title, W, 600);
     let (cnames, cids) = cred_choices(store, t!("(scegli un profilo)", "(choose a profile)"));
 
     f.section(t!("Connessione", "Connection"));
     let name = f.row_edit(t!("Nome", "Name"), ID_NAME, &src.name, 0);
     let url = f.row_edit(t!("Indirizzo", "Address"), ID_URL, &src.url, 0);
-    set_cue(url, t!("es. vcenter.contoso.local", "e.g. vcenter.contoso.local"));
+    set_cue(
+        url,
+        if pve { t!("es. pve.contoso.local (porta 8006 se non indicata)", "e.g. pve.contoso.local (port 8006 if not given)") } else { t!("es. vcenter.contoso.local", "e.g. vcenter.contoso.local") },
+    );
     f.row_combo_s(t!("Credenziale", "Credential"), ID_VCCRED, &cnames, index_of(&cids, src.credential));
     f.set_combo_icons(ID_VCCRED, cred_icons(store, &cids));
     f.row_check(t!("Ignora errori del certificato (self-signed)", "Ignore certificate errors (self-signed)"), ID_IGNCERT, src.ignore_cert);
+    if pve {
+        f.note_line(t!(
+            "Profilo: utente e realm (es. root e pam nel campo Dominio), oppure un token API: utente «omnix@pve!token» e il segreto come password.",
+            "Profile: user and realm (e.g. root, with pam in the Domain field), or an API token: username \"omnix@pve!token\" and the secret as password."
+        ));
+    }
 
     f.section(t!("Importazione", "Import"));
-    let groups: Vec<String> = GroupBy::ALL.iter().map(|g| g.label().to_string()).collect();
+    let groups: Vec<String> = GroupBy::ALL.iter().map(|g| g.label_for(kind).to_string()).collect();
     f.row_combo_s(t!("Raggruppa per", "Group by"), ID_GROUPBY, &groups, GroupBy::ALL.iter().position(|g| *g == src.group_by).unwrap_or(0));
     let attrs = f.row_edit_button(t!("Attributi", "Attributes"), ID_ATTRS, &src.group_attrs.join(", "), ID_ATTRBTN);
-    set_cue(attrs, t!("uno per livello, es. company, business unit", "one per level, e.g. company, business unit"));
-    let missing: Vec<String> = MissingAttr::ALL.iter().map(|m| m.label().to_string()).collect();
+    set_cue(attrs, if pve { t!("uno per livello, es. pool, node", "one per level, e.g. pool, node") } else { t!("uno per livello, es. company, business unit", "one per level, e.g. company, business unit") });
+    let missing: Vec<String> = MissingAttr::ALL.iter().map(|m| m.label_for(kind).to_string()).collect();
     f.row_combo_s(t!("Se l'attributo manca", "If the attribute is missing"), ID_MISSING, &missing, MissingAttr::ALL.iter().position(|m| *m == src.missing_attr).unwrap_or(0));
     let root = f.row_edit(t!("Cartella radice", "Root folder"), ID_ROOT, &src.root, 0);
     set_cue(root, t!("vuoto = nome della sorgente", "empty = source name"));
@@ -706,8 +761,8 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
 
     f.section(t!("Credenziali delle VM", "VM credentials"));
     f.note_line(t!(
-        "Le credenziali delle connessioni si assegnano con Impostazioni › Regole…, anche in base ai custom attribute del vCenter.",
-        "Connection credentials are assigned with Settings › Rules…, also based on vCenter custom attributes."
+        "Le credenziali delle connessioni si assegnano con Impostazioni › Regole…, anche in base agli attributi della sorgente.",
+        "Connection credentials are assigned with Settings › Rules…, also based on the source attributes."
     ));
     f.buttons(t!("Salva", "Save"), W);
     f.fit_height(W);
@@ -733,15 +788,15 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
         ID_ATTRBTN => pick_attribute(f, &base, &all_creds, &cids2),
         IDOK_ => {
             if f.text(ID_URL).trim().is_empty() {
-                message_box(f.hwnd, t!("Specifica l'indirizzo del vCenter.", "Enter the vCenter address."), "Omnix", MB_ICONWARNING);
+                message_box(f.hwnd, t!("Specifica l'indirizzo del server.", "Enter the server address."), "Omnix", MB_ICONWARNING);
                 return;
             }
             if GroupBy::from_index(f.combo_sel(ID_GROUPBY)) == GroupBy::Attribute && parse_attr_list(&f.text(ID_ATTRS)).is_empty() {
                 message_box(
                     f.hwnd,
                     t!(
-                        "Indica almeno un custom attribute per il raggruppamento (pulsante … per sceglierli dal vCenter).",
-                        "Enter at least one custom attribute for grouping (… button to choose them from vCenter)."
+                        "Indica almeno un attributo per il raggruppamento (pulsante … per sceglierli).",
+                        "Enter at least one attribute for grouping (… button to choose them)."
                     ),
                     "Omnix",
                     MB_ICONWARNING,
@@ -756,8 +811,8 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
                 message_box(
                     f.hwnd,
                     &tf!(
-                        "La cartella radice \"{root}\" è già usata da \"{}\". Ogni vCenter o host ESXi deve avere la sua: cambia il nome o la cartella radice.",
-                        "The root folder \"{root}\" is already used by \"{}\". Each vCenter or ESXi host needs its own: change the name or the root folder.",
+                        "La cartella radice \"{root}\" è già usata da \"{}\". Ogni sorgente deve avere la sua: cambia il nome o la cartella radice.",
+                        "The root folder \"{root}\" is already used by \"{}\". Each source needs its own: change the name or the root folder.",
                         other.name
                     ),
                     "Omnix",
@@ -769,8 +824,8 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
                 message_box(
                     f.hwnd,
                     t!(
-                        "Scegli il profilo di credenziali per accedere al vCenter (crealo da Impostazioni › Credenziali).",
-                        "Choose the credential profile used to access vCenter (create it in Settings › Credentials)."
+                        "Scegli il profilo di credenziali per accedere al server (crealo da Impostazioni › Credenziali).",
+                        "Choose the credential profile used to access the server (create it in Settings › Credentials)."
                     ),
                     "Omnix",
                     MB_ICONWARNING,
@@ -788,7 +843,7 @@ pub fn edit_vcenter(owner: HWND, store: &Store, src: &VcenterSource, is_new: boo
     let mut v = src.clone();
     v.name = f.text(ID_NAME).trim().to_string();
     if v.name.is_empty() {
-        v.name = "vCenter".into();
+        v.name = kind.label().into();
     }
     v.url = f.text(ID_URL).trim().to_string();
     v.credential = cids[f.combo_sel(ID_VCCRED)];
@@ -828,8 +883,8 @@ fn edit_attr_views(owner: HWND, attrs: &Rc<RefCell<Vec<AttrView>>>, found: &std:
     let mut f = Form::new(owner, t!("Attributi mostrati", "Shown attributes"), W, 520);
     f.paragraph(
         t!(
-            "Come compaiono i custom attribute del vCenter nel tooltip delle schede e nella Dashboard, in questo ordine. L'elenco si completa da solo a ogni sincronizzazione: gli attributi nuovi ricevono un'icona in base al nome, e quelli con nomi come note o password partono come sensibili (il valore non viene salvato in Omnix).",
-            "How the vCenter custom attributes appear in the tab tooltip and in the Dashboard, in this order. The list fills in by itself at every sync: new attributes get an icon based on their name, and those named like note or password start as sensitive (the value is not saved in Omnix)."
+            "Come compaiono gli attributi delle VM nel tooltip delle schede e nella Dashboard, in questo ordine. L'elenco si completa da solo a ogni sincronizzazione: gli attributi nuovi ricevono un'icona in base al nome, e quelli con nomi come note o password partono come sensibili (il valore non viene salvato in Omnix).",
+            "How the VM attributes appear in the tab tooltip and in the Dashboard, in this order. The list fills in by itself at every sync: new attributes get an icon based on their name, and those named like note or password start as sensitive (the value is not saved in Omnix)."
         ),
         Some((crate::gfx::glyph::LIST, crate::theme::pal().accent)),
     );
@@ -957,11 +1012,14 @@ fn pick_attribute(f: &Form, base: &VcenterSource, creds: &[Credential], cids: &[
     src.url = f.text(ID_URL).trim().to_string();
     src.ignore_cert = f.checked(ID_IGNCERT);
     let cred_id = cids.get(f.combo_sel(ID_VCCRED)).copied().unwrap_or(0);
-    let Some(cred) = creds.iter().find(|c| c.id == cred_id) else {
+    // Gli attributi di Proxmox sono fissi: non serve collegarsi.
+    let pve = src.kind == SourceKind::Proxmox;
+    let no_cred = Credential::default();
+    let Some(cred) = creds.iter().find(|c| c.id == cred_id).or(pve.then_some(&no_cred)) else {
         message_box(f.hwnd, t!("Scegli prima indirizzo e credenziale del vCenter: gli attributi vengono letti da lì.", "First choose the vCenter address and credential: the attributes are read from there."), "Omnix", MB_ICONINFORMATION);
         return;
     };
-    if src.url.is_empty() {
+    if src.url.is_empty() && !pve {
         message_box(f.hwnd, t!("Specifica prima l'indirizzo del vCenter.", "First enter the vCenter address."), "Omnix", MB_ICONINFORMATION);
         return;
     }

@@ -636,6 +636,10 @@ pub struct RdpSession {
     gw: Option<crate::gateway::Spec>,
     tunnel: Option<crate::gateway::Tunnel>,
     tunnel_busy: bool,
+    /// Dimensioni attuali del desktop remoto (chieste alla connessione o accettate dopo).
+    remote: (i32, i32),
+    /// Risoluzione appena cambiata dal menu: se il server non la accetta, lo si dice.
+    view_changed: bool,
     /// Schermo intero del controllo: la risoluzione remota segue il monitor, non la scheda.
     full_screen: bool,
 }
@@ -680,6 +684,8 @@ impl RdpSession {
             gw: None,
             tunnel: None,
             tunnel_busy: false,
+            remote: (0, 0),
+            view_changed: false,
             full_screen: false,
         });
         unsafe {
@@ -841,8 +847,12 @@ impl RdpSession {
         if !c.domain.is_empty() {
             put(&d, "Domain", Arg::Str(&c.domain));
         }
-        put(&d, "DesktopWidth", Arg::I32(cw));
-        put(&d, "DesktopHeight", Arg::I32(ch));
+        // Risoluzione fissa della connessione, altrimenti grande come la scheda.
+        let fixed = c.rdp_view.fixed();
+        let (dw, dh) = fixed.unwrap_or((cw, ch));
+        self.remote = (dw, dh);
+        put(&d, "DesktopWidth", Arg::I32(dw));
+        put(&d, "DesktopHeight", Arg::I32(dh));
         put(&d, "ColorDepth", Arg::I32(32));
         let via = self.gw.as_ref().map(|g| tf!(" via «{}»", " via \"{}\"", g.label)).unwrap_or_default();
         put(&d, "ConnectingText", Arg::Str(&tf!("Connessione a {}{via}…", "Connecting to {}{via}…", c.host)));
@@ -854,7 +864,7 @@ impl RdpSession {
             put(&adv, "AuthenticationLevel", Arg::I32(if check { 2 } else { 0 }));
             put(&adv, "EnableAutoReconnect", Arg::Bool(true));
             put(&adv, "MaxReconnectAttempts", Arg::I32(20));
-            put(&adv, "SmartSizing", Arg::Bool(false));
+            put(&adv, "SmartSizing", Arg::Bool(fixed.is_some()));
             put(&adv, "BitmapPersistence", Arg::I32(1));
             put(&adv, "Compress", Arg::I32(1));
             put(&adv, "GrabFocusOnConnect", Arg::Bool(true));
@@ -900,7 +910,9 @@ impl RdpSession {
         self.state = RdpState::Connecting;
         self.logged_in = false;
         self.full_screen = false;
+        self.view_changed = false;
         self.message.clear();
+        self.place_control(cw, ch);
         if let Some(d) = self.disp.clone() {
             if let Err(e) = invoke(&d, "Connect", DISPATCH_METHOD, &[]) {
                 log(&format!("Connect: {e}"));
@@ -1188,11 +1200,46 @@ impl RdpSession {
 
     fn on_size(&mut self, cw: i32, ch: i32) {
         if !self.ax.is_invalid() {
+            self.place_control(cw, ch);
             unsafe {
-                let _ = MoveWindow(self.ax, 0, 0, cw, ch, true);
                 // Aggiornamento risoluzione remota con debounce.
                 SetTimer(Some(self.hwnd), TIMER_RESIZE, 400, None);
             }
+        }
+    }
+
+    /// Posizione del controllo nella scheda: tutta l'area, oppure, con una risoluzione fissa,
+    /// un rettangolo centrato con le proporzioni del desktop remoto (mai ingrandito).
+    fn place_control(&self, cw: i32, ch: i32) {
+        if self.ax.is_invalid() {
+            return;
+        }
+        let (x, y, w, h) = match self.conn.rdp_view.fixed() {
+            Some(_) => crate::rdpview::fit(self.remote, (cw, ch)),
+            None => (0, 0, cw, ch),
+        };
+        unsafe {
+            let _ = MoveWindow(self.ax, x, y, w, h, true);
+            // Il bordo attorno lo disegna il contenitore.
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    /// Cambia risoluzione e scala di questa sessione (anche nelle riconnessioni della scheda).
+    pub fn set_view(&mut self, v: crate::rdpview::RdpView) {
+        if self.conn.rdp_view == v {
+            return;
+        }
+        self.conn.rdp_view = v;
+        if self.state == RdpState::Disconnected {
+            return;
+        }
+        if let Some(adv) = self.disp.as_ref().and_then(|d| advanced(d, "AdvancedSettings", 9)) {
+            put(&adv, "SmartSizing", Arg::Bool(v.fixed().is_some()));
+        }
+        self.view_changed = true;
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_RESIZE, 50, None);
         }
     }
 
@@ -1222,16 +1269,14 @@ impl RdpSession {
                 let _ = GetClientRect(self.hwnd, &mut rc);
             }
         }
-        let (cw, ch) = (rc.right - rc.left, rc.bottom - rc.top);
+        let (cw, ch) = self.conn.rdp_view.fixed().unwrap_or((rc.right - rc.left, rc.bottom - rc.top));
         if cw < 200 || ch < 200 {
             return;
         }
-        let dpi = dpi_of(self.hwnd);
-        let desktop_scale = ((dpi * 100 / 96) as i32).clamp(100, 500);
-        let device_scale = if desktop_scale >= 175 { 180 } else if desktop_scale >= 125 { 140 } else { 100 };
+        let (desktop_scale, device_scale) = self.conn.rdp_view.scale_factors(dpi_of(self.hwnd));
         // Larghezza pari: alcuni server rifiutano dimensioni dispari.
         let cw = cw & !1;
-        call(
+        let ok = call(
             d,
             "UpdateSessionDisplaySettings",
             &[
@@ -1244,6 +1289,25 @@ impl RdpSession {
                 Arg::I32(device_scale),
             ],
         );
+        if ok {
+            self.remote = (cw, ch);
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        self.place_control(rc.right, rc.bottom);
+        if std::mem::take(&mut self.view_changed) && !ok {
+            crate::transfer::post_status(
+                self.hwnd.0 as isize,
+                t!(
+                    "Il server non cambia risoluzione a sessione aperta: la nuova impostazione vale dalla prossima riconnessione della scheda.",
+                    "The server cannot change resolution while connected: the new setting applies the next time the tab reconnects."
+                )
+                .into(),
+                crate::transfer::Kind::Error,
+            );
+        }
     }
 
     fn on_event(&mut self, kind: usize, arg: isize) {

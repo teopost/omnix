@@ -27,6 +27,10 @@ icona sul desktop e avvio con Windows. La disinstallazione lascia i dati in `%AP
 - **RDP integrato** nelle schede tramite il controllo ActiveX di Microsoft (`mstscax.dll`, lo
   stesso motore di `mstsc.exe`): NLA/CredSSP, RD Gateway, sessione admin, redirezione appunti e
   dischi, adattamento automatico della risoluzione al ridimensionamento, schermo intero.
+  **Risoluzione e scala** (Opzioni, o tasto destro sulla scheda per cambiarle al volo solo lì):
+  di norma seguono la scheda e lo schermo; una risoluzione fissa, anche personalizzata, si
+  rimpicciolisce in proporzione se non sta nella scheda. I server senza ridimensionamento
+  dinamico la cambiano alla riconnessione.
   **Programma all'avvio** (Opzioni): al posto del desktop si apre solo quel programma, es.
   `mmc.exe dsa.msc` per Utenti e computer di Active Directory; chiudendolo la sessione termina.
   Il server può ignorarlo se una policy lo impedisce.
@@ -101,6 +105,8 @@ sceglierla o di tornare ad «Automatica».
 una cartella) › «Nuova cartella…» per organizzare i profili come preferisci, anche con
 sottocartelle. Trascina un profilo su una cartella per spostarlo, sull'intestazione Credenziali
 per toglierlo dalle cartelle, oppure fra due profili per metterlo lì (passa nella loro cartella).
+Anche le cartelle si trascinano, con tutto il contenuto: su un'altra cartella per annidarle,
+sull'intestazione Credenziali per riportarle al primo livello.
 Sulla cartella: «Rinomina cartella…» (F2), «Elimina cartella» (Canc: i profili non vengono
 eliminati, salgono di un livello) e «Nuova credenziale…», che la crea già lì dentro. Le cartelle
 servono solo a organizzare il pannello: non cambiano quali credenziali usano le connessioni.
@@ -142,6 +148,24 @@ Ordine con cui si sceglie la credenziale: scelta a mano sulla connessione › el
 collegato › regole › utente e password della connessione. Utente e password si leggono dai campi
 dell'elemento («Nome utente»/«username» e «password»). Nelle regole c'è la condizione «Elemento
 1Password» (es. «è vuoto» per trovare le VM ancora senza credenziali).
+
+### Chiavi SSH di 1Password
+
+Le connessioni SSH possono usare un elemento 1Password di tipo **Chiave SSH**: si sceglie come gli
+altri elementi (nella connessione, o in un profilo di credenziali, quindi anche con le regole e
+nei gateway SSH). Nell'elenco è indicato come «chiave SSH».
+
+- La **chiave privata non esce da 1Password**: Omnix legge e salva solo quella pubblica, e la
+  firma la fa l'**agent SSH** dell'app 1Password, che chiede conferma (es. Windows Hello).
+- Serve l'app 1Password con l'agent attivo (*Impostazioni › Sviluppatore*). Il servizio di Windows
+  «OpenSSH Authentication Agent» deve essere disabilitato: usa lo stesso canale.
+- Di norma l'agent offre solo le chiavi del vault personale: i vault condivisi si aggiungono nel
+  file `agent.toml` di 1Password. Se la chiave non è disponibile Omnix lo segnala; nel profilo si
+  controlla con «Verifica».
+- L'utente è quello del profilo o, se vuoto, quello della connessione.
+- Vale per terminale, comandi, copia di file e tunnel dei gateway. Non per il programma `herdr`.
+- Chiavi gestite da 1Password: Ed25519 e RSA. Se sostituisci la chiave nell'elemento, sceglilo di
+  nuovo in Omnix.
 
 ## VNC
 
@@ -269,7 +293,8 @@ migrazione»). Compaiono nella sezione «Spazi di lavoro» in cima al pannello.
 - **Cartelle**: tasto destro sull'intestazione «Spazi di lavoro» (o su uno spazio di lavoro, o su
   una cartella) › «Nuova cartella…», anche con sottocartelle. Trascina uno spazio di lavoro su una
   cartella per spostarlo, sull'intestazione per toglierlo dalle cartelle, oppure fra due spazi di
-  lavoro per metterlo lì. Sulla cartella: «Rinomina cartella…» (F2) ed «Elimina cartella» (Canc:
+  lavoro per metterlo lì. Anche le cartelle si trascinano, una dentro l'altra o
+  sull'intestazione per riportarle al primo livello. Sulla cartella: «Rinomina cartella…» (F2) ed «Elimina cartella» (Canc:
   gli spazi di lavoro che contiene salgono di un livello). Uno spazio di lavoro salvato con una
   cartella selezionata nasce dentro di essa. «Ultima sessione» resta sempre fuori dalle cartelle.
 
@@ -298,7 +323,7 @@ nel tasto destro sulla scheda.
 
 ## vCenter
 
-Impostazioni › **Sorgenti vCenter…** (o "Aggiungi vCenter" nella Dashboard):
+Impostazioni › **Sorgenti vCenter e Proxmox…** (o "Aggiungi vCenter" nella Dashboard):
 
 - indirizzo del vCenter e profilo di credenziali per accedervi (API SOAP `/sdk`, una sola
   chiamata per tutte le VM, inclusi i custom attribute);
@@ -308,7 +333,9 @@ Impostazioni › **Sorgenti vCenter…** (o "Aggiungi vCenter" nella Dashboard):
   Le VM senza il primo attributo vanno in «Senza <attributo>» o nelle cartelle vCenter;
   se manca un livello successivo ci si ferma al precedente; oppure **Sistema operativo**:
   famiglia › versione (es. `Windows › Windows Server 2019`, `Linux › Ubuntu Linux`), con le VM
-  senza SO riportato in «SO non rilevato»;
+  senza SO riportato in «SO non rilevato». Il criterio si cambia al volo anche con il tasto destro
+  sulla cartella radice del vCenter › **Raggruppa per**: le VM già importate si spostano subito,
+  senza attendere una sincronizzazione;
 - **Attributi mostrati…**: come compaiono i custom attribute nel tooltip delle schede e nella
   Dashboard. Per ogni attributo si sceglie icona, etichetta, ordine e se mostrarlo. L'elenco si
   completa da solo a ogni sincronizzazione: gli attributi nuovi ricevono un'icona in base al nome
@@ -330,6 +357,28 @@ La sincronizzazione aggiunge le VM nuove, aggiorna nome/host/cartella/dati di qu
 rimuove quelle cancellate da vCenter. Non tocca le connessioni create a mano. Le credenziali delle
 VM si assegnano con le **Regole** (sotto). Le annotazioni delle VM **non** vengono importate come note
 salvo opzione esplicita (spesso contengono password in chiaro). Può partire all'avvio.
+
+## Proxmox
+
+Impostazioni › **Sorgenti vCenter e Proxmox…** › Aggiungi (o «+» › **Aggiungi Proxmox…**). Funziona come
+vCenter (stessa cartella radice, sincronizzazione, regole, VM spente, cambio veloce di «Raggruppa
+per») e legge macchine virtuali e container LXC da un nodo singolo o da un cluster Proxmox VE:
+
+- **indirizzo**: `pve.contoso.local`, porta 8006 se non indicata; in un cluster basta un nodo;
+- **accesso**: utente e password, con il realm (`pam`, `pve`, dominio) nel campo Dominio del profilo
+  o dopo la @; oppure un **token API**: utente `omnix@pve!token`, segreto come password. Con la verifica in due
+  passaggi serve il token;
+- **permessi**: sola lettura, ruolo `PVEAuditor` su `/`. Per leggere IP, nome host e versione del sistema
+  dal guest agent serve anche `VM.GuestAgent.Audit` (Proxmox VE 9) o `VM.Monitor` (versioni precedenti), se il ruolo non lo
+  comprende. Un token con «Privilege Separation» ha permessi propri, da assegnare al token;
+- **raggruppamento**: Cluster › pool, Cluster, Sistema operativo, oppure per attributo: `node`, `pool`,
+  `tags`, `type` (QEMU o LXC), utilizzabili anche nelle regole e nei filtri;
+- **guest agent**: senza `qemu-guest-agent` l'IP si conosce solo se è impostato con cloud-init, e il sistema
+  operativo è quello generico scelto nella VM. A VM spenta restano gli ultimi dati letti;
+- Windows → RDP, Linux e container → SSH.
+
+Se Proxmox non mostra nessuna VM (permessi mancanti) la sincronizzazione si ferma con un errore e
+non rimuove le connessioni già importate.
 
 ## Regole
 
@@ -386,6 +435,8 @@ regole equivalenti al primo avvio.
   aprendo una connessione o con Esc. Senza sessioni aperte il pannello resta fisso.
 - **Colori e icone**: tasto destro su una cartella o connessione › Colore… / Icona…. Le
   connessioni ereditano il colore della cartella; il colore tinge anche la scheda aperta.
+  Vale anche per le cartelle di Credenziali e Spazi di lavoro: profili e spazi di lavoro
+  prendono il colore della loro cartella, nel pannello.
   Tasto destro su una scheda › **Colore scheda** per dare a quella scheda un colore suo
   (es. due sessioni della stessa connessione), finché resta aperta.
 - **Ricerca rapida (Alt+Spazio)**: le connessioni già aperte hanno l'etichetta «aperta» (verde se
@@ -396,6 +447,10 @@ regole equivalenti al primo avvio.
 - **Preferiti**: tasto destro su una connessione › Aggiungi ai preferiti. Le connessioni
   (manuali o VM del vCenter) compaiono anche nella sezione ★ Preferiti in cima al pannello,
   restando nella loro cartella; il segno sopravvive alle sincronizzazioni.
+- **Vai a** (tasto destro su una connessione): sposta la selezione del pannello sulla credenziale
+  che usa (scelta a mano o data da una regola) o sul suo gateway SSH, aprendo sezione e cartelle;
+  dai Preferiti porta anche alla connessione nella sua cartella. Compare solo se c'è un
+  collegamento; un'eventuale ricerca attiva viene azzerata.
 - **Copia negli appunti** (tasto destro su una connessione): nome utente, password, indirizzo IP
   e host, con la credenziale effettiva (regola o profilo, anche 1Password). La password è esclusa
   dalla cronologia degli appunti (Win+V) e viene cancellata dopo 30 secondi o all'uscita.
