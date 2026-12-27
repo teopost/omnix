@@ -237,6 +237,9 @@ const M_SCALE: u16 = 3020;
 const M_CMD_WOL: u16 = 1971;
 const M_CMDS: u16 = 1972;
 const M_NEW_LOCAL: u16 = 1973;
+/// Trasferisci file (SFTP): dalla connessione selezionata e dalla scheda attiva.
+const M_FILES: u16 = 1974;
+const M_TAB_FILES: u16 = 1975;
 const M_TRAY_OPEN: u16 = 1602;
 const M_EXIT: u16 = 1603;
 
@@ -876,6 +879,7 @@ fn menu_glyph(id: u16) -> Option<char> {
     Some(match id {
         M_CONNECT => glyph::PLAY,
         M_EXTERNAL => glyph::OPEN_EXTERNAL,
+        M_FILES | M_TAB_FILES => glyph::TRANSFER,
         M_EDIT => glyph::EDIT,
         M_DUPLICATE => glyph::COPY,
         M_DELETE => glyph::DELETE,
@@ -961,6 +965,11 @@ fn vm_attr_rows(sources: &[crate::vcenter::VcenterSource], conn: &Connection, vm
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     rows.into_iter().map(|(_, _, g, l, v)| (g, l, v)).collect()
+}
+
+/// La connessione può aprire «Trasferisci file» (SFTP).
+fn has_files(c: &Connection) -> bool {
+    c.protocol == Protocol::Ssh && !c.host.trim().is_empty()
 }
 
 fn proto_color(p: Protocol) -> u32 {
@@ -5792,18 +5801,23 @@ impl App {
         const T_CONNECT: u16 = 1;
         const T_EDIT: u16 = 2;
         const T_SHOW: u16 = 3;
-        let items = vec![
+        const T_FILES: u16 = 4;
+        let mut items = vec![
             crate::menu::Item::new(T_CONNECT, t!("Connetti", "Connect"), true, false).with_glyph(glyph::PLAY),
             crate::menu::Item::new(T_EDIT, t!("Modifica…", "Edit…"), true, false).with_glyph(glyph::EDIT),
             crate::menu::Item::separator(),
             crate::menu::Item::new(T_SHOW, t!("Mostra nel pannello", "Show in panel"), true, false).with_glyph(glyph::OPEN_PANE),
         ];
+        if self.store.get(id).is_some_and(has_files) {
+            items.insert(1, crate::menu::Item::new(T_FILES, t!("Trasferisci file…", "Transfer files…"), true, false).with_glyph(glyph::TRANSFER));
+        }
         let mut pt = POINT::default();
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
         match crate::menu::popup(self.hwnd, items, pt.x + 2, pt.y + 2, 0.0) {
             Some(T_CONNECT) => self.connect_id(id),
+            Some(T_FILES) => self.open_files(self.store.get(id).cloned()),
             Some(T_EDIT) => {
                 let back = self.sel.clone();
                 self.sel = Some(Key::Conn(id));
@@ -5957,6 +5971,7 @@ impl App {
         let mut items: Vec<crate::menu::Item> = Self::menu_items(&[
             (M_CONNECT, &connect_label, is_conn, false),
             (M_EXTERNAL, t!("Connetti con client esterno", "Connect with external client"), one, false),
+            (M_FILES, t!("Trasferisci file…", "Transfer files…"), one && ids.first().and_then(|id| self.store.get(*id)).is_some_and(has_files), false),
             (0, "", true, false),
             (M_EDIT, t!("Modifica…\tF2", "Edit…\tF2"), one, false),
             (M_DESC, t!("Descrizione…", "Description…"), is_conn, false),
@@ -5972,7 +5987,7 @@ impl App {
             }
         }
         // Comandi, subito dopo i modi di connettersi.
-        items.insert(2, crate::menu::Item::submenu(t!("Comandi", "Commands"), is_conn, self.command_items(&ids)).with_glyph(glyph::TERMINAL));
+        items.insert(3, crate::menu::Item::submenu(t!("Comandi", "Commands"), is_conn, self.command_items(&ids)).with_glyph(glyph::TERMINAL));
         items.push(crate::menu::Item::submenu(t!("Copia negli appunti", "Copy to clipboard"), one && remote, Self::copy_items(M_COPY_USER)).with_glyph(glyph::COPY));
         {
             use crate::menu::Item;
@@ -6187,6 +6202,20 @@ impl App {
         }
     }
 
+    /// Apre la finestra «Trasferisci file» di una connessione SSH.
+    fn open_files(&mut self, c: Option<Connection>) {
+        let Some(c) = c.filter(has_files) else { return };
+        match crate::gateway::spec_for(&self.store, c.ssh_gateway) {
+            Ok(gw) => {
+                let cred = self.cred_for(&c).0;
+                crate::files::open(self.hwnd, c, cred, gw);
+            }
+            Err(e) => {
+                message_box(self.hwnd, &e, t!("Gateway SSH", "SSH gateway"), MB_ICONWARNING);
+            }
+        }
+    }
+
     /// Accendi (Wake-on-LAN) le connessioni selezionate.
     fn wake_selected(&mut self) {
         let conns: Vec<Connection> = self.selected_ids().iter().filter_map(|id| self.store.get(*id).cloned()).collect();
@@ -6258,6 +6287,7 @@ impl App {
             (if multi { M_TABS_RECONNECT } else { M_RECONNECT }, reconnect.as_str(), true, false),
             (M_FULLSCREEN, t!("Schermo intero\tCtrl+Shift+Invio", "Full screen\tCtrl+Shift+Enter"), is_rdp && !multi, false),
             (M_DETACH, t!("Apri in una finestra separata", "Open in a separate window"), !multi, false),
+            (M_TAB_FILES, t!("Trasferisci file…", "Transfer files…"), !multi && self.active.checked_sub(1).and_then(|i| self.sessions.get(i)).is_some_and(|s| has_files(s.conn())), false),
             (if multi { M_TABS_CAD } else { M_VNC_CAD }, t!("Invia Ctrl+Alt+Canc", "Send Ctrl+Alt+Del"), if multi { any_cad } else { is_vnc || is_rdp }, false),
             (0, "", true, false),
         ]);
@@ -8427,6 +8457,7 @@ shell working directory:s:{}
         self.store.ui.theme = mode.to_string();
         theme::apply_mode(mode);
         self.apply_theme();
+        crate::files::theme_changed();
         let _ = self.store.save();
     }
 
@@ -8847,6 +8878,12 @@ shell working directory:s:{}
                 }
             }
             M_CMD_WOL => self.wake_selected(),
+            M_FILES => self.open_files(self.selected_conn().and_then(|id| self.store.get(id)).cloned()),
+            M_TAB_FILES => {
+                // Connessione salvata, o quella della scheda per una connessione rapida.
+                let c = self.active.checked_sub(1).and_then(|i| self.sessions.get(i)).map(|s| self.store.get(s.conn().id).unwrap_or(s.conn()).clone());
+                self.open_files(c);
+            }
             n if (M_RES..=M_RES + crate::rdpview::RESOLUTIONS.len() as u16).contains(&n) => {
                 let (w, h) = if n == M_RES { (0, 0) } else { crate::rdpview::RESOLUTIONS[(n - M_RES - 1) as usize] };
                 self.set_tabs_view(|v| {
@@ -9358,6 +9395,13 @@ shell working directory:s:{}
     }
 
     fn on_close(&mut self) -> bool {
+        // Non durante un aggiornamento o un riavvio: lì l'uscita è già decisa.
+        if !self.quitting_update
+            && crate::files::pending() > 0
+            && message_box(self.hwnd, t!("Ci sono file in corso di copia. Interrompere la copia e uscire?", "Files are being copied. Stop the copy and exit?"), "Omnix", MB_YESNO | MB_ICONQUESTION) != IDYES
+        {
+            return false;
+        }
         let active = self.sessions.len() + self.external.len();
         if active > 0 && !self.quitting_update {
             // La casella è la stessa preferenza "Riapri all'avvio le sessioni aperte alla
@@ -9759,6 +9803,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if s == "ImmersiveColorSet" && app.store.ui.theme != "dark" && app.store.ui.theme != "light" {
                         theme::apply_mode("system");
                         app.apply_theme();
+                        crate::files::theme_changed();
                     }
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)

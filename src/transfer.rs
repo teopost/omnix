@@ -130,6 +130,30 @@ pub fn ask_remote_dir(owner: HWND, conn: &Connection, files: &[PathBuf]) -> Opti
 
 
 
+/// Gateway e password per un ssh lanciato da Omnix senza terminale (la password la dà askpass).
+/// Va chiamata prima di aggiungere gli argomenti della connessione.
+pub fn ssh_auth(cmd: &mut std::process::Command, conn: &Connection, askpass: &AskPass, gw: Option<&crate::gateway::Spec>, tag: &str) -> Result<(), String> {
+    if let Some(g) = gw {
+        let conf = g.write_conf().map_err(|e| tf!("Gateway SSH: {e}", "SSH gateway: {e}"))?;
+        cmd.args(["-F", &conf, "-J", &g.alias]);
+        cmd.env("OMNIX_ASKPASS_HOPS", g.hops_env());
+    }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let nonce = format!("{tag}-{}-{}-{now}", std::process::id(), conn.id);
+    cmd.env("SSH_ASKPASS", exe).env("SSH_ASKPASS_REQUIRE", "force").env("OMNIX_ASKPASS_NONCE", nonce);
+    match askpass {
+        AskPass::Target(t) => {
+            cmd.env("OMNIX_ASKPASS_TARGET", t);
+        }
+        AskPass::Op(r) => {
+            cmd.env("OMNIX_ASKPASS_OP", r);
+        }
+        AskPass::None => {}
+    }
+    Ok(())
+}
+
 /// Avvia l'upload in background; esito nella barra di stato.
 pub fn scp_upload(notify: HWND, conn: Connection, askpass: AskPass, files: Vec<PathBuf>, dir: String, gw: Option<crate::gateway::Spec>) {
     let notify = notify.0 as isize;

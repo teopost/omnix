@@ -598,6 +598,12 @@ pub mod glyph {
     pub const GLOBE: char = '\u{E774}';
     pub const IMPORT: char = '\u{E8B5}';
     pub const DOWNLOAD: char = '\u{E896}';
+    pub const UPLOAD: char = '\u{E898}';
+    pub const UP: char = '\u{E74A}';
+    pub const DOCUMENT: char = '\u{E8A5}';
+    pub const NEW_FOLDER: char = '\u{E8F4}';
+    /// Trasferisci file: due frecce opposte.
+    pub const TRANSFER: char = '\u{E8AB}';
     pub const CALENDAR: char = '\u{E787}';
     pub const CHECK: char = '\u{E73E}';
     pub const WARNING: char = '\u{E7BA}';

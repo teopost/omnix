@@ -21,6 +21,7 @@ pub mod rdpview;
 pub mod sshagent;
 pub mod rfb;
 pub mod rules;
+pub mod sftp;
 pub mod shell;
 pub mod ssh;
 pub mod store;

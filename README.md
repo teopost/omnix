@@ -37,6 +37,8 @@ icona sul desktop e avvio con Windows. La disinstallazione lascia i dati in `%AP
 - **SSH integrato**: `ssh.exe` di Windows (OpenSSH) in una ConPTY con emulatore VT
   (`alacritty_terminal`): 256 colori/truecolor, mouse (mc, htop, vim), bracketed paste,
   scrollback da 20.000 righe. Usa `~/.ssh/config`, chiavi, `ssh-agent` e `known_hosts`.
+- **Trasferisci file** (SFTP) dal menu di una connessione SSH, in una finestra a due pannelli: vedi
+  [Trasferisci file](#trasferisci-file-sftp).
 - **Password nel Windows Credential Manager** (DPAPI), mai su disco o su riga di comando.
   Per SSH la password salvata viene fornita a `ssh.exe` tramite `SSH_ASKPASS`.
 - Cartelle annidate, ricerca istantanea, connessione rapida (`utente@host` → SSH, `host` → RDP).
@@ -578,6 +580,28 @@ all'orologio compaiono le miniature delle sessioni aperte (fino a 6), aggiornate
 terminali SSH dal vivo, le sessioni RDP con l'ultima immagine vista. Il pallino colorato indica lo
 stato della connessione, quello blu in alto a destra un comando terminato. Clic su una miniatura =
 Omnix si riapre su quella sessione.
+
+## Trasferisci file (SFTP)
+
+Tasto destro su una connessione SSH (o sulla sua scheda) › **Trasferisci file…** apre una finestra
+a due pannelli: a sinistra questo PC, a destra il server. Usa le stesse credenziali, chiavi,
+1Password e gateway SSH della connessione, con un collegamento separato: non serve avere la
+sessione aperta. Il server deve avere SFTP attivo (con OpenSSH lo è di norma).
+
+- **Copiare**: seleziona file e cartelle e premi «Carica» o «Scarica», trascinali da un pannello
+  all'altro (anche sopra una cartella) o fai doppio clic su un file. Da Esplora file si trascinano
+  sull'elenco del server; per scaricare altrove, tasto destro › «Scarica in…».
+- **File già presenti**: Omnix chiede una volta sola se sovrascriverli, copiare solo i più recenti
+  o saltarli. La data dei file si conserva.
+- **Avanzamento** in basso, con velocità, tempo rimasto e «Annulla»; altre copie si mettono in coda
+  e intanto si continua a sfogliare. Uno scaricamento interrotto non lascia file a metà e non tocca
+  quello che c'era già; un caricamento interrotto sopra un file esistente lo lascia incompleto.
+- **Sul server**: nuova cartella, rinomina (F2), permessi, elimina (Canc, con conferma: è
+  definitivo). Di un collegamento simbolico si elimina solo il collegamento.
+- Copiando una cartella, i collegamenti simbolici ad altre cartelle e i file speciali al suo
+  interno si saltano, e il riepilogo li conta.
+- Tastiera: Tab cambia pannello, Invio apre, Backspace sale, F5 aggiorna, Ctrl+A seleziona tutto;
+  scrivendo si va al nome che inizia così. Il percorso in alto si può scrivere (`~` = home).
 
 ## Aspetto del terminale
 

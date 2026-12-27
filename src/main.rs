@@ -11,6 +11,7 @@ mod aboutdlg;
 mod commands;
 mod cmddlg;
 mod dialogs;
+mod files;
 mod form;
 mod gfx;
 mod icon;
@@ -141,7 +142,16 @@ fn main() {
     install_panic_hook();
     // Modalità SSH_ASKPASS: ssh.exe rilancia questo stesso eseguibile per chiedere la password.
     if std::env::var_os("OMNIX_ASKPASS_NONCE").is_some() {
-        std::process::exit(term::askpass_main());
+        let code = term::askpass_main();
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        // Subito, senza la chiusura delle DLL: dopo la finestra della password quelle grafiche
+        // possono cambiare il codice di uscita, e ssh scarta la risposta se non è 0.
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            let _ = TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+        std::process::exit(code);
     }
 
     // Omnix.exe --tray (avvio con Windows: solo nell'area di notifica)
@@ -180,6 +190,7 @@ fn main() {
     tabtip::register_class();
     rdp::register_class();
     vnc::register_class();
+    files::register_class();
     term::register_class();
     mainwin::register_class();
     let main = mainwin::create(tray);
